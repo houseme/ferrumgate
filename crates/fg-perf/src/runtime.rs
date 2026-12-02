@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::Context as _;
@@ -124,13 +124,31 @@ pub struct ProcessRowView {
     pub cpu: Option<f64>,
     pub rss: Option<u64>,
     pub gone: bool,
+    /// The status of this row in the latest snapshot.
+    pub sample_status: ProcessSampleStatus,
+    /// Time of the numeric readings, retained even when the process is gone.
+    pub sampled_at: Option<String>,
     pub history: Vec<ProcPoint>,
+}
+
+/// Distinguishes a measured row, a registered row with no readings, and a
+/// row retained during the grace period after leaving the process registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProcessSampleStatus {
+    Available,
+    Unavailable,
+    Gone,
 }
 
 /// Response payload of `GET /api/perf/processes`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessesView {
+    /// Time of the latest published snapshot, or null before sampling.
+    pub sampled_at: Option<String>,
+    /// Age of that snapshot in milliseconds, independent of wall-clock changes.
+    pub sample_age_ms: Option<u64>,
     pub processes: Vec<ProcessRowView>,
     pub total_cpu: Option<f64>,
     pub total_rss: Option<u64>,
@@ -258,6 +276,7 @@ struct PerfState {
     procs: ProcTracker,
     last_sites: Vec<SiteSnapshot>,
     last_procs: Vec<ProcView>,
+    last_sampled_at: Option<Instant>,
     last_net: Option<NetBaseline>,
     rule_meta: BTreeMap<String, RuleMeta>,
     rules_total: usize,
@@ -382,6 +401,7 @@ impl PerfService {
             return Vec::new();
         };
         let now = (self.deps.clock)();
+        let sampled_at = Instant::now();
         // Take the rules after collecting readings. Hold the snapshot through
         // publication so a config write cannot race with an older evaluation.
         let config = self.config.read().await;
@@ -475,6 +495,7 @@ impl PerfService {
             state.history.push(sample);
             state.last_sites = raw.sites;
             state.last_procs = proc_views;
+            state.last_sampled_at = Some(sampled_at);
 
             let readings = Readings {
                 host_cpu: raw.host.cpu_percent,
@@ -668,10 +689,22 @@ impl PerfService {
                 cpu: view.cpu,
                 rss: view.rss,
                 gone: view.gone,
+                sample_status: if view.gone {
+                    ProcessSampleStatus::Gone
+                } else if view.sampled_at.is_some() {
+                    ProcessSampleStatus::Available
+                } else {
+                    ProcessSampleStatus::Unavailable
+                },
+                sampled_at: view.sampled_at.map(rfc3339),
                 history: state.history.proc_history(&view.key),
             });
         }
         ProcessesView {
+            sampled_at: state.history.last().map(|sample| rfc3339(sample.at)),
+            sample_age_ms: state
+                .last_sampled_at
+                .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)),
             processes,
             total_cpu,
             total_rss,

@@ -20,7 +20,7 @@ use fg_core::{
 };
 use fg_perf::{
     AlertRule, BackendSnapshot, CmpOp, Deps, FileConfig, Level, Metric, Module, PerfService,
-    PersistFn, ProcHandle, RawProc, SiteSnapshot, Window,
+    PersistFn, ProcHandle, RawProc, SiteSnapshot, Window, runtime::ProcessSampleStatus,
 };
 use tokio::sync::{RwLock, oneshot, watch};
 
@@ -291,9 +291,12 @@ async fn sample_loop_reads_site_stats_and_proc_registry() {
         config_mount: Some(dir.path().to_path_buf()),
         site_stats: Some(Arc::new(move || sites_reader.lock().unwrap().clone())),
         managed_procs: Some(Arc::new(move || procs_reader.lock().unwrap().clone())),
-        proc_reader: Arc::new(|_| RawProc {
-            cpu_percent: Some(2.5),
-            rss_bytes: Some(16 * 1024 * 1024),
+        proc_reader: Arc::new(|handle| match handle.pid {
+            Some(4242) => RawProc {
+                cpu_percent: Some(2.5),
+                rss_bytes: Some(16 * 1024 * 1024),
+            },
+            _ => RawProc::default(),
         }),
         clock: Arc::new(move || {
             UNIX_EPOCH + Duration::from_secs(clock_secs.load(Ordering::SeqCst))
@@ -330,10 +333,20 @@ async fn sample_loop_reads_site_stats_and_proc_registry() {
     assert_eq!(overview.series["hostDisk"].points[0].value, Some(70.0));
 
     // Sample 2 at t=+60s: fires perf.alert on EventBus.
+    procs_data.lock().unwrap()[0].pid = Some(4243);
     now_secs.fetch_add(60, Ordering::SeqCst);
     let ev2 = service.sample_once().await;
     assert_eq!(ev2.len(), 1);
     assert_eq!(service.firing_count(), 1);
+    let restarting = service.processes(Some("frp"));
+    assert_ne!(restarting.sampled_at, procs.sampled_at);
+    assert_eq!(restarting.processes[0].pid, Some(4243));
+    assert_eq!(
+        restarting.processes[0].sample_status,
+        ProcessSampleStatus::Unavailable
+    );
+    assert_eq!(restarting.processes[0].sampled_at, None);
+    assert_eq!(restarting.total_rss, None);
 
     // Sample 3 at t=+65s with CPU lowered: emits perf.recovered on EventBus.
     sysstat.set_cpu(Some(25.0));

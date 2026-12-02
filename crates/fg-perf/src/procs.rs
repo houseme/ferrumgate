@@ -53,6 +53,9 @@ pub struct ProcView {
     pub cpu: Option<f64>,
     pub rss: Option<u64>,
     pub gone: bool,
+    /// Timestamp associated with the numeric readings, when any are available.
+    #[serde(skip)]
+    pub(crate) sampled_at: Option<SystemTime>,
 }
 
 #[derive(Debug, Default)]
@@ -61,6 +64,7 @@ struct Tracked {
     pid: Option<u32>,
     cpu: Option<f64>,
     rss: Option<u64>,
+    sampled_at: Option<SystemTime>,
     gone_since: Option<SystemTime>,
 }
 
@@ -105,6 +109,8 @@ impl ProcTracker {
             tracked.pid = handle.pid;
             tracked.cpu = raw.cpu_percent;
             tracked.rss = raw.rss_bytes;
+            tracked.sampled_at =
+                (raw.cpu_percent.is_some() || raw.rss_bytes.is_some()).then_some(now);
             tracked.gone_since = None;
             views.push(ProcView {
                 key: handle.key.clone(),
@@ -113,6 +119,7 @@ impl ProcTracker {
                 cpu: raw.cpu_percent,
                 rss: raw.rss_bytes,
                 gone: false,
+                sampled_at: tracked.sampled_at,
             });
         }
         // Registry entries that vanished: keep for one window grace.
@@ -131,6 +138,7 @@ impl ProcTracker {
                     cpu: tracked.cpu,
                     rss: tracked.rss,
                     gone: true,
+                    sampled_at: tracked.sampled_at,
                 });
                 true
             } else {
@@ -551,12 +559,14 @@ mod tests {
         assert_eq!(views.len(), 1);
         assert!(!views[0].gone);
         assert_eq!(views[0].cpu, Some(12.5));
+        assert_eq!(views[0].sampled_at, Some(at(0)));
 
         // Disappeared at 5 s: still listed (last known values) within grace.
         let views = tracker.sample(&[], &read, at(5));
         assert_eq!(views.len(), 1);
         assert!(views[0].gone);
         assert_eq!(views[0].rss, Some(4096));
+        assert_eq!(views[0].sampled_at, Some(at(0)));
         let views = tracker.sample(&[], &read, at(59));
         assert_eq!(views.len(), 1, "still within the 60 s grace");
 
@@ -571,10 +581,12 @@ mod tests {
         let read = reader(Some(1.0), Some(1024));
         tracker.sample(&[handle("frp:main", Some(7))], &read, at(0));
         // Restart with a new PID: the row resets (no stale gone state).
-        let views = tracker.sample(&[handle("frp:main", Some(9))], &read, at(5));
+        let views = tracker.sample(&[handle("frp:main", Some(9))], &reader(None, None), at(5));
         assert_eq!(views.len(), 1);
         assert!(!views[0].gone);
         assert_eq!(views[0].pid, Some(9));
+        assert_eq!(views[0].sampled_at, None);
+        assert_eq!(views[0].rss, None);
 
         // A short disappearance followed by a return keeps the row alive.
         let views = tracker.sample(&[], &read, at(10));
@@ -582,6 +594,7 @@ mod tests {
         let views = tracker.sample(&[handle("frp:main", Some(9))], &read, at(15));
         assert_eq!(views.len(), 1);
         assert!(!views[0].gone);
+        assert_eq!(views[0].sampled_at, Some(at(15)));
     }
 
     #[test]

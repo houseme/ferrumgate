@@ -492,6 +492,13 @@ async fn perf_samples_opt_in_site_counters_and_reloads_site_identity() -> Result
         assert_eq!(row["name"], "filebrowser-perf-fixture");
         assert!(row["pid"].as_u64().is_some_and(|pid| pid > 0));
         assert_eq!(row["gone"], false);
+        assert_eq!(row["sampleStatus"], "available");
+        let sampled_at = payload["sampledAt"]
+            .as_str()
+            .context("latest process snapshot time")?;
+        OffsetDateTime::parse(sampled_at, &time::format_description::well_known::Rfc3339)?;
+        assert!(payload["sampleAgeMs"].as_u64().is_some(), "{payload}");
+        assert_eq!(row["sampledAt"], sampled_at);
         assert!(row["rss"].as_u64().is_some_and(|rss| rss > 0));
         assert!(row["cpu"].as_f64().is_some_and(|cpu| cpu >= 0.0));
         assert!(
