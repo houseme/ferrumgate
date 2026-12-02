@@ -31,16 +31,26 @@ fn service_cli_help_and_invalid_usage_are_available_without_side_effects() {
 }
 
 #[test]
-fn service_cli_openwrt_json_status_rejects_other_platforms() -> anyhow::Result<()> {
+fn service_cli_json_status_is_available_on_linux_and_openwrt() -> anyhow::Result<()> {
     let executable = env!("CARGO_BIN_EXE_fgate");
     let help = Command::new(executable)
         .args(["service", "status", "--help"])
         .output()?;
     assert!(help.status.success(), "{help:?}");
-    assert!(String::from_utf8_lossy(&help.stdout).contains("--json"));
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("--json"));
+    assert!(help.contains("Linux systemd or OpenWrt"));
 
-    let platform = fg_service::unit::Platform::detect();
-    if platform != fg_service::unit::Platform::OpenWrt {
+    use fg_service::unit::Platform;
+    let platform = Platform::detect();
+    if matches!(platform, Platform::Linux | Platform::OpenWrt) {
+        let result = Command::new(executable)
+            .args(["service", "status", "--json", "--user"])
+            .output()?;
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("--user requires macOS"));
+    } else {
         let result = Command::new(executable)
             .args(["service", "status", "--json"])
             .output()?;

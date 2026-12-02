@@ -1,6 +1,6 @@
-use std::{io::Write, path::Path};
+use std::{io::Write, path::Path, time::Duration};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     Action, resolve_spec,
@@ -15,6 +15,63 @@ use super::{checked, remove_registration, report_install, write_registration};
 pub const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const LEGACY_SYSTEMCTL: &str = "/bin/systemctl";
 const UNIT: &str = "ferrumgate.service";
+const STATUS_MAX_BYTES: usize = 64 * 1024;
+const STATUS_DEADLINE: Duration = Duration::from_secs(5);
+const STATUS_PROPERTIES: &str = "--property=LoadState,ActiveState,SubState";
+
+fn systemctl(runner: &impl CommandRunner) -> Result<&'static str> {
+    [SYSTEMCTL, LEGACY_SYSTEMCTL]
+        .into_iter()
+        .find(|binary| runner.has_command(binary))
+        .context(
+            "systemctl is unavailable; use your system's service manager or see deploy/systemd/ferrumgate.service",
+        )
+}
+
+pub(crate) fn status_json(runner: &impl CommandRunner, out: &mut dyn Write) -> Result<()> {
+    let output = runner.run_bounded(
+        systemctl(runner)?,
+        &["show", "--no-pager", STATUS_PROPERTIES, UNIT],
+        STATUS_MAX_BYTES,
+        STATUS_DEADLINE,
+    )?;
+    ensure!(
+        output.success(),
+        "systemd service status query failed (exit status {})",
+        output.status_code
+    );
+
+    const INVALID: &str = "invalid systemd service status response";
+    let mut states = [None; 3];
+    for line in output.stdout.lines() {
+        let (name, state) = line.split_once('=').context(INVALID)?;
+        let slot = match name {
+            "LoadState" => &mut states[0],
+            "ActiveState" => &mut states[1],
+            "SubState" => &mut states[2],
+            _ => bail!("{INVALID}"),
+        };
+        // systemd may add states in newer versions. Accept state tokens only.
+        ensure!(
+            slot.is_none()
+                && (1..=64).contains(&state.len())
+                && state.bytes().all(|byte| {
+                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                }),
+            "{INVALID}"
+        );
+        *slot = Some(state);
+    }
+    let [Some(load), Some(active), Some(sub)] = states else {
+        bail!("{INVALID}");
+    };
+    serde_json::to_writer(
+        &mut *out,
+        &serde_json::json!({"loadState": load, "activeState": active, "subState": sub}),
+    )?;
+    writeln!(out)?;
+    Ok(())
+}
 
 /// Execute a Linux `systemd` service operation against `unit` using `runner`.
 pub fn run(
@@ -23,12 +80,7 @@ pub fn run(
     action: Action,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let systemctl = [SYSTEMCTL, LEGACY_SYSTEMCTL]
-        .into_iter()
-        .find(|binary| runner.has_command(binary))
-        .context(
-            "systemctl is unavailable; use your system's service manager or see deploy/systemd/ferrumgate.service",
-        )?;
+    let systemctl = systemctl(runner)?;
     ensure!(
         matches!(action, Action::Status) || runner.is_root(),
         "system service changes require root privileges"

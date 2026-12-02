@@ -52,7 +52,7 @@ enum ServiceAction {
     Restart,
     /// Show the service status.
     Status {
-        /// Print a JSON status object (OpenWrt).
+        /// Print a JSON status object (Linux systemd or OpenWrt).
         #[arg(long)]
         json: bool,
     },

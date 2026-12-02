@@ -130,6 +130,84 @@ fn systemd_status_reports_inactivity_without_privileges() -> Result<()> {
 }
 
 #[test]
+fn systemd_json_projects_only_fixed_unit_states_without_root() -> Result<()> {
+    let cases = [
+        (
+            "SubState=running\nLoadState=loaded\nActiveState=active\n",
+            ("loaded", "active", "running"),
+        ),
+        (
+            "LoadState=not-found\nActiveState=inactive\nSubState=dead\n",
+            ("not-found", "inactive", "dead"),
+        ),
+        (
+            "LoadState=loaded\nActiveState=activating\nSubState=auto-restart-queued\n",
+            ("loaded", "activating", "auto-restart-queued"),
+        ),
+    ];
+    let mut runner = Runner::new(
+        "/bin/systemctl",
+        cases.map(|(text, _)| CommandOutput::ok(text)),
+    );
+    runner.root = false;
+    for (_, (load, active, sub)) in cases {
+        let mut out = Vec::new();
+        systemd::status_json(&runner, &mut out)?;
+        assert!(out.ends_with(b"\n"));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out)?,
+            serde_json::json!({"loadState": load, "activeState": active, "subState": sub})
+        );
+    }
+    let calls = runner.calls.into_inner();
+    assert_eq!(calls.len(), cases.len());
+    assert!(calls.iter().all(|args| {
+        args == &[
+            "show",
+            "--no-pager",
+            "--property=LoadState,ActiveState,SubState",
+            "ferrumgate.service",
+        ]
+    }));
+    Ok(())
+}
+
+#[test]
+fn systemd_json_rejects_unbounded_or_malformed_data_and_hides_manager_errors() {
+    let active = "LoadState=loaded\nActiveState=active\nSubState=running\n";
+    let cases = [
+        (CommandOutput::err(7, "fixture-private"), "exit status 7"),
+        (CommandOutput::ok("x".repeat(64 * 1024 + 1)), "size limit"),
+        (
+            CommandOutput::ok(format!("{active}Environment=fixture-private\n")),
+            "invalid systemd service status response",
+        ),
+        (
+            CommandOutput::ok(format!("{active}ActiveState=failed\n")),
+            "invalid systemd service status response",
+        ),
+        (
+            CommandOutput::ok("LoadState=loaded\nActiveState=active\n"),
+            "invalid systemd service status response",
+        ),
+        (
+            CommandOutput::ok("LoadState=loaded\nActiveState=active\nSubState=\u{1b}[31m\n"),
+            "invalid systemd service status response",
+        ),
+    ];
+    for (reply, expected) in cases {
+        let runner = Runner::new(systemd::SYSTEMCTL, [reply]);
+        let mut out = Vec::new();
+        let error = systemd::status_json(&runner, &mut out)
+            .unwrap_err()
+            .to_string();
+        assert!(out.is_empty());
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("fixture-private"));
+    }
+}
+
+#[test]
 fn openwrt_checks_the_packaged_init_script_without_executing_it() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("ferrumgate");
