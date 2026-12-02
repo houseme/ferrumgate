@@ -95,7 +95,7 @@ pub struct Settings {
     /// Dedicated UDP resolver for the managed DNS entry point.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns_server: Option<String>,
-    /// Enable a single managed IPv4 loopback ICMP echo per request.
+    /// Enable a single managed ICMP echo to the selected loopback family per request.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub loopback_ping: bool,
     /// Download URL used when a speed-test request does not carry one.
@@ -115,6 +115,15 @@ impl Default for Settings {
             default_speed_url: limits::DEFAULT_SPEED_URL.to_owned(),
         }
     }
+}
+
+/// Fixed address families accepted by the managed loopback diagnostic.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LoopbackFamily {
+    #[default]
+    Ipv4,
+    Ipv6,
 }
 
 /// The diagnostic tools (WP-71 §3.3). The `tool` field of `POST /run`

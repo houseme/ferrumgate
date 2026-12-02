@@ -1,7 +1,7 @@
 #![cfg(all(unix, feature = "mod-nettools"))]
 
 use std::{
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     process::Stdio,
     sync::Arc,
@@ -381,9 +381,14 @@ async fn loopback_ping_is_configured_scoped_and_has_no_target_argument() -> Resu
     assert_eq!(settings["tools"], json!(["ping"]));
     assert_eq!(settings["resolverConfigured"], false);
     assert_eq!(settings["loopbackPingTimeoutSeconds"], 2);
+    assert_eq!(settings["loopbackPingFamilies"], json!(["ipv4", "ipv6"]));
     for (token, body, expected) in [
         (None, json!({}), StatusCode::UNAUTHORIZED),
-        (Some(reader.as_str()), json!({}), StatusCode::FORBIDDEN),
+        (
+            Some(reader.as_str()),
+            json!({"family": "ipv6"}),
+            StatusCode::FORBIDDEN,
+        ),
         (
             Some(writer.as_str()),
             json!({"target": "::1"}),
@@ -392,6 +397,16 @@ async fn loopback_ping_is_configured_scoped_and_has_no_target_argument() -> Resu
         (
             Some(writer.as_str()),
             json!({"count": 2}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            json!({"family": "ipv6", "target": "::1"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            json!({"family": "::1"}),
             StatusCode::BAD_REQUEST,
         ),
         (Some(writer.as_str()), json!([]), StatusCode::BAD_REQUEST),
@@ -415,47 +430,64 @@ async fn loopback_ping_is_configured_scoped_and_has_no_target_argument() -> Resu
         .0,
         StatusCode::SERVICE_UNAVAILABLE
     );
-    let (status, started) =
-        request(admin, Some(&writer), Method::POST, PING_LOOPBACK, json!({})).await?;
-    assert_eq!(status, StatusCode::OK, "{started}");
-    assert_eq!(started["kind"], "ping");
-    assert_eq!(started["name"], "ping 127.0.0.1");
-    let path = format!(
-        "/api/nettools/tasks/{}",
-        started["id"].as_str().context("job id")?
-    );
-    let job = finished_job(admin, &reader, &path).await?;
-    if job["status"] == "failed" {
-        // Some test environments disallow the existing unprivileged ICMP mode.
-        use fg_nettools::ping::{EchoError, ping_once};
-        let echo = ping_once(Ipv4Addr::LOCALHOST.into(), Duration::from_secs(2)).await;
-        assert!(
-            matches!(echo, Err(EchoError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied),
-            "{job}"
+    for (body, target) in [
+        (json!({}), IpAddr::from(Ipv4Addr::LOCALHOST)),
+        (json!({"family": "ipv6"}), IpAddr::from(Ipv6Addr::LOCALHOST)),
+    ] {
+        let (status, started) =
+            request(admin, Some(&writer), Method::POST, PING_LOOPBACK, body).await?;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        assert_eq!(started["kind"], "ping");
+        assert_eq!(started["name"], format!("ping {target}"));
+        let path = format!(
+            "/api/nettools/tasks/{}",
+            started["id"].as_str().context("job id")?
         );
-        assert_eq!(job["error"], "loopback ping failed: 权限不足");
-    } else {
-        assert_eq!(job["status"], "done", "{job}");
-        let lines = job["lines"].as_array().context("loopback output")?;
-        assert_eq!(lines.len(), 1);
-        assert!(
-            lines[0]
-                .as_str()
-                .is_some_and(|line| line.starts_with("127.0.0.1 ") && line.ends_with(" ms"))
-        );
+        let job = finished_job(admin, &reader, &path).await?;
+        if job["status"] == "failed" {
+            // Only a confirmed platform-level socket restriction is accepted.
+            use fg_nettools::ping::{EchoError, ping_once};
+            use std::io::ErrorKind;
+            let echo = ping_once(target, Duration::from_secs(2)).await;
+            match echo {
+                Err(ref error @ EchoError::Io(ref source))
+                    if source.kind() == ErrorKind::PermissionDenied
+                        || target.is_ipv6()
+                            && matches!(
+                                source.kind(),
+                                ErrorKind::AddrNotAvailable | ErrorKind::Unsupported
+                            ) =>
+                {
+                    assert_eq!(job["error"], format!("loopback ping failed: {error}"));
+                    eprintln!("kernel echo unavailable for {target}: {error}");
+                }
+                echo => {
+                    anyhow::bail!("unexpected {target} echo failure: {job}; direct echo: {echo:?}")
+                }
+            }
+        } else {
+            assert_eq!(job["status"], "done", "{job}");
+            let lines = job["lines"].as_array().context("loopback output")?;
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].as_str().is_some_and(|line| {
+                line.starts_with(&format!("{target} ")) && line.ends_with(" ms")
+            }));
+        }
     }
     child.kill().await?;
     store.save(
         "nettools",
-        &json!({"settings": {"loopbackPing": true, "denyList": ["127.0.0.0/8"]}}),
+        &json!({"settings": {"loopbackPing": true, "denyList": ["127.0.0.0/8", "::1/128"]}}),
     )?;
     let (mut child, _output, admin) = launch(directory.path()).await?;
-    assert_eq!(
-        request(admin, Some(&writer), Method::POST, PING_LOOPBACK, json!({}))
-            .await?
-            .0,
-        StatusCode::FORBIDDEN
-    );
+    for body in [json!({}), json!({"family": "ipv6"})] {
+        assert_eq!(
+            request(admin, Some(&writer), Method::POST, PING_LOOPBACK, body)
+                .await?
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
     let (_, inventory) = request(
         admin,
         Some(&reader),

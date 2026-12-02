@@ -8,9 +8,9 @@ use axum::{
 };
 use fg_admin::{ApiError, ApiJson, ApiRouter, SettingsState};
 use fg_config::ConfigStore;
-use fg_nettools::{DiagnosticStartError, DnsDiagnostics, RecordKind};
+use fg_nettools::{DiagnosticStartError, DnsDiagnostics, RecordKind, model::LoopbackFamily};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 pub(super) fn prepare(
     store: Arc<ConfigStore>,
@@ -35,6 +35,13 @@ struct RunRequest {
     tool: String,
     name: String,
     record: Option<RecordKind>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoopbackPingRequest {
+    #[serde(default)]
+    family: LoopbackFamily,
 }
 
 pub(super) fn mount(router: ApiRouter, module: &DnsDiagnostics) -> ApiRouter {
@@ -83,6 +90,7 @@ pub(super) fn mount(router: ApiRouter, module: &DnsDiagnostics) -> ApiRouter {
                 "maxTaskLines": caps.max_task_lines,
                 "queryTimeoutSeconds": fg_nettools::model::limits::DNS_TIMEOUT.as_secs(),
                 "loopbackPingTimeoutSeconds": ping.then_some(fg_nettools::model::limits::PING_TIMEOUT.as_secs()),
+                "loopbackPingFamilies": ping.then_some(["ipv4", "ipv6"]),
             }))
         });
     if !ping.loopback_ping_enabled() {
@@ -91,15 +99,16 @@ pub(super) fn mount(router: ApiRouter, module: &DnsDiagnostics) -> ApiRouter {
     router.route(
         Method::POST,
         "/api/nettools/ping-loopback",
-        "Run one unprivileged IPv4 loopback echo",
-        move |ApiJson(input): ApiJson<Value>| async move {
-            if !input.as_object().is_some_and(serde_json::Map::is_empty) {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    "loopback ping requires an empty JSON object",
-                ));
-            }
-            ping.start_loopback_ping()
+        "Run one unprivileged echo to the selected loopback family",
+        move |ApiJson(fields): ApiJson<Map<String, Value>>| async move {
+            let request: LoopbackPingRequest = serde_json::from_value(Value::Object(fields))
+                .map_err(|_| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "loopback ping accepts only an optional ipv4 or ipv6 family",
+                    )
+                })?;
+            ping.start_loopback_ping(request.family)
                 .map(|job| Json(job.to_json()))
                 .map_err(|error| start_error(error, "loopback ping is disabled"))
         },

@@ -1,7 +1,7 @@
 //! The production lifecycle for scoped DNS and loopback diagnostics.
 
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Instant,
 };
@@ -20,7 +20,7 @@ use crate::{
     CONFIG_NAME, Caps, FileConfig, JobError, JobRegistry, JobView, RecordKind,
     dns_lookup::{query_message, query_name, record_line},
     jobs::{JobFut, JobHandle},
-    model::limits,
+    model::{LoopbackFamily, limits},
     ping,
     validate::{self, DenyEntry, ServerSpec},
 };
@@ -33,7 +33,7 @@ pub struct DnsDiagnostics {
     _owner: DropGuard,
 }
 
-/// Shared management operations for DNS and opt-in IPv4 loopback diagnostics.
+/// Shared management operations for DNS and opt-in loopback diagnostics.
 pub struct DnsService {
     resolver: Option<SocketAddr>,
     loopback_ping: bool,
@@ -161,25 +161,28 @@ impl DnsService {
         )
     }
 
-    /// Starts one unprivileged IPv4 echo to the built-in loopback address.
-    pub fn start_loopback_ping(&self) -> Result<JobView, DiagnosticStartError> {
+    /// Starts one unprivileged echo to the built-in loopback address of the requested family.
+    pub fn start_loopback_ping(
+        &self,
+        family: LoopbackFamily,
+    ) -> Result<JobView, DiagnosticStartError> {
         self.check_admission()?;
         if !self.loopback_ping {
             return Err(DiagnosticStartError::Unavailable);
         }
-        const TARGET: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        if validate::deny_reason("127.0.0.1", &[TARGET], &self.deny).is_some() {
+        let target = match family {
+            LoopbackFamily::Ipv4 => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            LoopbackFamily::Ipv6 => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        };
+        if validate::deny_reason(&target.to_string(), &[target], &self.deny).is_some() {
             return Err(DiagnosticStartError::Denied);
         }
-        self.start_job("ping", "ping 127.0.0.1", |handle| {
+        self.start_job("ping", &format!("ping {target}"), move |handle| {
             Box::pin(async move {
-                let elapsed = ping::ping_once(TARGET, limits::PING_TIMEOUT)
+                let elapsed = ping::ping_loopback_once(target, limits::PING_TIMEOUT)
                     .await
                     .map_err(|error| JobError::Message(format!("loopback ping failed: {error}")))?;
-                handle.line(format!(
-                    "127.0.0.1 {:.3} ms",
-                    elapsed.as_secs_f64() * 1000.0
-                ));
+                handle.line(format!("{target} {:.3} ms", elapsed.as_secs_f64() * 1000.0));
                 Ok(())
             })
         })
@@ -190,7 +193,7 @@ impl DnsService {
         self.resolver.is_some()
     }
 
-    /// Whether this instance permits an IPv4 loopback echo.
+    /// Whether this instance permits a fixed loopback echo.
     pub fn loopback_ping_enabled(&self) -> bool {
         self.loopback_ping
     }
@@ -321,14 +324,16 @@ mod tests {
         )?;
         let module = DnsDiagnostics::configured(&store, watch.clone())?.expect("configured DNS");
         assert!(matches!(
-            module.service().start_loopback_ping(),
+            module.service().start_loopback_ping(LoopbackFamily::Ipv6),
             Err(DiagnosticStartError::Unavailable)
         ));
         drop(module);
 
         store.save(
             CONFIG_NAME,
-            &serde_json::json!({"settings": {"loopbackPing": true, "denyList": ["127.0.0.0/8"]}}),
+            &serde_json::json!({
+                "settings": {"loopbackPing": true, "denyList": ["127.0.0.0/8", "::1/128"]}
+            }),
         )?;
         let module = DnsDiagnostics::configured(&store, watch)?.expect("configured loopback test");
         let service = module.service();
@@ -337,17 +342,21 @@ mod tests {
             Err(DiagnosticStartError::Unavailable)
         ));
         assert!(matches!(
-            service.start_loopback_ping(),
+            service.start_loopback_ping(LoopbackFamily::Ipv4),
+            Err(DiagnosticStartError::Denied)
+        ));
+        assert!(matches!(
+            service.start_loopback_ping(LoopbackFamily::Ipv6),
             Err(DiagnosticStartError::Denied)
         ));
         settings.send_modify(|snapshot| Arc::make_mut(snapshot).restrict_outbound = true);
         assert!(matches!(
-            service.start_loopback_ping(),
+            service.start_loopback_ping(LoopbackFamily::Ipv6),
             Err(DiagnosticStartError::Restricted)
         ));
         drop(module);
         assert!(matches!(
-            service.start_loopback_ping(),
+            service.start_loopback_ping(LoopbackFamily::Ipv6),
             Err(DiagnosticStartError::Stopped)
         ));
         Ok(())

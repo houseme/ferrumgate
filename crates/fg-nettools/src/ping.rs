@@ -156,7 +156,7 @@ pub fn parse_echo_reply_v4(
     verify_match(&bytes[4..], ident, seq, payload)
 }
 
-/// Verifies an IPv6 echo reply (type, identifier, sequence, payload; the
+/// Verifies an IPv6 echo reply (type, code, identifier, sequence and payload; the
 /// checksum is not re-verified because the kernel validates ICMPv6 datagram
 /// sockets before delivery).
 pub fn parse_echo_reply_v6(
@@ -170,6 +170,9 @@ pub fn parse_echo_reply_v6(
     }
     if bytes[0] != ECHO_REPLY_V6 {
         return Err(ParseError::UnexpectedType(bytes[0]));
+    }
+    if bytes[1] != 0 {
+        return Err(ParseError::UnexpectedType(bytes[1]));
     }
     verify_match(&bytes[4..], ident, seq, payload)
 }
@@ -244,26 +247,13 @@ struct IcmpSocket {
 impl IcmpSocket {
     /// Opens an unprivileged datagram ICMP socket connected to `peer` and
     /// returns it together with the assigned identifier (the local port).
-    fn open(peer: SocketAddr) -> io::Result<(Self, u16)> {
-        let (domain, bind, v6) = match peer {
-            SocketAddr::V4(_) => (
-                Domain::IPV4,
-                SockAddr::from(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
-                false,
-            ),
-            SocketAddr::V6(_) => (
-                Domain::IPV6,
-                SockAddr::from(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
-                true,
-            ),
-        };
-        let protocol = if v6 {
-            Protocol::ICMPV6
-        } else {
-            Protocol::ICMPV4
+    fn open(peer: SocketAddr, bind: SocketAddr) -> io::Result<(Self, u16)> {
+        let (domain, protocol) = match peer {
+            SocketAddr::V4(_) => (Domain::IPV4, Protocol::ICMPV4),
+            SocketAddr::V6(_) => (Domain::IPV6, Protocol::ICMPV6),
         };
         let socket = Socket::new(domain, Type::DGRAM, Some(protocol))?;
-        socket.bind(&bind)?;
+        socket.bind(&SockAddr::from(bind))?;
         let ident = socket
             .local_addr()?
             .as_socket()
@@ -277,7 +267,13 @@ impl IcmpSocket {
         // changes over the socket's lifetime.
         #[allow(deprecated)]
         let fd = AsyncFd::new(socket)?;
-        Ok((Self { fd, v6 }, ident))
+        Ok((
+            Self {
+                fd,
+                v6: peer.is_ipv6(),
+            },
+            ident,
+        ))
     }
 
     async fn send(&self, bytes: &[u8]) -> io::Result<()> {
@@ -318,17 +314,39 @@ pub fn strip_ip_header(bytes: &[u8]) -> &[u8] {
 /// the request and waits for the matching reply. `Ok` carries the RTT.
 pub async fn ping_once(ip: IpAddr, timeout: Duration) -> Result<Duration, EchoError> {
     let peer = SocketAddr::new(ip, 0);
-    let (socket, ident) = IcmpSocket::open(peer).map_err(EchoError::Io)?;
+    let bind = match ip {
+        IpAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+        IpAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+    };
+    echo_once(peer, bind, timeout).await
+}
+
+/// One managed echo with both source and destination bound to the fixed loopback address.
+pub(crate) async fn ping_loopback_once(
+    ip: IpAddr,
+    timeout: Duration,
+) -> Result<Duration, EchoError> {
+    if !ip.is_loopback() {
+        return Err(EchoError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a loopback address",
+        )));
+    }
+    let address = SocketAddr::new(ip, 0);
+    echo_once(address, address, timeout).await
+}
+
+async fn echo_once(
+    peer: SocketAddr,
+    bind: SocketAddr,
+    timeout: Duration,
+) -> Result<Duration, EchoError> {
+    let (socket, ident) = IcmpSocket::open(peer, bind).map_err(EchoError::Io)?;
     let seq = 0u16;
     let data = payload(seq);
     let started = Instant::now();
     let message = if peer.is_ipv6() {
-        let src = if socket.v6 {
-            IpAddr::from(Ipv6Addr::UNSPECIFIED)
-        } else {
-            IpAddr::from(Ipv4Addr::UNSPECIFIED)
-        };
-        let mut wire = build_echo_request_v6(src, ip, ident, seq, &data);
+        let mut wire = build_echo_request_v6(bind.ip(), peer.ip(), ident, seq, &data);
         v6_wire_zero_checksum(&mut wire);
         wire
     } else {
@@ -345,6 +363,16 @@ pub async fn ping_once(ip: IpAddr, timeout: Duration) -> Result<Duration, EchoEr
                 Ok(result) => {
                     let count = result.map_err(EchoError::Io)?;
                     let message = strip_ip_header(&buf[..count]);
+                    // Darwin can deliver our outgoing IPv6 loopback request before the reply.
+                    if socket.v6
+                        && peer.ip().is_loopback()
+                        && message.starts_with(&[ECHO_REQUEST_V6, 0])
+                        && message
+                            .get(4..)
+                            .is_some_and(|rest| verify_match(rest, ident, seq, &data).is_ok())
+                    {
+                        continue;
+                    }
                     let parse = if socket.v6 {
                         parse_echo_reply_v6(message, ident, seq, &data)
                     } else {
