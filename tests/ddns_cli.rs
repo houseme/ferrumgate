@@ -1807,6 +1807,86 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     assert_eq!(edited["httpTimeout"], 15);
     assert_eq!(edited["credentials"], current["credentials"]);
     assert_eq!(edited["records"], current["records"]);
+
+    let ttl_path = format!("{record_path}/ttl");
+    let (status, saved_records) =
+        request(address, Method::GET, saved_records_path, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let records: Vec<Value> = serde_json::from_slice(&saved_records)?;
+    let expected = records
+        .iter()
+        .find(|record| record["key"] == "312345abcdef")
+        .context("saved record for a TTL edit")?;
+    assert_eq!(expected["ttl"], 300);
+    assert!(expected.get("value").is_none());
+    let before = store
+        .load_raw("ddns")?
+        .context("TTL baseline configuration")?;
+    let (_, active_before) = request(address, Method::GET, records_path, Some(&token)).await?;
+    let versions_before = store.versions("ddns")?.len();
+    let body = json!({"expected":expected,"ttl":0}).to_string();
+    assert_eq!(
+        request_with_body(address, Method::PUT, &ttl_path, Some(&token), Some(&body))
+            .await?
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let mut stale = expected.clone();
+    stale["sub"] = json!("stale-owner");
+    let stale = json!({"expected":stale,"ttl":0}).to_string();
+    assert_eq!(
+        request_with_body(address, Method::PUT, &ttl_path, Some(&writer), Some(&stale))
+            .await?
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(store.load_raw("ddns")?.as_deref(), Some(before.as_slice()));
+    assert_eq!(store.versions("ddns")?.len(), versions_before);
+
+    let (status, headers, result) =
+        request_with_body(address, Method::PUT, &ttl_path, Some(&writer), Some(&body)).await?;
+    assert_eq!(status, StatusCode::OK, "{result:?}");
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result)?,
+        json!({"ok":true})
+    );
+    let mut expected_document: Value = serde_json::from_slice(&before)?;
+    let updated_record = expected_document["tasks"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|task| task["key"] == "012345abcdef")
+        .context("saved task")?["records"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|record| record["key"] == "312345abcdef")
+        .context("saved record")?;
+    updated_record["ttl"] = json!(0);
+    let after = store.load_raw("ddns")?.context("TTL configuration")?;
+    assert_eq!(serde_json::from_slice::<Value>(&after)?, expected_document);
+    assert_eq!(store.versions("ddns")?.len(), versions_before + 1);
+    let (_, active_after) = request(address, Method::GET, records_path, Some(&token)).await?;
+    assert_eq!(active_after, active_before);
+
+    assert_eq!(
+        request_with_body(address, Method::PUT, &ttl_path, Some(&writer), Some(&body))
+            .await?
+            .0,
+        StatusCode::CONFLICT,
+        "stale metadata is rejected even when the requested TTL is already saved"
+    );
+    let mut current_record = expected.clone();
+    current_record["ttl"] = json!(0);
+    let body = json!({"expected":current_record,"ttl":0}).to_string();
+    let (status, headers, _) =
+        request_with_body(address, Method::PUT, &ttl_path, Some(&writer), Some(&body)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(store.load_raw("ddns")?.as_deref(), Some(after.as_slice()));
+    assert_eq!(store.versions("ddns")?.len(), versions_before + 1);
+
     child.kill().await?;
     Ok(())
 }

@@ -35,6 +35,7 @@
 //! | GET | `/api/ddns/tasks/{key}/records` | — | redacted record inventory from the managed runtime snapshot |
 //! | POST | `/api/ddns/tasks/{key}/records` | record draft | `{"key":"…"}` — managed staging of a disabled record for the next restart |
 //! | PUT | `/api/ddns/tasks/{key}/records/{record}/enable` | `{"enable":bool}` | `{"ok":true}` — managed staging for the next restart |
+//! | PUT | `/api/ddns/tasks/{key}/records/{record}/ttl` | `{"expected": saved record metadata, "ttl": integer}` | `{"ok":true}` — stage just the TTL, or `409` on metadata drift |
 //! | POST | `/api/ddns/tasks/{key}/sync` | — | `{"ok":true,"changed":N,"results":[…]}` or `{"ok":true,"skipped":true}` while a round runs, or `500 {"error":…}` |
 //! | GET | `/api/ddns/tasks/{key}/secrets` | — | `{"credentials.id":…, "credentials.secret":…, "credentials.extra.<k>":…}` |
 //! | GET | `/api/ddns/settings` | — | normalized `Settings` |
@@ -181,6 +182,8 @@ pub(crate) fn mount_admin(
     let credentials_worker = worker.clone();
     let record_edit_store = store.clone();
     let record_edit_worker = worker.clone();
+    let record_ttl_store = store.clone();
+    let record_ttl_worker = worker.clone();
     let record_store = store.clone();
     let record_worker = worker.clone();
     let delete_store = store.clone();
@@ -432,6 +435,24 @@ pub(crate) fn mount_admin(
                 }).await
             },
         )
+        .modeled_upload_route(
+            Method::PUT,
+            "/api/ddns/tasks/{key}/records/{record}/ttl",
+            "Stage only the TTL of an unchanged saved DDNS record for the next restart",
+            4096,
+            RouteModels::default().request::<ManagedRecordTtlEdit>(),
+            move |Path((key, record)): Path<(String, String)>,
+                  ApiJson(edit): ApiJson<ManagedRecordTtlEdit>| async move {
+                if !valid_key(&key) || !valid_key(&record) {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+                }
+                with_managed_config(record_ttl_store, record_ttl_worker, move |store, raw, config| {
+                    let changed = stage_record_ttl(store, raw, config, &key, &record, edit)?;
+                    Ok((json!({"ok": true}), changed))
+                })
+                .await
+            },
+        )
         .route(
             Method::GET,
             "/api/ddns/settings",
@@ -660,7 +681,8 @@ pub(crate) fn mount_admin(
         )
 }
 
-#[derive(PartialEq, Eq, serde::Serialize)]
+#[derive(PartialEq, Eq, Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ManagedRecord {
     key: String,
     enable: bool,
@@ -669,6 +691,15 @@ struct ManagedRecord {
     typ: RecordType,
     ttl: u32,
     group: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ManagedRecordTtlEdit {
+    /// The record metadata returned by the saved records endpoint.
+    expected: ManagedRecord,
+    /// TTL in seconds. Zero retains the provider default.
+    ttl: u32,
 }
 
 #[derive(Deserialize)]
@@ -1262,6 +1293,40 @@ fn stage_record_enable(
             .and_then(Value::as_object_mut)
             .ok_or_else(config_error)?;
         entry.insert("enable".to_owned(), Value::from(enable));
+        Ok(())
+    })
+}
+
+fn stage_record_ttl(
+    store: &ConfigStore,
+    raw: &[u8],
+    config: FileConfig,
+    task_key: &str,
+    record_key: &str,
+    edit: ManagedRecordTtlEdit,
+) -> Result<bool, ApiError> {
+    let (task_index, task) = unique_managed_task(config.tasks, task_key)?;
+    let record_index = unique_managed_record_index(&task.records, record_key)?;
+    let record = &task.records[record_index];
+    let current = redacted_record_inventory(std::slice::from_ref(record), true)?;
+    if current.first() != Some(&edit.expected) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "DDNS record metadata changed; read the saved record again",
+        ));
+    }
+    if record.ttl == edit.ttl {
+        return Ok(false);
+    }
+    update_managed_document(store, raw, |document| {
+        let entry = document
+            .get_mut("tasks")
+            .and_then(|tasks| tasks.get_mut(task_index))
+            .and_then(|task| task.get_mut("records"))
+            .and_then(|records| records.get_mut(record_index))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(config_error)?;
+        entry.insert("ttl".to_owned(), Value::from(edit.ttl));
         Ok(())
     })
 }

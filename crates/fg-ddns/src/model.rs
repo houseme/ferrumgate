@@ -233,7 +233,7 @@ pub struct Record {
 }
 
 /// Record types (WP-41). Serialized as the upper-case well-known strings.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, schemars::JsonSchema)]
 pub enum RecordType {
     #[default]
     A,
