@@ -770,8 +770,30 @@ impl BackupManager {
     pub async fn local_restore_preflight(
         &self,
         name: String,
+        options: RestoreOptions,
     ) -> std::result::Result<restore::RestorePreflight, ManagerError> {
-        self.check_local_archive(name, None).await
+        if let Some(password) = &options.password {
+            check_preflight_password(password)?;
+        }
+        let lock = self
+            .run_lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| ManagerError::Conflict("a backup operation is in progress".into()))?;
+        let downloads = self.downloads.clone();
+        let cancel = self.cancel.child_token();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            downloads.preflight_archive(
+                &name,
+                options.password.as_deref(),
+                options.keep_account,
+                &cancel,
+            )
+        })
+        .await
+        .map_err(|_| ManagerError::Io("backup preflight failed".into()))?
     }
 
     /// Checks the exact local archive bytes against an expected SHA-256 digest.
@@ -794,9 +816,9 @@ impl BackupManager {
         &self,
         body: axum::body::Body,
         compare: bool,
-        password: Option<String>,
+        options: RestoreOptions,
     ) -> std::result::Result<restore::UploadedRestorePreflight, ManagerError> {
-        if let Some(password) = &password {
+        if let Some(password) = &options.password {
             check_preflight_password(password)?;
         }
         let permit = self
@@ -834,12 +856,19 @@ impl BackupManager {
                 ));
             }
             let archive_sha256 = crate::download::preflight_archive_digest(&bytes, &cancel)?;
-            let zip = restore::preflight_zip(bytes, password.as_deref())?;
+            let zip = restore::preflight_zip(bytes, options.password.as_deref())?;
+            let keep_account = options.keep_account;
             if let Some(downloads) = downloads {
-                let compared = downloads.compare_restore_archive(&zip, archive_sha256, &cancel)?;
+                let compared = downloads.compare_restore_archive(
+                    &zip,
+                    archive_sha256,
+                    keep_account,
+                    &cancel,
+                )?;
                 return Ok(restore::UploadedRestorePreflight {
                     entry_count: compared.entry_count,
                     has_account: compared.has_account,
+                    keep_account,
                     archive_sha256: compared.archive_sha256,
                     changes: Some(compared.changes),
                     configuration_revision: Some(compared.configuration_revision),
@@ -847,6 +876,7 @@ impl BackupManager {
             }
             let mut result = restore::UploadedRestorePreflight {
                 archive_sha256,
+                keep_account,
                 ..restore::UploadedRestorePreflight::default()
             };
             archive::visit_validated_entries(&zip, |entry| {
@@ -859,40 +889,8 @@ impl BackupManager {
                 result.has_account |= entry.name == "account.json";
                 Ok(())
             })?;
+            restore::validate_account_policy(keep_account, result.has_account)?;
             Ok(result)
-        })
-        .await
-        .map_err(|_| ManagerError::Io("backup preflight failed".into()))?
-    }
-
-    /// Checks a local encrypted archive using the supplied password without applying it.
-    #[cfg(unix)]
-    pub async fn local_encrypted_restore_preflight(
-        &self,
-        name: String,
-        password: String,
-    ) -> std::result::Result<restore::RestorePreflight, ManagerError> {
-        check_preflight_password(&password)?;
-        self.check_local_archive(name, Some(password)).await
-    }
-
-    #[cfg(unix)]
-    async fn check_local_archive(
-        &self,
-        name: String,
-        password: Option<String>,
-    ) -> std::result::Result<restore::RestorePreflight, ManagerError> {
-        let lock = self
-            .run_lock
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| ManagerError::Conflict("a backup operation is in progress".into()))?;
-        let downloads = self.downloads.clone();
-        let cancel = self.cancel.child_token();
-        let _cancel_on_drop = cancel.clone().drop_guard();
-        tokio::task::spawn_blocking(move || {
-            let _lock = lock;
-            downloads.preflight_archive(&name, password.as_deref(), &cancel)
         })
         .await
         .map_err(|_| ManagerError::Io("backup preflight failed".into()))?

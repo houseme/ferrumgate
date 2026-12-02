@@ -89,6 +89,8 @@ pub type DiscardPendingFn = dyn Fn() + Send + Sync;
 pub struct RestorePreflight {
     pub entry_count: usize,
     pub has_account: bool,
+    /// Whether account and token files are excluded from the restore targets.
+    pub keep_account: bool,
     pub changes: RestoreChanges,
     /// SHA-256 of the original archive bytes, before any decryption.
     pub archive_sha256: String,
@@ -96,7 +98,7 @@ pub struct RestorePreflight {
     pub configuration_revision: String,
 }
 
-/// Observed file changes for a restore that preserves the current accounts.
+/// Observed file changes under the chosen account preservation policy.
 #[cfg(unix)]
 #[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct RestoreChanges {
@@ -113,6 +115,8 @@ pub struct RestoreChanges {
 pub struct UploadedRestorePreflight {
     pub entry_count: usize,
     pub has_account: bool,
+    /// The account preservation policy used to validate the upload.
+    pub keep_account: bool,
     /// SHA-256 of the original upload, before any decryption.
     pub archive_sha256: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -144,6 +148,17 @@ fn check_payload_size(raw_bytes: &[u8]) -> Result<(), RestoreError> {
     Ok(())
 }
 
+pub(crate) fn validate_account_policy(
+    keep_account: bool,
+    has_account: bool,
+) -> Result<(), RestoreError> {
+    if keep_account || has_account {
+        Ok(())
+    } else {
+        Err(RestoreError::MissingAccountConfig)
+    }
+}
+
 /// Performs an atomic, validated restore of `raw_bytes` (plain `.zip` or encrypted `.zip.enc`)
 /// into `store`.
 pub fn restore_from_bytes(
@@ -171,9 +186,13 @@ pub fn restore_from_bytes(
 
     let extracted = archive::unpack_and_validate(zip_bytes)?;
 
-    if !options.keep_account && !extracted.entries.iter().any(|e| e.name == "account.json") {
-        return Err(RestoreError::MissingAccountConfig);
-    }
+    validate_account_policy(
+        options.keep_account,
+        extracted
+            .entries
+            .iter()
+            .any(|entry| entry.name == "account.json"),
+    )?;
 
     // 2. Lock pending confirmation before any writes, including the fallback snapshot.
     let confirmation = fg_config::confirm::lock_for_restore(store.dir())

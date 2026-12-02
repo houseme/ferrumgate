@@ -441,6 +441,7 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         let preview: Value =
             serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
         assert_eq!(preview["archiveSha256"], digest);
+        assert_eq!(preview["keepAccount"], true);
         configuration_revision(&preview)?;
         assert_eq!(
             preview["entryCount"],
@@ -457,6 +458,34 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             preview["changes"]["preserved"],
             json!(["account.json", "tokens.json"])
         );
+        let mut replacing = request(
+            Method::GET,
+            &format!("{preflight_path}?keepAccount=false"),
+            None,
+        )?;
+        replacing
+            .headers_mut()
+            .insert(header::COOKIE, admin_cookie.parse()?);
+        let (response, body) = send_once(address, replacing).await?;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
+        let replacing: Value = serde_json::from_slice(&body)?;
+        assert_eq!(replacing["keepAccount"], false);
+        assert_eq!(replacing["archiveSha256"], digest);
+        assert_ne!(
+            configuration_revision(&replacing)?,
+            configuration_revision(&preview)?
+        );
+        assert_eq!(replacing["changes"]["preserved"], json!([]));
+        for file in ["account.json", "tokens.json"] {
+            assert!(
+                ["added", "replaced", "unchanged"].into_iter().any(|kind| {
+                    replacing["changes"][kind]
+                        .as_array()
+                        .is_some_and(|files| files.contains(&json!(file)))
+                })
+            );
+        }
         assert!(!preview.to_string().contains("fixture-archive-secret"));
         assert_eq!(store.load_raw("fixture")?, current);
         assert_eq!(
@@ -768,12 +797,29 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             assert_eq!(operation["x-token-allowed"], false);
             assert_eq!(operation["x-stream"], true);
         }
+        let local_preflight = &doc["paths"]["/api/backup/local/{name}/preflight"];
+        assert_eq!(local_preflight["post"]["x-token-allowed"], false);
         assert_eq!(
-            doc["paths"]["/api/backup/local/{name}/preflight"]["post"]["x-token-allowed"],
-            false
+            local_preflight["post"]["requestBody"]["content"]["application/json"]["schema"]
+                ["properties"]["keepAccount"]["default"],
+            true
         );
         let uploaded_preflight = &doc["paths"][UPLOAD_PREFLIGHT_PATH]["post"];
         assert_eq!(uploaded_preflight["x-token-allowed"], false);
+        for operation in [&local_preflight["get"], uploaded_preflight] {
+            assert!(
+                operation["parameters"].as_array().is_some_and(|parameters| {
+                    parameters.iter().any(|parameter| {
+                        parameter["name"] == "keepAccount"
+                            && parameter["in"] == "query"
+                            && parameter["required"] == false
+                            && parameter["schema"]["type"] == "boolean"
+                            && parameter["schema"]["default"] == true
+                    })
+                }),
+                "{operation}"
+            );
+        }
         assert_eq!(
             uploaded_preflight["x-upload-max-bytes"],
             fg_backup::model::limits::MAX_UPLOAD_BYTES as u64
@@ -837,6 +883,8 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             .write_all(&encrypted)?;
         let settings_before = store.load_raw("backup")?;
         let fixture_before = store.load_raw("fixture")?;
+        let account_before = store.load_raw("account")?;
+        let tokens_before = store.load_raw("tokens")?;
         let path = format!("/api/backup/local/{encrypted_name}/preflight");
         let get = Request::builder()
             .uri(path.as_str())
@@ -847,6 +895,7 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         assert_eq!(parts.status, StatusCode::UNPROCESSABLE_ENTITY);
 
         let mut saved_comparison = None;
+        let mut account_comparison = None;
         for (token, cookie, body, expected) in [
             (
                 None,
@@ -884,6 +933,18 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
                 json!({"password":PREFLIGHT_PASSWORD}),
                 StatusCode::OK,
             ),
+            (
+                None,
+                Some(admin_cookie.as_str()),
+                json!({"password":PREFLIGHT_PASSWORD,"keepAccount":false}),
+                StatusCode::OK,
+            ),
+            (
+                None,
+                Some(admin_cookie.as_str()),
+                json!({"password":PREFLIGHT_PASSWORD,"keepAccount":null}),
+                StatusCode::BAD_REQUEST,
+            ),
         ] {
             let mut builder = Request::builder()
                 .method(Method::POST)
@@ -903,6 +964,8 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             if expected == StatusCode::OK {
                 assert_eq!(parts.headers[header::CACHE_CONTROL], "no-store");
                 let preview: Value = serde_json::from_slice(&response)?;
+                let keep_account = body["keepAccount"].as_bool().unwrap_or(true);
+                assert_eq!(preview["keepAccount"], keep_account);
                 assert_eq!(preview["archiveSha256"], encrypted_digest);
                 assert_eq!(preview["entryCount"], contents.entries.len());
                 assert_eq!(preview["hasAccount"], true);
@@ -911,14 +974,20 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
                         .as_array()
                         .is_some_and(|names| names.contains(&json!("fixture.json")))
                 );
-                assert_eq!(
-                    preview["changes"]["preserved"],
-                    json!(["account.json", "tokens.json"])
-                );
-                saved_comparison = Some((
+                let comparison = Some((
                     preview["changes"].clone(),
                     configuration_revision(&preview)?.to_owned(),
                 ));
+                if keep_account {
+                    assert_eq!(
+                        preview["changes"]["preserved"],
+                        json!(["account.json", "tokens.json"])
+                    );
+                    saved_comparison = comparison;
+                } else {
+                    assert_eq!(preview["changes"]["preserved"], json!([]));
+                    account_comparison = comparison;
+                }
             }
         }
 
@@ -948,10 +1017,15 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         let plain = Bytes::from(std::fs::read(&archive)?);
         let compare_path = format!("{UPLOAD_PREFLIGHT_PATH}?compare=true");
         let summary_path = format!("{UPLOAD_PREFLIGHT_PATH}?compare=false");
+        let account_compare_path = format!("{compare_path}&keepAccount=false");
+        let account_summary_path = format!("{summary_path}&keepAccount=false");
         let invalid_path = format!("{UPLOAD_PREFLIGHT_PATH}?compare=maybe");
         let plain_digest = fg_backup::archive::sha256_hex(&plain);
         let (saved_changes, saved_revision) =
             saved_comparison.context("saved archive comparison")?;
+        let (account_changes, account_revision) =
+            account_comparison.context("account archive comparison")?;
+        assert_ne!(saved_revision, account_revision);
         for (identity, expected) in [
             (String::new(), StatusCode::UNAUTHORIZED),
             (
@@ -1029,6 +1103,20 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
                 compare_path.as_str(),
                 None,
                 Some(admin_cookie.as_str()),
+                plain.clone(),
+                StatusCode::OK,
+            ),
+            (
+                account_compare_path.as_str(),
+                None,
+                Some(admin_cookie.as_str()),
+                plain.clone(),
+                StatusCode::OK,
+            ),
+            (
+                account_summary_path.as_str(),
+                None,
+                Some(admin_cookie.as_str()),
                 plain,
                 StatusCode::OK,
             ),
@@ -1052,11 +1140,15 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
                 let mut expected = json!({
                     "entryCount": contents.entries.len(),
                     "hasAccount": true,
+                    "keepAccount": !path.ends_with("keepAccount=false"),
                     "archiveSha256": plain_digest,
                 });
                 if path == compare_path {
                     expected["changes"] = saved_changes.clone();
                     expected["configurationRevision"] = json!(saved_revision);
+                } else if path == account_compare_path {
+                    expected["changes"] = account_changes.clone();
+                    expected["configurationRevision"] = json!(account_revision);
                 }
                 assert_eq!(serde_json::from_slice::<Value>(&response)?, expected);
             }
@@ -1104,6 +1196,7 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
                 let mut expected = json!({
                     "entryCount": contents.entries.len(),
                     "hasAccount": true,
+                    "keepAccount": true,
                     "archiveSha256": encrypted_digest,
                 });
                 if path == compare_path {
@@ -1131,6 +1224,31 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             serde_json::from_slice::<Value>(&bytes)?,
             json!({"error": "invalid backup preflight password header"})
         );
+        let archive_without_account = Bytes::from(fg_backup::pack_entries(
+            &[fg_backup::ArchiveEntry {
+                name: "fixture.json".into(),
+                data: br#"{"enabled":true}"#.to_vec(),
+            }],
+            OffsetDateTime::UNIX_EPOCH,
+        )?);
+        for path in [&account_compare_path, &account_summary_path] {
+            let (parts, bytes) = send_once(
+                address,
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(path.as_str())
+                    .header(header::HOST, address.to_string())
+                    .header(header::COOKIE, admin_cookie.as_str())
+                    .header(header::CONTENT_TYPE, "application/zip")
+                    .body(Full::new(archive_without_account.clone()))?,
+            )
+            .await?;
+            assert_eq!(parts.status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes)?,
+                json!({"error": "backup archive does not contain account.json"})
+            );
+        }
         let mut oversized = TcpStream::connect(address).await?;
         oversized
             .write_all(format!(
@@ -1145,6 +1263,8 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         assert!(status_line.starts_with("HTTP/1.1 413 "), "{status_line}");
         assert_eq!(store.load_raw("backup")?, settings_before);
         assert_eq!(store.load_raw("fixture")?, fixture_before);
+        assert_eq!(store.load_raw("account")?, account_before);
+        assert_eq!(store.load_raw("tokens")?, tokens_before);
         assert_eq!(store.versions("backup")?.len(), 1);
         assert_eq!(std::fs::read(encrypted_path)?, encrypted);
     }
@@ -1239,6 +1359,7 @@ async fn assert_legacy_local_preflight(
             json!({
                 "entryCount": 2,
                 "hasAccount": true,
+                "keepAccount": true,
                 "changes": {
                     "added": ["legacy-example.json"],
                     "replaced": [],

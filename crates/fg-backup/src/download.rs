@@ -213,6 +213,7 @@ impl LocalDownloads {
         &self,
         name: &str,
         password: Option<&str>,
+        keep_account: bool,
         cancel: &CancellationToken,
     ) -> Result<RestorePreflight, ManagerError> {
         ensure_preflight_running(cancel)?;
@@ -223,13 +224,14 @@ impl LocalDownloads {
         let data = read_preflight_snapshot(&mut file, &before, cancel)?;
         let archive_sha256 = preflight_archive_digest(&data, cancel)?;
         let zip = restore::preflight_zip(data.into(), password)?;
-        self.compare_restore_archive(&zip, archive_sha256, cancel)
+        self.compare_restore_archive(&zip, archive_sha256, keep_account, cancel)
     }
 
     pub(crate) fn compare_restore_archive(
         &self,
         zip: &[u8],
         archive_sha256: String,
+        keep_account: bool,
         cancel: &CancellationToken,
     ) -> Result<RestorePreflight, ManagerError> {
         ensure_preflight_running(cancel)?;
@@ -237,6 +239,7 @@ impl LocalDownloads {
         let owner = directory.uid();
         let mut result = RestorePreflight {
             archive_sha256,
+            keep_account,
             ..RestorePreflight::default()
         };
         let mut targets = Vec::new();
@@ -245,7 +248,7 @@ impl LocalDownloads {
             result.entry_count += 1;
             result.has_account |= entry.name == "account.json";
             let changes = &mut result.changes;
-            let bucket = if ACCOUNT_FILES.contains(&entry.name.as_str()) {
+            let bucket = if keep_account && ACCOUNT_FILES.contains(&entry.name.as_str()) {
                 &mut changes.preserved
             } else {
                 let current = if let Some((mut file, snapshot)) =
@@ -269,9 +272,11 @@ impl LocalDownloads {
             Ok::<_, ManagerError>(())
         })?;
         ensure_preflight_running(cancel)?;
+        restore::validate_account_policy(keep_account, result.has_account)?;
         targets.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         let mut revision = Sha256::new();
-        revision.update(b"ferrumgate-backup-config-v1\0");
+        revision.update(b"ferrumgate-backup-config-v2\0");
+        revision.update([u8::from(keep_account)]);
         revision.update(directory.dev().to_be_bytes());
         revision.update(directory.ino().to_be_bytes());
         for (name, observed) in targets {
@@ -980,7 +985,7 @@ mod tests {
         write_private(&archive, &bytes)?;
         assert_eq!(
             downloads
-                .preflight_archive(NAME, None, &cancel)?
+                .preflight_archive(NAME, None, true, &cancel)?
                 .changes
                 .added,
             ["fixture.json"]
@@ -990,14 +995,14 @@ mod tests {
         let invalid = "ferrumgate-backup-20261129-000001.zip";
         write_private(&directory.join(invalid), b"not a zip")?;
         assert!(matches!(
-            downloads.preflight_archive(invalid, None, &cancel),
+            downloads.preflight_archive(invalid, None, true, &cancel),
             Err(ManagerError::Restore(RestoreError::Archive(_)))
         ));
 
         let encrypted = "ferrumgate-backup-20261129-000002.zip.enc";
         write_private(&directory.join(encrypted), crypto::MAGIC)?;
         assert!(matches!(
-            downloads.preflight_archive(encrypted, None, &cancel),
+            downloads.preflight_archive(encrypted, None, true, &cancel),
             Err(ManagerError::Restore(RestoreError::PasswordRequired))
         ));
 
@@ -1009,7 +1014,7 @@ mod tests {
             .open(directory.join(large))?
             .set_len(limits::MAX_UPLOAD_BYTES as u64 + 1)?;
         assert!(matches!(
-            downloads.preflight_archive(large, None, &cancel),
+            downloads.preflight_archive(large, None, true, &cancel),
             Err(ManagerError::Restore(RestoreError::PayloadTooLarge { .. }))
         ));
 
@@ -1024,7 +1029,7 @@ mod tests {
         }
         write_private(&directory.join(many), &writer.finish()?.into_inner())?;
         assert!(matches!(
-            downloads.preflight_archive(many, None, &cancel),
+            downloads.preflight_archive(many, None, true, &cancel),
             Err(ManagerError::Restore(RestoreError::Archive(
                 archive::ArchiveError::EntryCountExceeded { .. }
             )))
@@ -1098,7 +1103,7 @@ mod tests {
         write_private(&replaced, current)?;
 
         let cancel = CancellationToken::new();
-        let preview = downloads.preflight_archive(NAME, None, &cancel)?;
+        let preview = downloads.preflight_archive(NAME, None, true, &cancel)?;
         assert_eq!(preview.archive_sha256, archive::sha256_hex(&bytes));
         assert_eq!(preview.entry_count, targets.len());
         assert!(preview.has_account);
@@ -1111,7 +1116,7 @@ mod tests {
         assert_eq!(fs::read(&replaced)?, current);
         assert_eq!(fs::read(archived)?, bytes);
 
-        let repeated = downloads.preflight_archive(NAME, None, &cancel)?;
+        let repeated = downloads.preflight_archive(NAME, None, true, &cancel)?;
         assert_eq!(
             repeated.configuration_revision,
             preview.configuration_revision
@@ -1120,7 +1125,7 @@ mod tests {
         let staged = config.path().join("staged.json");
         write_private(&staged, current)?;
         fs::rename(staged, &replaced)?;
-        let changed = downloads.preflight_archive(NAME, None, &cancel)?;
+        let changed = downloads.preflight_archive(NAME, None, true, &cancel)?;
         assert_eq!(changed.changes, preview.changes);
         assert_eq!(changed.archive_sha256, preview.archive_sha256);
         assert_ne!(
@@ -1130,12 +1135,12 @@ mod tests {
 
         symlink(&replaced, config.path().join("added.json"))?;
         assert!(matches!(
-            downloads.preflight_archive(NAME, None, &cancel),
+            downloads.preflight_archive(NAME, None, true, &cancel),
             Err(ManagerError::Forbidden(_))
         ));
         cancel.cancel();
         assert!(matches!(
-            downloads.preflight_archive(NAME, None, &cancel),
+            downloads.preflight_archive(NAME, None, true, &cancel),
             Err(ManagerError::Conflict(_))
         ));
         Ok(())

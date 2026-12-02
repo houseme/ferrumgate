@@ -10,6 +10,8 @@ use axum::{
 #[cfg(unix)]
 use fg_admin::RouteModels;
 use fg_admin::{ApiError, ApiJson, ApiRouter, SettingsState};
+#[cfg(unix)]
+use fg_backup::RestoreOptions;
 use fg_backup::{ManagerError, Module, model::LocalSettingsUpdate};
 use fg_config::ConfigStore;
 use fg_core::events::EventBus;
@@ -30,11 +32,28 @@ const UPLOAD_PREFLIGHT_PASSWORD: &str = "x-backup-password";
 const RETENTION_PATH: &str = "/api/backup/retention-preview";
 
 #[cfg(unix)]
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(schemars::JsonSchema, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EncryptedPreflight {
     #[serde(default)]
     password: String,
+    /// Preserve the current account and token files.
+    #[serde(default = "default_keep_account")]
+    keep_account: bool,
+}
+
+#[cfg(unix)]
+#[derive(schemars::JsonSchema, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalPreflightQuery {
+    /// Preserve the current account and token files.
+    #[serde(default = "default_keep_account")]
+    keep_account: bool,
+}
+
+#[cfg(unix)]
+fn default_keep_account() -> bool {
+    RestoreOptions::default().keep_account
 }
 
 #[cfg(unix)]
@@ -45,11 +64,15 @@ struct ArchiveVerification {
 }
 
 #[cfg(unix)]
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(schemars::JsonSchema, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UploadPreflightQuery {
+    /// Compare the validated archive with the current configuration.
     #[serde(default)]
     compare: bool,
+    /// Preserve the current account and token files.
+    #[serde(default = "default_keep_account")]
+    keep_account: bool,
 }
 
 #[cfg(unix)]
@@ -143,27 +166,43 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
         let verify = manager.clone();
         let upload_preflight = manager.clone();
         let router = router
-            .route(
+            .modeled_route(
                 Method::GET,
                 PREFLIGHT_PATH,
                 "Check a local backup archive without restoring it",
-                move |axum::extract::Path(name): axum::extract::Path<String>| async move {
+                RouteModels::default().query::<LocalPreflightQuery>(),
+                move |axum::extract::Path(name): axum::extract::Path<String>,
+                      query: Result<Query<LocalPreflightQuery>, QueryRejection>| async move {
+                    let Query(query) = query.map_err(|_| invalid_preflight_query())?;
                     preflight
-                        .local_restore_preflight(name)
+                        .local_restore_preflight(
+                            name,
+                            RestoreOptions {
+                                password: None,
+                                keep_account: query.keep_account,
+                            },
+                        )
                         .await
                         .map(Json)
                         .map_err(preflight_error)
                 },
             )
-            .upload_route(
+            .modeled_upload_route(
                 Method::POST,
                 PREFLIGHT_PATH,
                 "Check an encrypted local backup without restoring it",
                 4 * 1024,
+                RouteModels::default().request::<EncryptedPreflight>(),
                 move |axum::extract::Path(name): axum::extract::Path<String>,
                       ApiJson(body): ApiJson<EncryptedPreflight>| async move {
                     encrypted_preflight
-                        .local_encrypted_restore_preflight(name, body.password)
+                        .local_restore_preflight(
+                            name,
+                            RestoreOptions {
+                                password: Some(body.password),
+                                keep_account: body.keep_account,
+                            },
+                        )
                         .await
                         .map(Json)
                         .map_err(preflight_error)
@@ -197,20 +236,26 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                         .map_err(preflight_error)
                 },
             )
-            .upload_route(
+            .modeled_upload_route(
                 Method::POST,
                 UPLOAD_PREFLIGHT_PATH,
                 "Check a plain or encrypted backup upload without restoring it",
                 fg_backup::model::limits::MAX_UPLOAD_BYTES as u64,
+                RouteModels::default().query::<UploadPreflightQuery>(),
                 move |query: Result<Query<UploadPreflightQuery>, QueryRejection>,
                       headers: HeaderMap,
                       body: axum::body::Body| async move {
-                    let Query(query) = query.map_err(|_| {
-                        ApiError::new(StatusCode::BAD_REQUEST, "invalid backup preflight query")
-                    })?;
+                    let Query(query) = query.map_err(|_| invalid_preflight_query())?;
                     let password = upload_preflight_password(&headers)?;
                     upload_preflight
-                        .uploaded_restore_preflight(body, query.compare, password)
+                        .uploaded_restore_preflight(
+                            body,
+                            query.compare,
+                            RestoreOptions {
+                                password,
+                                keep_account: query.keep_account,
+                            },
+                        )
                         .await
                         .map(Json)
                         .map_err(preflight_error)
@@ -347,6 +392,11 @@ fn upload_preflight_password(headers: &HeaderMap) -> Result<Option<String>, ApiE
 }
 
 #[cfg(unix)]
+fn invalid_preflight_query() -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "invalid backup preflight query")
+}
+
+#[cfg(unix)]
 fn preflight_error(error: ManagerError) -> ApiError {
     use fg_backup::{RestoreError, archive::ArchiveError};
 
@@ -380,6 +430,10 @@ fn preflight_error(error: ManagerError) -> ApiError {
         ManagerError::Restore(RestoreError::PasswordRequired) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "encrypted backup preflight requires decryption",
+        ),
+        ManagerError::Restore(RestoreError::MissingAccountConfig) => (
+            StatusCode::BAD_REQUEST,
+            "backup archive does not contain account.json",
         ),
         ManagerError::Restore(_) => (StatusCode::BAD_REQUEST, "invalid backup archive"),
         other => return api_error(other),
