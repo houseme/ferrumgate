@@ -30,6 +30,7 @@ use instant_acme::{
     ChallengeType, ExternalAccountKey, Identifier, NewAccount, NewOrder, Order, OrderStatus,
     RetryPolicy,
 };
+use rcgen::{CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P384_SHA384};
 use rustls::{
     crypto::aws_lc_rs,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
@@ -42,7 +43,10 @@ use tokio::{
     task::JoinSet,
     time::{sleep, timeout},
 };
-use x509_parser::prelude::{FromDer, X509Certificate};
+use x509_parser::{
+    oid_registry::{OID_EC_P256, OID_KEY_TYPE_EC_PUBLIC_KEY, OID_NIST_EC_P384},
+    prelude::{FromDer, X509Certificate},
+};
 
 use crate::{
     cert_deploy::DeployTarget,
@@ -272,6 +276,7 @@ pub(crate) struct AcmeConfig {
     pub ca_file: Option<PathBuf>,
     renew_before_hours: u32,
     profile: Option<String>,
+    leaf_key: LeafKey,
     eab: Option<ExternalBinding>,
     dns01: Option<Dns01>,
     deploy: Vec<DeployTarget>,
@@ -313,6 +318,7 @@ pub(crate) struct ManagedCertificate {
     pub expires: i64,
     pub directory: Option<Arc<crate::certs::provider::LoadedCert>>,
     pub issued_profile: Option<String>,
+    leaf_key: Option<LeafKey>,
 }
 
 impl Managed {
@@ -347,9 +353,39 @@ struct StoredOrder {
     key_thumbprint: String,
     domains: Vec<String>,
     profile: Option<String>,
+    #[serde(default, skip_serializing_if = "LeafKey::is_p256")]
+    leaf_key: LeafKey,
     url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dns_configuration: Option<String>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum LeafKey {
+    #[default]
+    P256,
+    P384,
+}
+
+impl LeafKey {
+    fn is_p256(&self) -> bool {
+        *self == Self::P256
+    }
+
+    fn from_certificate(leaf: &X509Certificate<'_>) -> Option<Self> {
+        let algorithm = &leaf.public_key().algorithm;
+        if algorithm.algorithm != OID_KEY_TYPE_EC_PUBLIC_KEY {
+            return None;
+        }
+        let curve = algorithm.parameters.as_ref()?.as_oid().ok()?;
+        if curve == OID_EC_P256 {
+            Some(Self::P256)
+        } else if curve == OID_NIST_EC_P384 {
+            Some(Self::P384)
+        } else {
+            None
+        }
+    }
 }
 
 struct OrderChallenges<'a>(&'a Managed);
@@ -479,10 +515,12 @@ impl AcmeConfig {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
         };
-        ensure!(
-            string("keyType").is_none_or(|key| key == "P256"),
-            "directory ACME uses P256 keys"
-        );
+        let leaf_key = match cert.acme.get("keyType") {
+            None | Some(Value::Null) => LeafKey::P256,
+            Some(Value::String(key)) if key == "P256" => LeafKey::P256,
+            Some(Value::String(key)) if key == "P384" => LeafKey::P384,
+            _ => anyhow::bail!("directory ACME keyType must be P256 or P384"),
+        };
         let directory = match (string("directoryUrl"), string("ca").unwrap_or("")) {
             (Some(url), _) => Some(url.to_owned()),
             (None, "letsencrypt") => Some("https://acme-v02.api.letsencrypt.org/directory".into()),
@@ -563,6 +601,7 @@ impl AcmeConfig {
             compiled.challenge_listen = None;
         }
         compiled.challenge_ipv6_only = ipv6_only;
+        compiled.leaf_key = leaf_key;
         Ok(Some(compiled))
     }
 
@@ -713,6 +752,7 @@ impl AcmeConfig {
             ca_file,
             renew_before_hours,
             profile: raw.profile,
+            leaf_key: LeafKey::P256,
             eab,
             deploy,
             directory_entry: None,
@@ -747,11 +787,13 @@ impl AcmeConfig {
         let renew_at = match read_saved(&path).await? {
             Some(bytes) => match self.parse_identity(&bytes) {
                 Ok((key, renew_at)) => {
+                    let matches_leaf_key =
+                        self.directory_entry.is_none() || key.leaf_key == Some(self.leaf_key);
                     managed.certificate.store(Some(Arc::new(key)));
                     if self.directory_entry.is_some() {
                         managed.identity_changed.notify_one();
                     }
-                    if stored_profile(&bytes) == self.profile.as_deref() {
+                    if matches_leaf_key && stored_profile(&bytes) == self.profile.as_deref() {
                         renew_at
                     } else {
                         0
@@ -974,6 +1016,7 @@ impl AcmeConfig {
             || saved.key_thumbprint != account.key_thumbprint()
             || saved.domains != self.domains
             || saved.profile != self.profile
+            || saved.leaf_key != self.leaf_key
             || saved.dns_configuration.as_deref() != dns_configuration
             || !same_order_origin(&self.directory, &saved.url)
         {
@@ -1094,6 +1137,7 @@ impl AcmeConfig {
                     key_thumbprint: account.key_thumbprint().to_owned(),
                     domains: self.domains.clone(),
                     profile: self.profile.clone(),
+                    leaf_key: self.leaf_key,
                     url: order.url().to_owned(),
                     dns_configuration,
                 })?,
@@ -1176,13 +1220,38 @@ impl AcmeConfig {
             // An immediately ready order had no new challenge to submit.
             persist_private(&self.state_dir, DNS_ORDER_FILE, lock, b"null".to_vec()).await?;
         }
-        let key = order.finalize().await?;
+        ensure!(
+            self.issuance_enabled().await,
+            "ACME configuration changed before finalization"
+        );
+        let key = match self.leaf_key {
+            LeafKey::P256 => order.finalize().await?,
+            LeafKey::P384 => {
+                let names: Vec<_> = self
+                    .domains
+                    .iter()
+                    .map(|name| {
+                        tls::ip_literal(name).map_or_else(|| name.clone(), |ip| ip.to_string())
+                    })
+                    .collect();
+                let mut params = CertificateParams::new(names)?;
+                params.distinguished_name = DistinguishedName::new();
+                let private_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)?;
+                let csr = params.serialize_request(&private_key)?;
+                order.finalize_csr(csr.der()).await?;
+                private_key.serialize_pem()
+            }
+        };
         let chain = order.poll_certificate(&policy).await?;
         let bundle = match self.profile.as_deref() {
             Some(profile) => format!("{PROFILE_MARKER}{profile}\n{}\n{key}", chain.trim_end()),
             None => format!("{}\n{key}", chain.trim_end()),
         };
         let (certificate, renew_at) = self.parse_identity(bundle.as_bytes())?;
+        ensure!(
+            self.issuance_enabled().await,
+            "ACME configuration changed before installing the certificate"
+        );
         persist_private(&self.state_dir, IDENTITY_FILE, lock, bundle.into_bytes()).await?;
         managed.certificate.store(Some(Arc::new(certificate)));
         if self.directory_entry.is_some() {
@@ -1286,6 +1355,7 @@ fn validate_identity(bytes: &[u8], domains: &[String]) -> Result<ManagedCertific
         .map_err(|_| anyhow::anyhow!("invalid ACME leaf certificate"))?;
     let starts = leaf.validity().not_before.timestamp();
     let expires = leaf.validity().not_after.timestamp();
+    let leaf_key = LeafKey::from_certificate(&leaf);
     let now = unix_now();
     ensure!(
         starts <= now && expires > now,
@@ -1297,6 +1367,7 @@ fn validate_identity(bytes: &[u8], domains: &[String]) -> Result<ManagedCertific
         expires,
         directory: None,
         issued_profile: None,
+        leaf_key,
     })
 }
 

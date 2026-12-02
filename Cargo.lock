@@ -1710,6 +1710,7 @@ dependencies = [
  "pem",
  "percent-encoding",
  "pkcs8 0.11.0",
+ "rcgen",
  "regex",
  "rsa 0.10.0",
  "rustls",

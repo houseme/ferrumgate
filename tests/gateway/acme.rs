@@ -695,8 +695,17 @@ async fn pebble_directory_http01_registers_with_eab_and_renews_without_it() -> R
 #[tokio::test]
 #[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
 async fn pebble_directory_http01_resumes_an_unfinished_order() -> Result<()> {
-    let gate = Arc::new(DnsValidationGate::default());
-    let ca = pebble_with_dns_gate(false, Some(gate.clone())).await?;
+    directory_http01_recovery(false).await
+}
+
+#[tokio::test]
+#[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
+async fn pebble_directory_http01_replaces_an_unfinished_order_after_leaf_curve_change() -> Result<()>
+{
+    directory_http01_recovery(true).await
+}
+
+fn directory_http01_fixture(ca: &Pebble) -> Result<(tempfile::TempDir, Value)> {
     let directory = tempfile::tempdir()?;
     let state = directory.path().join("issuer");
     std::fs::create_dir(&state)?;
@@ -710,18 +719,23 @@ async fn pebble_directory_http01_resumes_an_unfinished_order() -> Result<()> {
                           "siteType":"text","textBody":"secured"}]}]
         }))?,
     )?;
-    std::fs::write(
-        directory.path().join("ssl.json"),
-        serde_json::to_vec(&json!({
-            "settings":{"enable":true},
-            "certs":[{"key":"issuer","remark":"issuer","enable":true,"source":"acme",
-                "acme":{"domains":["acme.example.test"],"challenge":"http","acceptTerms":true,
-                    "email":"ops@example.test","stateDir":"issuer","network":"tcp4","httpPort":ca.challenge.port(),
-                    "ca":"custom","directoryUrl":format!("https://localhost:{}/dir",ca.api.port()),
-                    "caFile":ca.files.path().join("ca.pem")}}]
-        }))?,
-    )?;
+    let ssl = json!({
+        "settings":{"enable":true},
+        "certs":[{"key":"issuer","remark":"issuer","enable":true,"source":"acme",
+            "acme":{"domains":["acme.example.test"],"challenge":"http","acceptTerms":true,
+                "email":"ops@example.test","stateDir":"issuer","network":"tcp4","httpPort":ca.challenge.port(),
+                "ca":"custom","directoryUrl":format!("https://localhost:{}/dir",ca.api.port()),
+                "caFile":ca.files.path().join("ca.pem")}}]
+    });
+    std::fs::write(directory.path().join("ssl.json"), serde_json::to_vec(&ssl)?)?;
+    Ok((directory, ssl))
+}
 
+async fn directory_http01_recovery(switch_curve: bool) -> Result<()> {
+    let gate = Arc::new(DnsValidationGate::default());
+    let ca = pebble_with_dns_gate(false, Some(gate.clone())).await?;
+    let (directory, mut ssl) = directory_http01_fixture(&ca)?;
+    let state = directory.path().join("issuer");
     let mut gateway = Gateway::spawn_directory(directory).await?;
     timeout(DEADLINE, gate.observed.notified())
         .await
@@ -731,6 +745,10 @@ async fn pebble_directory_http01_resumes_an_unfinished_order() -> Result<()> {
     let order: Value = serde_json::from_slice(&saved)?;
     assert!(order["url"].as_str().unwrap().contains("/my-order/"));
     assert_eq!(order["domains"], json!(["acme.example.test"]));
+    assert!(
+        order.get("leaf_key").is_none(),
+        "the default journal retains its old shape"
+    );
     assert_eq!(
         std::fs::metadata(&journal)?.permissions().mode() & 0o777,
         0o600
@@ -739,12 +757,42 @@ async fn pebble_directory_http01_resumes_an_unfinished_order() -> Result<()> {
     gateway.signal("-TERM").await?;
     gateway.wait_exit().await?;
 
+    if switch_curve {
+        ssl["certs"][0]["acme"]["keyType"] = "P384".into();
+        std::fs::write(
+            gateway.dir.path().join("ssl.json"),
+            serde_json::to_vec(&ssl)?,
+        )?;
+    }
     let mut restarted = Gateway::spawn_directory(gateway.dir).await?;
-    restarted.wait_log("ACME HTTP-01 order resumed").await?;
-    assert_eq!(std::fs::read(&journal)?, saved);
+    if switch_curve {
+        timeout(DEADLINE, async {
+            loop {
+                let next: Value = serde_json::from_slice(&std::fs::read(&journal)?)?;
+                if next["leaf_key"] == "P384" {
+                    assert_ne!(next["url"], order["url"]);
+                    break Ok::<_, anyhow::Error>(());
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .context("expected a new order bound to the requested P384 key")??;
+    } else {
+        restarted.wait_log("ACME HTTP-01 order resumed").await?;
+        assert_eq!(std::fs::read(&journal)?, saved);
+    }
     gate.release.notify_one();
     restarted.wait_log("ACME certificate installed").await?;
-    wait_for_directory_certificate(restarted.addr, ca.root.clone()).await?;
+    let certificate = wait_for_directory_certificate(restarted.addr, ca.root.clone()).await?;
+    assert_eq!(
+        certificate_curve(&certificate)?,
+        if switch_curve {
+            "1.3.132.0.34"
+        } else {
+            "1.2.840.10045.3.1.7"
+        }
+    );
     assert_eq!(
         serde_json::from_slice::<Value>(&std::fs::read(&journal)?)?,
         Value::Null
@@ -752,6 +800,84 @@ async fn pebble_directory_http01_resumes_an_unfinished_order() -> Result<()> {
     restarted.signal("-TERM").await?;
     restarted.wait_exit().await?;
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
+async fn pebble_directory_http01_rotates_a_healthy_leaf_curve_with_the_same_account() -> Result<()>
+{
+    let ca = pebble(false).await?;
+    let (directory, mut ssl) = directory_http01_fixture(&ca)?;
+    let state = directory.path().join("issuer");
+    let identity = state.join("identity.pem");
+    let account = state.join("account.json");
+    let mut issuing = Gateway::spawn_directory(directory).await?;
+    issuing.wait_log("ACME certificate installed").await?;
+    let initial = wait_for_directory_certificate(issuing.addr, ca.root.clone()).await?;
+    assert_eq!(certificate_curve(&initial)?, "1.2.840.10045.3.1.7");
+    let installed = std::fs::read(&identity)?;
+    let original_account = std::fs::read(&account)?;
+    issuing.signal("-TERM").await?;
+    issuing.wait_exit().await?;
+
+    ssl["certs"][0]["acme"]["keyType"] = "P384".into();
+    ssl["settings"]["enable"] = false.into();
+    std::fs::write(
+        issuing.dir.path().join("ssl.json"),
+        serde_json::to_vec(&ssl)?,
+    )?;
+    let mut paused = Gateway::spawn_directory(issuing.dir).await?;
+    assert_eq!(
+        presented_certificate(paused.addr, ca.root.clone()).await?,
+        initial
+    );
+    assert!(
+        std::fs::read(&identity)? == installed,
+        "paused issuance changed the installed identity"
+    );
+    paused.signal("-TERM").await?;
+    paused.wait_exit().await?;
+
+    ssl["settings"]["enable"] = true.into();
+    std::fs::write(
+        paused.dir.path().join("ssl.json"),
+        serde_json::to_vec(&ssl)?,
+    )?;
+    let mut rotating = Gateway::spawn_directory(paused.dir).await?;
+    rotating.wait_log("ACME certificate installed").await?;
+    let rotated = wait_for_directory_certificate(rotating.addr, ca.root.clone()).await?;
+    assert_ne!(rotated, initial);
+    assert_eq!(certificate_curve(&rotated)?, "1.3.132.0.34");
+    assert!(
+        std::fs::read(&account)? == original_account,
+        "leaf rotation changed the ACME account"
+    );
+    rotating.signal("-TERM").await?;
+    rotating.wait_exit().await?;
+
+    let mut restored = Gateway::spawn_directory(rotating.dir).await?;
+    assert_eq!(
+        presented_certificate(restored.addr, ca.root.clone()).await?,
+        rotated
+    );
+    restored.signal("-TERM").await?;
+    restored.wait_exit().await?;
+    Ok(())
+}
+
+fn certificate_curve(certificate: &CertificateDer<'_>) -> Result<String> {
+    use x509_parser::prelude::{FromDer, X509Certificate};
+
+    let (_, certificate) = X509Certificate::from_der(certificate.as_ref())
+        .map_err(|_| anyhow::anyhow!("parse issued leaf certificate"))?;
+    let curve = certificate
+        .public_key()
+        .algorithm
+        .parameters()
+        .context("missing leaf curve")?
+        .as_oid()
+        .context("invalid leaf curve identifier")?;
+    Ok(curve.to_id_string())
 }
 
 async fn directory_http01_lifecycle(require_eab: bool) -> Result<()> {
