@@ -396,7 +396,7 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
             RouteModels::default()
                 .response::<Vec<RiskView>>()
                 .response_header(WEB_LISTENER_PREVIEW, "Receipt for the Web listener batch candidate when preflight produced no findings")
-                .response_header(PORTFORWARD_LISTENER_PREVIEW, "Receipt for an eligible port forwarding batch enable or secondary UDP listener append when preflight produced no findings"),
+                .response_header(PORTFORWARD_LISTENER_PREVIEW, "Receipt for an eligible port forwarding batch enable or secondary TCP or UDP listener append when preflight produced no findings"),
             move |source: Option<Extension<ClientAddr>>,
                   peer: Option<Extension<ConnectInfo<SocketAddr>>>,
                   gateway: Option<Extension<ViaGateway>>,

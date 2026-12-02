@@ -445,6 +445,209 @@ async fn guarded_udp_listener_append_checks_receipt_and_recovers_conflicting_bin
     Ok(())
 }
 
+#[tokio::test]
+async fn guarded_tcp_listener_append_keeps_live_connections_and_recovers() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let admin_reserved = TcpListener::bind("127.0.0.1:0").await?;
+    let admin = admin_reserved.local_addr()?;
+    let primary_reserved = TcpListener::bind("127.0.0.1:0").await?;
+    let primary = primary_reserved.local_addr()?;
+    let primary_udp_reserved = UdpSocket::bind(primary).await?;
+    let secondary_reserved = TcpListener::bind("127.0.0.1:0").await?;
+    let secondary = secondary_reserved.local_addr()?;
+    let backend = TcpListener::bind("127.0.0.1:0").await?;
+    let rule = |key: &str, protocol: &str, ports: String| -> Result<Value> {
+        Ok(json!({
+            "key":key, "enable":true, "protocols":[protocol], "listen_address":"127.0.0.1",
+            "listen_ports":ports, "target_addresses":[backend.local_addr()?.to_string()],
+        }))
+    };
+    let before = primary.port().to_string();
+    let after = format!("{before},{}", secondary.port());
+    let candidate = rule("edge", "tcp", after.clone())?;
+    let udp_candidate = rule("edge-udp", "udp", after)?;
+    store.save("ferrumgate", &json!({"listen":admin.to_string()}))?;
+    store.save(
+        "portforward",
+        &json!({"rules":[rule("edge", "tcp", before.clone())?, rule("edge-udp", "udp", before)?]}),
+    )?;
+    let original = store.load_raw("portforward")?.context("original rules")?;
+    let password = "Fixture-guarded-tcp-append$123";
+    store.save(
+        "account",
+        &json!({
+            "username":"operator", "passwordHash":bcrypt::hash(password, 4)?,
+            "sessionSecret":"fixture-session-secret-for-guarded-tcp-append"
+        }),
+    )?;
+    let (accounts, _) = fg_auth::AccountManager::open(store.clone(), None)?;
+    let session = accounts
+        .login("operator", password)?
+        .context("administrator session")?;
+    let cookie = format!("gately_token={}", session.token);
+    drop((
+        accounts,
+        admin_reserved,
+        primary_reserved,
+        primary_udp_reserved,
+    ));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["run", "--config-dir"])
+        .arg(directory.path())
+        .env_remove("FERRUMGATE_APPLY_DIR")
+        .env_remove("FERRUMGATE_DEMO")
+        .env("FERRUMGATE_LOG_LEVEL", "info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let pid = child.id();
+    let mut logs = BufReader::new(child.stderr.take().context("startup log")?).lines();
+    assert!(!ready(&mut logs).await?);
+
+    let path = "/api/portforward/rules/edge";
+    let origin = format!("http://{admin}");
+    let request = |method, path: &str, body: &Value| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, admin.to_string())
+            .header(header::CONNECTION, "close")
+            .header(header::ORIGIN, &origin)
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(body.to_string())))
+    };
+    let preview = |path: &str, body: &Value| {
+        request(
+            Method::POST,
+            "/api/system/access-path/check",
+            &json!({"method":"PUT", "path":path, "body":body}),
+        )
+    };
+    let stage = |receipt: Option<&hyper::header::HeaderValue>| {
+        let mut request = request(Method::PUT, path, &candidate)?;
+        request
+            .headers_mut()
+            .insert("x-gately-confirm", "1".parse()?);
+        if let Some(receipt) = receipt {
+            request.headers_mut().insert(PREVIEW, receipt.clone());
+        }
+        Ok::<_, anyhow::Error>(request)
+    };
+    let restart = || request(Method::POST, "/api/system/restart", &Value::Null);
+
+    let (status, risks, headers) = exchange(admin, preview(path, &candidate)?).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(risks[0]["addr"], secondary.to_string());
+    assert!(!headers.contains_key(PREVIEW));
+    let (_, udp_risks, udp_headers) = exchange(
+        admin,
+        preview("/api/portforward/rules/edge-udp", &udp_candidate)?,
+    )
+    .await?;
+    assert_eq!(udp_risks, json!([]));
+    let udp_receipt = udp_headers.get(PREVIEW).context("UDP append receipt")?;
+    drop(secondary_reserved);
+    let _secondary_udp = UdpSocket::bind(secondary).await?;
+    let (status, risks, headers) = exchange(admin, preview(path, &candidate)?).await?;
+    assert_eq!((status, risks), (StatusCode::OK, json!([])));
+    let receipt = headers.get(PREVIEW).context("TCP append receipt")?;
+    assert_eq!(
+        exchange(admin, stage(None)?).await?.0,
+        StatusCode::PRECONDITION_REQUIRED
+    );
+    assert_eq!(
+        exchange(admin, stage(Some(udp_receipt))?).await?.0,
+        StatusCode::CONFLICT
+    );
+
+    let mut drifted = original.clone();
+    drifted.push(b'\n');
+    store.write_raw("portforward", &drifted)?;
+    assert_eq!(
+        exchange(admin, stage(Some(receipt))?).await?.0,
+        StatusCode::CONFLICT
+    );
+    assert!(fg_config::confirm::read_state(directory.path()).is_none());
+    assert_eq!(store.load_raw("portforward")?, Some(drifted));
+    store.write_raw("portforward", &original)?;
+
+    let (mut client, mut target) = open_tcp_relay(primary, &backend).await?;
+    let (status, _, headers) = exchange(admin, stage(Some(receipt))?).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    timeout(DEADLINE, async {
+        client.write_all(b"staged").await?;
+        let mut bytes = [0; 6];
+        target.read_exact(&mut bytes).await?;
+        assert_eq!(&bytes, b"staged");
+        target.write_all(b"staged").await?;
+        client.read_exact(&mut bytes).await?;
+        assert_eq!(&bytes, b"staged");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    drop((client, target));
+
+    let blocked = TcpListener::bind(secondary).await?;
+    assert_eq!(exchange(admin, restart()?).await?.0, StatusCode::OK);
+    assert!(ready(&mut logs).await?);
+    assert_eq!(child.id(), pid);
+    assert_eq!(store.load_raw("portforward")?, Some(original));
+    assert!(fg_config::confirm::read_state(directory.path()).is_none());
+    open_tcp_relay(primary, &backend).await?;
+    drop(blocked);
+
+    let (_, _, headers) = exchange(admin, preview(path, &candidate)?).await?;
+    assert_eq!(
+        exchange(admin, stage(headers.get(PREVIEW))?).await?.0,
+        StatusCode::OK
+    );
+    assert_eq!(exchange(admin, restart()?).await?.0, StatusCode::OK);
+    assert!(!ready(&mut logs).await?);
+    open_tcp_relay(primary, &backend).await?;
+    open_tcp_relay(secondary, &backend).await?;
+    let (status, body, _) = exchange(
+        admin,
+        request(Method::GET, "/api/system/confirm/offer", &Value::Null)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["modules"], json!(["portforward"]));
+    let proof = body["confirmationProof"]
+        .as_str()
+        .context("confirmation proof")?;
+    confirm(admin, &origin, &cookie, proof).await?;
+    assert!(fg_config::confirm::read_state(directory.path()).is_none());
+    let saved = store
+        .load_raw("portforward")?
+        .context("saved configuration")?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&saved)?["rules"][0]["listen_ports"],
+        candidate["listen_ports"]
+    );
+    Ok(())
+}
+
+async fn open_tcp_relay(
+    listener: SocketAddr,
+    backend: &TcpListener,
+) -> Result<(TcpStream, TcpStream)> {
+    timeout(DEADLINE, async {
+        let mut client = TcpStream::connect(listener).await?;
+        client.write_all(b"before").await?;
+        let (mut target, _) = backend.accept().await?;
+        let mut bytes = [0; 6];
+        target.read_exact(&mut bytes).await?;
+        assert_eq!(&bytes, b"before");
+        Ok((client, target))
+    })
+    .await?
+}
+
 async fn confirm(admin: SocketAddr, origin: &str, cookie: &str, proof: &str) -> Result<()> {
     timeout(DEADLINE, async {
         let mut upgrade =

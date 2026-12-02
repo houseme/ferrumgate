@@ -30,6 +30,7 @@ use super::listener_preflight::{preview_header, preview_mac, receipt};
 
 const CONFIG: &str = "portforward";
 const PREVIEW_DOMAIN: &[u8] = b"ferrumgate:portforward-batch-enable:v1\0";
+const TCP_APPEND_PREVIEW_DOMAIN: &[u8] = b"ferrumgate:portforward-tcp-append:v1\0";
 const UDP_APPEND_PREVIEW_DOMAIN: &[u8] = b"ferrumgate:portforward-udp-append:v1\0";
 const ACTIVATION: &str = "x-ferrumgate-activation";
 const MAX_CONFIG_WORKERS: usize = 2;
@@ -89,7 +90,7 @@ pub(super) fn check_listener_candidate(
             })?;
             let tag = if eligible && findings.is_empty() {
                 Some(receipt(
-                    udp_append_preview_mac(signing_key, raw.as_deref(), key, &rule).map_err(
+                    listener_append_preview_mac(signing_key, raw.as_deref(), key, &rule).map_err(
                         |_| {
                             ApiError::new(
                                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -144,18 +145,25 @@ fn replacement_listeners(
     }
     validate_save_size(&config)?;
     let (tcp, udp) = routes::added_listeners(&previous, &config)?;
-    let eligible = tcp.is_empty()
-        && udp.len() == 1
-        && previous
-            .rules
-            .iter()
-            .find(|rule| rule.key == key)
-            .is_some_and(|saved| is_udp_append(saved, &replacement));
+    let eligible = previous
+        .rules
+        .iter()
+        .find(|rule| rule.key == key)
+        .is_some_and(|saved| {
+            is_listener_append(saved, &replacement)
+                && match (saved.protocols.as_slice(), tcp.as_slice(), udp.as_slice()) {
+                    ([ForwardProtocol::Tcp], [listener], []) => {
+                        tcp_append_has_fixed_targets(saved, *listener)
+                    }
+                    ([ForwardProtocol::Udp], [], [_]) => true,
+                    _ => false,
+                }
+        });
     Ok((tcp, udp, eligible))
 }
 
-fn is_udp_append(saved: &Rule, replacement: &Rule) -> bool {
-    if !saved.enable || saved.protocols != [ForwardProtocol::Udp] || saved.auto_firewall {
+fn is_listener_append(saved: &Rule, replacement: &Rule) -> bool {
+    if !saved.enable || saved.auto_firewall {
         return false;
     }
     if *saved
@@ -176,16 +184,42 @@ fn is_udp_append(saved: &Rule, replacement: &Rule) -> bool {
     after.ports.len() == before.ports.len() + 1 && after.ports.starts_with(&before.ports)
 }
 
-fn udp_append_preview_mac(
+fn tcp_append_has_fixed_targets(rule: &Rule, listener: SocketAddr) -> bool {
+    let shared_port = fg_net::ports::parse_ports(&rule.target_ports)
+        .ok()
+        .and_then(|ports| match ports.ports.as_slice() {
+            [port] => Some(*port),
+            _ => None,
+        });
+    rule.target_addresses.iter().all(|address| {
+        // A bare target needs one shared port so it cannot inherit the new listener port.
+        let target = address
+            .parse::<SocketAddr>()
+            .ok()
+            .or_else(|| Some(SocketAddr::new(address.parse().ok()?, shared_port?)));
+        target.is_some_and(|target| {
+            // IPv4-mapped IPv6 and IPv4 spellings can reach the same listener.
+            target.port() != listener.port()
+                || target.ip().to_canonical() != listener.ip().to_canonical()
+        })
+    })
+}
+
+fn listener_append_preview_mac(
     signing_key: &[u8],
     raw: Option<&[u8]>,
     key: String,
     rule: &Rule,
 ) -> serde_json::Result<hmac::SimpleHmac<sha2::Sha256>> {
-    // Use a distinct domain from batch-enable receipts. Both the path and
-    // every typed request field are covered even when the path sets rule.key.
+    // Keep the two transports and batch enable separate. The path and all
+    // typed request fields are covered even when the path sets rule.key.
+    let domain = if rule.protocols == [ForwardProtocol::Tcp] {
+        TCP_APPEND_PREVIEW_DOMAIN
+    } else {
+        UDP_APPEND_PREVIEW_DOMAIN
+    };
     Ok(preview_mac(
-        UDP_APPEND_PREVIEW_DOMAIN,
+        domain,
         signing_key,
         raw,
         true,
@@ -356,11 +390,11 @@ pub(super) fn mount(
             "/api/portforward/rules/{key}",
             "Replace port forwarding rule",
             RouteModels::default()
-                .optional_header(PORTFORWARD_LISTENER_PREVIEW, "Exact secondary UDP listener append candidate receipt from access path preflight")
+                .optional_header(PORTFORWARD_LISTENER_PREVIEW, "Exact secondary TCP or UDP listener append candidate receipt from access path preflight")
                 .optional_header(CONFIRM_HEADER, "Send 1 with the preflight receipt to stage a guarded restart from a direct administrator session")
                 .response_header(ACTIVATION, "Whether the changed rule can reload or requires restart")
                 .error_response(StatusCode::CONFLICT, "The candidate or saved configuration changed, another confirmation is pending, or port forwarding is disabled")
-                .error_response(StatusCode::PRECONDITION_REQUIRED, "A guarded UDP listener append requires the replacement preflight receipt"),
+                .error_response(StatusCode::PRECONDITION_REQUIRED, "A guarded listener append requires the replacement preflight receipt"),
             {
                 let admin = admin.clone();
                 move |key: Result<Path<String>, PathRejection>,
@@ -374,14 +408,14 @@ pub(super) fn mount(
                     let tag = preview_header(&headers, PORTFORWARD_LISTENER_PREVIEW, "invalid port forwarding preview receipt")
                         .map_err(|error| Failure::Api(error.status, error.message))?;
                     if matches!(kind, ChangeKind::GuardedRestart(_)) && tag.is_none() {
-                        return Err(Failure::Api(StatusCode::PRECONDITION_REQUIRED, "guarded UDP listener append requires a preflight receipt"));
+                        return Err(Failure::Api(StatusCode::PRECONDITION_REQUIRED, "guarded listener append requires a preflight receipt"));
                     }
                     let key = item_key(key)?;
                     let signing_key = admin.preview_key;
                     admin.change_with_snapshot(kind, move |config, raw| {
                         if let Some(tag) = tag {
                             let matches = match signing_key {
-                                Some(signing_key) => udp_append_preview_mac(&signing_key, raw, key.clone(), &rule)
+                                Some(signing_key) => listener_append_preview_mac(&signing_key, raw, key.clone(), &rule)
                                     .map_err(|_| internal("could not serialize port forwarding rule"))?
                                     .verify_slice(&tag).is_ok(),
                                 None => false,
@@ -692,6 +726,42 @@ fn internal(message: &'static str) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarded_tcp_append_requires_a_fixed_upstream_distinct_from_the_new_listener() {
+        let eligible = |target: &str, mapped: &str| {
+            let saved = Rule {
+                key: "edge".into(),
+                enable: true,
+                protocols: vec![ForwardProtocol::Tcp],
+                listen_address: "127.0.0.1".into(),
+                listen_ports: "16443".into(),
+                target_addresses: vec![target.into()],
+                target_ports: mapped.into(),
+                ..Rule::default()
+            };
+            replacement_listeners(
+                FileConfig {
+                    rules: vec![saved.clone()],
+                    ..FileConfig::default()
+                },
+                "edge",
+                Rule {
+                    listen_ports: "16443,16445".into(),
+                    ..saved
+                },
+            )
+            .map(|(_, _, eligible)| eligible)
+        };
+        assert!(matches!(eligible("127.0.0.1:16444", ""), Ok(true)));
+        assert!(matches!(eligible("127.0.0.1", "16444"), Ok(true)));
+        assert!(matches!(eligible("127.0.0.2", ""), Ok(false)));
+        assert!(eligible("127.0.0.1:16445", "").is_err());
+        assert!(matches!(
+            eligible("[::ffff:127.0.0.1]:16445", ""),
+            Ok(false)
+        ));
+    }
 
     #[test]
     fn batch_preflight_rejects_a_same_length_configuration_change_during_probes()
