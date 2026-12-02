@@ -16,7 +16,9 @@ use crate::{
     CONFIG_NAME,
     model::{AuthKind, ConnKind, Connection, FileConfig, HostKey, Preset, Settings, limits},
     ssh::{verify_host_key, verify_sftp},
-    validate::{is_secret_placeholder, normalize_settings, valid_fingerprint},
+    validate::{
+        is_secret_placeholder, normalize_settings, valid_fingerprint, valid_sftp_directory,
+    },
 };
 
 const MAX_INVENTORY_CONFIG_BYTES: usize = 1024 * 1024;
@@ -80,6 +82,8 @@ pub enum SftpCheckError {
     ModuleTwoFaRequired,
     AuthenticationFailed,
     SubsystemFailed,
+    DirectoryNotConfigured,
+    DirectoryUnverified,
 }
 
 impl From<HostKeyCheckError> for SftpCheckError {
@@ -190,6 +194,20 @@ impl WebTerminalInventory {
     /// Authenticates a configured password target and initializes SFTP once.
     /// The check shares the handshake limit and cannot retain a remote session.
     pub async fn check_sftp(&self, key: &str) -> Result<(), SftpCheckError> {
+        self.check_sftp_target(key, false).await
+    }
+
+    /// Checks the current SFTP metadata for the one configured directory path.
+    /// Its result describes only the metadata observed during this request.
+    pub async fn check_sftp_directory(&self, key: &str) -> Result<(), SftpCheckError> {
+        self.check_sftp_target(key, true).await
+    }
+
+    async fn check_sftp_target(
+        &self,
+        key: &str,
+        directory_check: bool,
+    ) -> Result<(), SftpCheckError> {
         let target = self.host_key_target(key)?;
         let mut policy = self.outbound.clone().ok_or(HostKeyCheckError::Restricted)?;
         let permit = Arc::clone(&self.host_key_checks)
@@ -201,13 +219,21 @@ impl WebTerminalInventory {
         let check = async move {
             // Keep the permit in the worker until any blocking config read
             // finishes, even if the request times out or is cancelled.
-            let (_permit, username, password) = tokio::task::spawn_blocking(move || {
-                let (username, password) = sftp_credentials(&store, &digest, &key)?;
-                Ok::<_, SftpCheckError>((permit, username, password))
-            })
+            let (_permit, (username, password, directory)) =
+                tokio::task::spawn_blocking(move || {
+                    let config = sftp_config(&store, &digest, &key, directory_check)?;
+                    Ok::<_, SftpCheckError>((permit, config))
+                })
+                .await
+                .map_err(|_| SftpCheckError::ConfigurationChanged)??;
+            verify_sftp(
+                target.address,
+                &target.host_key,
+                &username,
+                &password,
+                directory.as_deref(),
+            )
             .await
-            .map_err(|_| SftpCheckError::ConfigurationChanged)??;
-            verify_sftp(target.address, &target.host_key, &username, &password).await
         };
         tokio::select! {
             biased;
@@ -239,11 +265,12 @@ fn outbound_restricted(settings: &Arc<GlobalSettings>) -> bool {
             .any(|id| id == "webterminal")
 }
 
-fn sftp_credentials(
+fn sftp_config(
     store: &ConfigStore,
     digest: &[u8; 32],
     key: &str,
-) -> Result<(String, String), SftpCheckError> {
+    directory_check: bool,
+) -> Result<(String, String, Option<String>), SftpCheckError> {
     let bytes = store
         .load_raw(CONFIG_NAME)
         .map_err(|_| SftpCheckError::ConfigurationChanged)?
@@ -275,7 +302,17 @@ fn sftp_credentials(
     {
         return Err(HostKeyCheckError::NotConfigured.into());
     }
-    Ok((username.to_owned(), connection.auth.password))
+    let directory = if directory_check {
+        Some(
+            connection
+                .sftp_directory
+                .filter(|path| valid_sftp_directory(path))
+                .ok_or(SftpCheckError::DirectoryNotConfigured)?,
+        )
+    } else {
+        None
+    };
+    Ok((username.to_owned(), connection.auth.password, directory))
 }
 
 impl ConnectionEntry {

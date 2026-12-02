@@ -330,6 +330,9 @@ pub struct Connection {
     pub shortcuts: Vec<Shortcut>,
     /// Saved directories for the file manager's quick access.
     pub quick_access: Vec<String>,
+    /// Fixed remote path for the administrator's SFTP directory metadata check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sftp_directory: Option<String>,
 }
 
 impl Default for Connection {
@@ -355,6 +358,7 @@ impl Default for Connection {
             env: Vec::new(),
             shortcuts: Vec::new(),
             quick_access: Vec::new(),
+            sftp_directory: None,
         }
     }
 }

@@ -36,6 +36,7 @@ pub(super) fn mount(router: ApiRouter, inventory: &WebTerminalInventory) -> ApiR
     let settings = connections.clone();
     let probes = connections.clone();
     let sftp = connections.clone();
+    let sftp_directory = connections.clone();
     router
         .route(
             Method::GET,
@@ -83,6 +84,18 @@ pub(super) fn mount(router: ApiRouter, inventory: &WebTerminalInventory) -> ApiR
             move |Path(key): Path<String>| async move {
                 sftp.check_sftp(&key).await.map_err(sftp_check_error)?;
                 Ok::<_, ApiError>(Json(json!({ "ready": true })))
+            },
+        )
+        .route(
+            Method::POST,
+            "/api/webterminal/security/sftp-directory-check/{key}",
+            "Check current SFTP metadata for the configured directory",
+            move |Path(key): Path<String>| async move {
+                sftp_directory
+                    .check_sftp_directory(&key)
+                    .await
+                    .map_err(sftp_check_error)?;
+                Ok::<_, ApiError>(Json(json!({ "verified": true })))
             },
         )
 }
@@ -136,6 +149,14 @@ fn sftp_check_error(error: SftpCheckError) -> ApiError {
         SftpCheckError::SubsystemFailed => (
             StatusCode::BAD_GATEWAY,
             "SSH server did not initialize SFTP",
+        ),
+        SftpCheckError::DirectoryNotConfigured => (
+            StatusCode::NOT_FOUND,
+            "a canonical SFTP directory path is not configured",
+        ),
+        SftpCheckError::DirectoryUnverified => (
+            StatusCode::BAD_GATEWAY,
+            "SFTP server did not confirm the configured directory metadata",
         ),
     };
     ApiError::new(status, message)

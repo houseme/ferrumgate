@@ -104,7 +104,10 @@ struct TestSshState {
     auth_attempts: Arc<AtomicUsize>,
     exec_log: Arc<Mutex<Vec<String>>>,
     sftp_root: PathBuf,
+    sftp_log: SftpLog,
 }
+
+type SftpLog = Arc<Mutex<Vec<(&'static str, SftpString)>>>;
 
 struct TestSshConn {
     state: TestSshState,
@@ -226,7 +229,10 @@ impl ServerHandler for TestSshConn {
             && let Some(ch) = self.channels.remove(&channel)
         {
             session.channel_success(channel)?;
-            let handler = FsSftpServer::new(self.state.sftp_root.clone());
+            let handler = FsSftpServer::new(
+                self.state.sftp_root.clone(),
+                Arc::clone(&self.state.sftp_log),
+            );
             tokio::spawn(async move {
                 russh_sftp::server::run(ch.into_stream(), handler).await;
             });
@@ -243,25 +249,27 @@ struct FsSftpServer {
     next_handle: u64,
     files: HashMap<SftpHandle, PathBuf>,
     dirs: HashMap<SftpHandle, (PathBuf, bool)>,
+    log: SftpLog,
 }
 
 impl FsSftpServer {
-    fn new(root: PathBuf) -> Self {
+    fn new(root: PathBuf, log: SftpLog) -> Self {
         Self {
             root,
             next_handle: 1,
             files: HashMap::new(),
             dirs: HashMap::new(),
+            log,
         }
     }
 
-    fn resolve(&self, path: &str) -> PathBuf {
-        let rel = path.trim_start_matches('/');
-        if rel.is_empty() {
-            self.root.clone()
-        } else {
-            self.root.join(rel)
-        }
+    fn resolve(&self, path: &SftpString) -> Result<PathBuf, SftpStatus> {
+        let path = std::str::from_utf8(path.as_bytes()).map_err(|_| SftpStatus::BadMessage)?;
+        Ok(self.root.join(path.trim_start_matches('/')))
+    }
+
+    fn record(&self, operation: &'static str, path: &SftpString) {
+        self.log.lock().unwrap().push((operation, path.clone()));
     }
 
     fn alloc_handle(&mut self) -> SftpHandle {
@@ -276,8 +284,7 @@ impl FsSftpServer {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let file_type = if meta.is_dir() { 0o040000 } else { 0o100000 };
-            attrs.permissions = Some(file_type | (meta.permissions().mode() & 0o7777));
+            attrs.permissions = Some(meta.permissions().mode());
         }
         attrs
     }
@@ -306,7 +313,8 @@ impl SftpServerHandler for FsSftpServer {
         pflags: OpenFlags,
         _attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
-        let full = self.resolve(filename.as_str());
+        self.record("open", &filename);
+        let full = self.resolve(&filename)?;
         if pflags.contains(OpenFlags::CREATE) || pflags.contains(OpenFlags::TRUNCATE) {
             if let Some(parent) = full.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -365,7 +373,7 @@ impl SftpServerHandler for FsSftpServer {
     }
 
     async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
-        let full = self.resolve(path.as_str());
+        let full = self.resolve(&path)?;
         let meta = std::fs::metadata(&full).map_err(|_| SftpStatus::NoSuchFile)?;
         Ok(Attrs {
             id,
@@ -374,7 +382,30 @@ impl SftpServerHandler for FsSftpServer {
     }
 
     async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
-        self.stat(id, path).await
+        self.record("lstat", &path);
+        let full = self.resolve(&path)?;
+        let meta = std::fs::symlink_metadata(&full).map_err(|_| SftpStatus::NoSuchFile)?;
+        Ok(Attrs {
+            id,
+            attrs: Self::attrs_of(&meta),
+        })
+    }
+
+    async fn realpath(&mut self, id: u32, path: SftpString) -> Result<Name, Self::Error> {
+        self.record("realpath", &path);
+        let root = self.root.canonicalize().map_err(|_| SftpStatus::Failure)?;
+        let full = self
+            .resolve(&path)?
+            .canonicalize()
+            .map_err(|_| SftpStatus::NoSuchFile)?;
+        let relative = full
+            .strip_prefix(root)
+            .map_err(|_| SftpStatus::PermissionDenied)?;
+        let name = relative.to_str().ok_or(SftpStatus::Failure)?;
+        Ok(Name {
+            id,
+            files: vec![File::dummy(format!("/{name}"))],
+        })
     }
 
     async fn setstat(
@@ -383,7 +414,7 @@ impl SftpServerHandler for FsSftpServer {
         path: SftpString,
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
-        let full = self.resolve(path.as_str());
+        let full = self.resolve(&path)?;
         if !full.exists() {
             return Err(SftpStatus::NoSuchFile);
         }
@@ -401,13 +432,14 @@ impl SftpServerHandler for FsSftpServer {
         path: SftpString,
         _attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
-        let full = self.resolve(path.as_str());
+        let full = self.resolve(&path)?;
         std::fs::create_dir_all(&full).map_err(|_| SftpStatus::Failure)?;
         Ok(ok_status(id))
     }
 
     async fn opendir(&mut self, id: u32, path: SftpString) -> Result<Handle, Self::Error> {
-        let full = self.resolve(path.as_str());
+        self.record("opendir", &path);
+        let full = self.resolve(&path)?;
         if !full.is_dir() {
             return Err(SftpStatus::NoSuchFile);
         }
@@ -417,6 +449,7 @@ impl SftpServerHandler for FsSftpServer {
     }
 
     async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
+        self.record("readdir", &SftpString::default());
         let Some((path, done)) = self.dirs.get_mut(&handle) else {
             return Err(SftpStatus::NoSuchFile);
         };
@@ -435,13 +468,13 @@ impl SftpServerHandler for FsSftpServer {
     }
 
     async fn remove(&mut self, id: u32, filename: SftpString) -> Result<Status, Self::Error> {
-        let full = self.resolve(filename.as_str());
+        let full = self.resolve(&filename)?;
         std::fs::remove_file(&full).map_err(|_| SftpStatus::NoSuchFile)?;
         Ok(ok_status(id))
     }
 
     async fn rmdir(&mut self, id: u32, path: SftpString) -> Result<Status, Self::Error> {
-        let full = self.resolve(path.as_str());
+        let full = self.resolve(&path)?;
         std::fs::remove_dir(&full).map_err(|_| SftpStatus::Failure)?;
         Ok(ok_status(id))
     }
@@ -452,8 +485,8 @@ impl SftpServerHandler for FsSftpServer {
         oldpath: SftpString,
         newpath: SftpString,
     ) -> Result<Status, Self::Error> {
-        let old = self.resolve(oldpath.as_str());
-        let new = self.resolve(newpath.as_str());
+        let old = self.resolve(&oldpath)?;
+        let new = self.resolve(&newpath)?;
         std::fs::rename(&old, &new).map_err(|_| SftpStatus::Failure)?;
         Ok(ok_status(id))
     }
@@ -465,6 +498,7 @@ struct RunningTestSsh {
     auth_attempts: Arc<AtomicUsize>,
     exec_log: Arc<Mutex<Vec<String>>>,
     sftp_root: PathBuf,
+    sftp_log: SftpLog,
     _sftp_dir: tempfile::TempDir,
 }
 
@@ -482,6 +516,7 @@ async fn start_ssh_server(
     let sftp_root = sftp_dir.path().to_path_buf();
     let auth_attempts = Arc::new(AtomicUsize::new(0));
     let exec_log = Arc::new(Mutex::new(Vec::new()));
+    let sftp_log = SftpLog::default();
 
     let state = TestSshState {
         expected_user: expected_user.to_owned(),
@@ -490,6 +525,7 @@ async fn start_ssh_server(
         auth_attempts: Arc::clone(&auth_attempts),
         exec_log: Arc::clone(&exec_log),
         sftp_root: sftp_root.clone(),
+        sftp_log: Arc::clone(&sftp_log),
     };
 
     let cfg = Arc::new(russh::server::Config {
@@ -524,6 +560,7 @@ async fn start_ssh_server(
         auth_attempts,
         exec_log,
         sftp_root,
+        sftp_log,
         _sftp_dir: sftp_dir,
     }
 }
@@ -547,13 +584,12 @@ fn make_ssh_conn(port: u16, password: &str) -> Connection {
 }
 
 fn host_key_probe_inventory(
+    store: &Arc<ConfigStore>,
     connections: Vec<Connection>,
 ) -> (
     WebTerminalInventory,
     tokio::sync::watch::Sender<Arc<fg_core::settings::Settings>>,
 ) {
-    let dir = tempfile::tempdir().unwrap();
-    let store = ConfigStore::open(dir.path()).unwrap();
     store
         .save(
             "webterminal",
@@ -564,7 +600,7 @@ fn host_key_probe_inventory(
         )
         .unwrap();
     let (settings, policy) = tokio::sync::watch::channel(Arc::default());
-    let inventory = WebTerminalInventory::configured(&store)
+    let inventory = WebTerminalInventory::configured(store)
         .unwrap()
         .unwrap()
         .with_outbound_policy(policy);
@@ -582,7 +618,9 @@ async fn host_key_probe_verifies_pinned_identity_without_authentication() {
     let mut mismatched = pinned.clone();
     mismatched.key = "aabbccddeefe".into();
     mismatched.host_key.as_mut().unwrap().fingerprint = format!("SHA256:{}", "A".repeat(43));
-    let (inventory, _policy) = host_key_probe_inventory(vec![pinned, mismatched]);
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigStore::open(dir.path()).unwrap();
+    let (inventory, _policy) = host_key_probe_inventory(&store, vec![pinned, mismatched]);
     assert_eq!(inventory.check_host_key("aabbccddeeff").await, Ok(()));
     assert_eq!(
         inventory.check_host_key("aabbccddeefe").await,
@@ -640,6 +678,7 @@ async fn sftp_check_requires_a_pin_and_the_startup_configuration() {
     assert_eq!(inventory.check_sftp("aabbccddeeff").await, Ok(()));
     assert_eq!(server.auth_attempts.load(Ordering::SeqCst), 2);
     assert!(server.exec_log.lock().unwrap().is_empty());
+    assert!(server.sftp_log.lock().unwrap().is_empty());
     assert!(server.sftp_root.read_dir().unwrap().next().is_none());
 
     config.security.two_fa_enabled = true;
@@ -655,8 +694,122 @@ async fn sftp_check_requires_a_pin_and_the_startup_configuration() {
     assert_eq!(server.auth_attempts.load(Ordering::SeqCst), 2);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn sftp_directory_check_observes_only_the_configured_canonical_path() {
+    use fg_webterminal::model::FileConfig;
+    use std::{fs, os::unix::fs::symlink};
+
+    let server = start_ssh_server(vec![ed25519_key_from_seed(3)], "alice", "secret", None).await;
+    let reports = server.sftp_root.join("reports");
+    let file = reports.join("file");
+    fs::create_dir_all(reports.join("daily")).unwrap();
+    fs::write(&file, b"fixture entry").unwrap();
+    symlink(&reports, server.sftp_root.join("alias")).unwrap();
+    symlink(reports.join("daily"), reports.join("alias")).unwrap();
+
+    let mut pinned = make_ssh_conn(server.port, "secret");
+    pinned.host_key = Some(HostKey {
+        key_type: Some(HostKeyType::Ed25519),
+        fingerprint: server.host_key_fp.clone(),
+    });
+    let paths = [
+        (None, Err(SftpCheckError::DirectoryNotConfigured)),
+        (Some("reports"), Err(SftpCheckError::DirectoryNotConfigured)),
+        (
+            Some("/reports/../reports"),
+            Err(SftpCheckError::DirectoryNotConfigured),
+        ),
+        (Some("/"), Err(SftpCheckError::DirectoryNotConfigured)),
+        (Some("/reports/daily"), Ok(())),
+        (
+            Some("/reports/file"),
+            Err(SftpCheckError::DirectoryUnverified),
+        ),
+        (
+            Some("/alias/daily"),
+            Err(SftpCheckError::DirectoryUnverified),
+        ),
+        (
+            Some("/reports/alias"),
+            Err(SftpCheckError::DirectoryUnverified),
+        ),
+    ];
+    let mut connections: Vec<_> = paths
+        .iter()
+        .enumerate()
+        .map(|(index, (path, _))| Connection {
+            key: format!("{index:012x}"),
+            sftp_directory: path.map(str::to_owned),
+            ..pinned.clone()
+        })
+        .collect();
+    pinned.key = "aabbccddeeff".into();
+    pinned.sftp_directory = Some("/reports/daily".into());
+    pinned.host_key.as_mut().unwrap().fingerprint = format!("SHA256:{}", "A".repeat(43));
+    connections.push(pinned);
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = ConfigStore::open(directory.path()).unwrap();
+    let mut config = FileConfig {
+        connections,
+        ..Default::default()
+    };
+    store.save("webterminal", &config).unwrap();
+    let (_settings, policy) = tokio::sync::watch::channel(Arc::default());
+    let inventory = WebTerminalInventory::configured(&store)
+        .unwrap()
+        .unwrap()
+        .with_outbound_policy(policy);
+
+    assert_eq!(
+        inventory.check_sftp_directory("aabbccddeeff").await,
+        Err(SftpCheckError::HostKey(HostKeyCheckError::Mismatch))
+    );
+    for (index, (_, expected)) in paths.into_iter().enumerate() {
+        assert_eq!(
+            inventory
+                .check_sftp_directory(&format!("{index:012x}"))
+                .await,
+            expected,
+            "configured path {index}",
+        );
+    }
+    assert_eq!(server.auth_attempts.load(Ordering::SeqCst), 4);
+    assert!(server.exec_log.lock().unwrap().is_empty());
+    assert_eq!(
+        *server.sftp_log.lock().unwrap(),
+        [
+            ("realpath", SftpString::from("/reports/daily")),
+            ("lstat", SftpString::from("/reports/daily")),
+            ("realpath", SftpString::from("/reports/file")),
+            ("lstat", SftpString::from("/reports/file")),
+            ("realpath", SftpString::from("/alias/daily")),
+            ("realpath", SftpString::from("/reports/alias")),
+        ]
+    );
+    assert_eq!(fs::read(file).unwrap(), b"fixture entry");
+
+    config.connections[4].sftp_directory = Some("/reports".into());
+    store.save("webterminal", &config).unwrap();
+    assert_eq!(
+        inventory.check_sftp_directory("000000000004").await,
+        Err(SftpCheckError::ConfigurationChanged)
+    );
+    assert_eq!(server.auth_attempts.load(Ordering::SeqCst), 4);
+}
+
 #[tokio::test]
 async fn host_key_probe_closes_pending_kex_when_outbound_policy_changes() {
+    assert_pending_kex_cancelled(false).await;
+}
+
+#[tokio::test]
+async fn sftp_directory_check_closes_pending_kex_when_outbound_policy_changes() {
+    assert_pending_kex_cancelled(true).await;
+}
+
+async fn assert_pending_kex_cancelled(directory_check: bool) {
     use tokio::io::AsyncBufReadExt;
     use tokio::time::timeout;
 
@@ -666,8 +819,20 @@ async fn host_key_probe_closes_pending_kex_when_outbound_policy_changes() {
         key_type: Some(HostKeyType::Ed25519),
         fingerprint: format!("SHA256:{}", "A".repeat(43)),
     });
-    let (inventory, policy) = host_key_probe_inventory(vec![pinned]);
-    let in_flight = tokio::spawn(async move { inventory.check_host_key("aabbccddeeff").await });
+    pinned.sftp_directory = Some("/reports".into());
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigStore::open(dir.path()).unwrap();
+    let (inventory, policy) = host_key_probe_inventory(&store, vec![pinned]);
+    let in_flight = tokio::spawn(async move {
+        if directory_check {
+            inventory.check_sftp_directory("aabbccddeeff").await
+        } else {
+            inventory
+                .check_host_key("aabbccddeeff")
+                .await
+                .map_err(SftpCheckError::from)
+        }
+    });
     let wait = Duration::from_secs(2);
     let (mut peer, _) = timeout(wait, listener.accept()).await.unwrap().unwrap();
     peer.write_all(b"SSH-2.0-fixture\r\n").await.unwrap();
@@ -686,7 +851,7 @@ async fn host_key_probe_closes_pending_kex_when_outbound_policy_changes() {
     policy.send_replace(Arc::new(locked_down));
     assert_eq!(
         timeout(wait, in_flight).await.unwrap().unwrap(),
-        Err(HostKeyCheckError::Restricted)
+        Err(SftpCheckError::HostKey(HostKeyCheckError::Restricted))
     );
     let closed = timeout(wait, peer.read_to_end(&mut Vec::new()))
         .await

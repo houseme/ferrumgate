@@ -24,6 +24,7 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const CONNECTIONS: &str = "/api/webterminal/connections";
 const HOST_KEY_CHECK: &str = "/api/webterminal/security/host-key-check/012345abcdef";
 const SFTP_CHECK: &str = "/api/webterminal/security/sftp-check/012345abcdef";
+const SFTP_DIRECTORY_CHECK: &str = "/api/webterminal/security/sftp-directory-check/012345abcdef";
 
 async fn start(store: &ConfigStore) -> Result<(Child, SocketAddr)> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
@@ -141,6 +142,7 @@ async fn ssh_host_key_check_requires_admin_session_and_live_outbound_permission(
                 "port": target.local_addr()?.port(),
                 "username": "fixture-user",
                 "auth": {"kind":"password", "password":"fixture-sftp-password"},
+                "sftpDirectory": "/fixture-directory",
                 "hostKey": {"keyType":"ed25519", "fingerprint": fingerprint}
             }, {
                 "key": "012345abcde0",
@@ -159,7 +161,7 @@ async fn ssh_host_key_check_requires_admin_session_and_live_outbound_permission(
     )?;
     let original = store.load_raw("webterminal")?;
     let (mut child, addr) = start(&store).await?;
-    for path in [HOST_KEY_CHECK, SFTP_CHECK] {
+    for path in [HOST_KEY_CHECK, SFTP_CHECK, SFTP_DIRECTORY_CHECK] {
         assert_eq!(
             request(addr, Method::POST, path, None).await?.0,
             StatusCode::UNAUTHORIZED
@@ -201,7 +203,7 @@ async fn ssh_host_key_check_requires_admin_session_and_live_outbound_permission(
             .await
             .is_err()
     );
-    for path in [HOST_KEY_CHECK, SFTP_CHECK] {
+    for path in [HOST_KEY_CHECK, SFTP_CHECK, SFTP_DIRECTORY_CHECK] {
         let incoming = async {
             let (connection, _) = timeout(DEADLINE, target.accept()).await??;
             drop(connection);
@@ -219,13 +221,14 @@ async fn ssh_host_key_check_requires_admin_session_and_live_outbound_permission(
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert!(!error.to_string().contains(&fingerprint));
         assert!(!error.to_string().contains("fixture-sftp-password"));
+        assert!(!error.to_string().contains("fixture-directory"));
     }
     assert_eq!(store.load_raw("webterminal")?, original);
     child.kill().await?;
 
     store.save("ferrumgate", &json!({ "restrictOutbound": true }))?;
     let (mut child, addr) = start(&store).await?;
-    for path in [HOST_KEY_CHECK, SFTP_CHECK] {
+    for path in [HOST_KEY_CHECK, SFTP_CHECK, SFTP_DIRECTORY_CHECK] {
         assert_eq!(
             request_with_auth(
                 addr,

@@ -306,12 +306,13 @@ pub(crate) async fn verify_host_key(
     connect_pinned(address, host_key).await.map(|_| ())
 }
 
-/// Initializes only the SFTP protocol, then drops the transport.
+/// Initializes SFTP and optionally observes the metadata of a configured path.
 pub(crate) async fn verify_sftp(
     address: SocketAddr,
     host_key: &HostKey,
     username: &str,
     password: &str,
+    directory: Option<&str>,
 ) -> Result<(), SftpCheckError> {
     let (mut handle, _shutdown) = connect_pinned(address, host_key).await?;
     let auth = handle
@@ -329,8 +330,7 @@ pub(crate) async fn verify_sftp(
         .request_subsystem(true, "sftp")
         .await
         .map_err(|_| SftpCheckError::SubsystemFailed)?;
-    // Issue only SSH_FXP_INIT. The higher-level SftpSession may also
-    // request server-specific extensions during initialization.
+    // Initialize without requesting server-specific extensions.
     let session = russh_sftp::client::RawSftpSession::new(channel.into_stream());
     let version = session
         .init()
@@ -338,6 +338,23 @@ pub(crate) async fn verify_sftp(
         .map_err(|_| SftpCheckError::SubsystemFailed)?;
     if version.version != 3 {
         return Err(SftpCheckError::SubsystemFailed);
+    }
+    if let Some(path) = directory {
+        let canonical = session
+            .realpath(path)
+            .await
+            .map_err(|_| SftpCheckError::DirectoryUnverified)?;
+        if !matches!(canonical.files.as_slice(), [entry] if entry.filename.as_bytes() == path.as_bytes())
+        {
+            return Err(SftpCheckError::DirectoryUnverified);
+        }
+        let metadata = session
+            .lstat(path)
+            .await
+            .map_err(|_| SftpCheckError::DirectoryUnverified)?;
+        if !metadata.attrs.file_type().is_dir() {
+            return Err(SftpCheckError::DirectoryUnverified);
+        }
     }
     Ok(())
 }

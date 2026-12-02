@@ -157,6 +157,14 @@ pub fn validate(config: &FileConfig) -> Vec<Problem> {
 
     for (index, conn) in config.connections.iter().enumerate() {
         let prefix = format!("connections[{index}]");
+        if let Some(path) = &conn.sftp_directory
+            && !valid_sftp_directory(path)
+        {
+            problems.push(Problem {
+                field: format!("{prefix}.sftpDirectory"),
+                reason: "SFTP 检查目录必须是规范的非根绝对路径".into(),
+            });
+        }
         if conn.name.is_empty() {
             problems.push(Problem {
                 field: format!("{prefix}.name"),
@@ -252,6 +260,17 @@ pub fn validate(config: &FileConfig) -> Vec<Problem> {
         }
     }
     problems
+}
+
+pub(crate) fn valid_sftp_directory(path: &str) -> bool {
+    path.len() <= limits::PATH_MAX_CHARS
+        && !path.contains('\\')
+        && !path.chars().any(char::is_control)
+        && path.strip_prefix('/').is_some_and(|relative| {
+            relative
+                .split('/')
+                .all(|part| !matches!(part, "" | "." | "..") && part.trim() == part)
+        })
 }
 
 /// One host key's shape problems, if any.
