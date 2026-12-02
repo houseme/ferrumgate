@@ -293,6 +293,12 @@ fn validate_site(site: &Site, path: &str, problems: &mut Vec<Problem>) {
             reason: reason.to_owned(),
         });
     }
+    if let Err(reason) = site.upstream_tls_name() {
+        problems.push(Problem {
+            field: field("upstreamTlsServerName"),
+            reason: reason.to_owned(),
+        });
+    }
     if let Some(branding) = &site.login_branding {
         problems.extend(
             branding_problems(&branding.title, &branding.description).map(|(name, reason)| {
@@ -1208,6 +1214,47 @@ mod tests {
                 || problem.field.starts_with(&format!("{base}.userRoutes[3]"))),
             "{problems:?}"
         );
+    }
+
+    #[test]
+    fn wp23_fixed_upstream_tls_name_requires_a_verified_proxy_and_dns_identity() {
+        let mut site = proxy_site("s", &["a.test"]);
+        let check = |site: &Site| {
+            let mut problems = Vec::new();
+            validate_site(site, "sites[0]", &mut problems);
+            problems
+                .iter()
+                .any(|problem| problem.field == "sites[0].upstreamTlsServerName")
+        };
+
+        site.upstream_tls_server_name = " ORIGIN.INTERNAL.TEST. ".to_owned();
+        assert!(!check(&site));
+        assert_eq!(
+            site.upstream_tls_name().unwrap().unwrap().as_ref(),
+            "origin.internal.test"
+        );
+        for invalid in [
+            "127.0.0.1",
+            "2001:db8::1",
+            "*.internal.test",
+            "origin.internal.test:443",
+            "https://origin.internal.test",
+        ] {
+            site.upstream_tls_server_name = invalid.to_owned();
+            assert!(check(&site), "{invalid}");
+        }
+        site.upstream_tls_server_name = "origin.internal.test".to_owned();
+        site.insecure_skip_verify = true;
+        assert!(check(&site));
+        site.insecure_skip_verify = false;
+        site.upstream_sni_from_host = true;
+        assert!(check(&site));
+        site.upstream_sni_from_host = false;
+        site.upstream_h2c = true;
+        assert!(check(&site));
+        site.upstream_h2c = false;
+        site.site_type = "text".to_owned();
+        assert!(check(&site));
     }
 
     #[test]

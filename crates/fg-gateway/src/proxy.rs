@@ -22,11 +22,12 @@ use hyper::{
     },
     http::uri::{Authority, PathAndQuery, Scheme},
 };
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_rustls::{FixedServerNameResolver, HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
     client::legacy::{Client, Error as SendError, connect::HttpConnector},
     rt::{TokioExecutor, TokioTimer},
 };
+use rustls::pki_types::{DnsName, ServerName};
 use tokio::{
     sync::{Semaphore, oneshot},
     task::JoinSet,
@@ -201,19 +202,28 @@ pub(crate) struct UpstreamClients {
 }
 
 impl UpstreamClients {
-    fn new(connect_timeout: Duration, tls: &rustls::ClientConfig) -> Self {
+    fn new(
+        connect_timeout: Duration,
+        tls: &rustls::ClientConfig,
+        tls_name: Option<&DnsName<'static>>,
+    ) -> Self {
         let mut connector = HttpConnector::new();
         connector.enforce_http(false);
         connector.set_connect_timeout(Some(connect_timeout));
         connector.set_nodelay(true);
-        let http1 = HttpsConnectorBuilder::new()
-            .with_tls_config(tls.clone())
-            .https_or_http()
-            .enable_http1()
-            .wrap_connector(connector.clone());
-        let negotiated = HttpsConnectorBuilder::new()
-            .with_tls_config(tls.clone())
-            .https_or_http()
+        let builder = || {
+            let builder = HttpsConnectorBuilder::new()
+                .with_tls_config(tls.clone())
+                .https_or_http();
+            match tls_name {
+                Some(name) => builder.with_server_name_resolver(FixedServerNameResolver::new(
+                    ServerName::DnsName(name.clone()),
+                )),
+                None => builder,
+            }
+        };
+        let http1 = builder().enable_http1().wrap_connector(connector.clone());
+        let negotiated = builder()
             .enable_http1()
             .enable_http2()
             .wrap_connector(connector.clone());
@@ -255,20 +265,23 @@ pub(crate) struct Proxy {
 impl Proxy {
     pub fn new(mut routes: Routes, settings: &Settings, tls: rustls::ClientConfig) -> Self {
         let connect_timeout = milliseconds(settings.connect_timeout_ms);
-        let clients = UpstreamClients::new(connect_timeout, &tls);
+        let clients = UpstreamClients::new(connect_timeout, &tls, None);
         let mut overrides = HashMap::new();
         for route in routes.by_host.values_mut().flatten() {
-            if let RouteAction::Proxy(route) = &mut route.action
-                && let Some(timeout) = route
-                    .options
-                    .connect_timeout
-                    .filter(|&d| d != connect_timeout)
-            {
+            if let RouteAction::Proxy(route) = &mut route.action {
+                let timeout = route.options.connect_timeout.unwrap_or(connect_timeout);
+                let tls_name = &route.options.upstream_tls_name;
+                if timeout == connect_timeout && tls_name.is_none() {
+                    continue;
+                }
                 // Compile a pointer into the route so forwarding does not
-                // look up timeouts or construct a client per request.
+                // build a client per request or reuse connections verified
+                // against a different TLS identity at the same address.
                 let clients = overrides
-                    .entry(timeout)
-                    .or_insert_with(|| Arc::new(UpstreamClients::new(timeout, &tls)));
+                    .entry((timeout, tls_name.clone()))
+                    .or_insert_with(|| {
+                        Arc::new(UpstreamClients::new(timeout, &tls, tls_name.as_ref()))
+                    });
                 route.options.upstream_clients = Some(Arc::clone(clients));
             }
         }
@@ -352,15 +365,24 @@ impl Proxy {
         crate::health::monitor(self, &self.routes, events).await;
     }
 
-    pub async fn probe_http<B>(&self, request: Request<B>, h2c: bool) -> bool
+    pub async fn probe_http<B>(&self, request: Request<B>, route: &config::ProxyRoute) -> bool
     where
         RequestBody: From<B>,
     {
         let request = request.map(RequestBody::from);
-        let response = if h2c {
+        let response = if route.upstream_h2c {
             self.clients.h2c_client.request(request)
         } else {
-            self.clients.client.request(request)
+            let clients = if route.options.upstream_tls_name.is_some() {
+                route
+                    .options
+                    .upstream_clients
+                    .as_deref()
+                    .unwrap_or(&self.clients)
+            } else {
+                &self.clients
+            };
+            clients.client.request(request)
         };
         response
             .await

@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use rustls::pki_types::{DnsName, ServerName};
 use serde::{Deserialize, Serialize};
 
 use super::auth::login_page::LoginBranding;
@@ -264,6 +265,9 @@ pub struct Site {
     /// Use the visitor's hostname as SNI (and verify against it) toward
     /// HTTPS backends.
     pub upstream_sni_from_host: bool,
+    /// Fixed TLS server identity for this site's HTTPS backends.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub upstream_tls_server_name: String,
     pub pass_auth_cookies: bool,
     /// Backend timeouts; 0 = the default (connect/TLS 10s, header
     /// unlimited).
@@ -415,6 +419,7 @@ impl Default for Site {
             disable_keep_alives: false,
             send_proxy_protocol: false,
             upstream_sni_from_host: false,
+            upstream_tls_server_name: String::new(),
             pass_auth_cookies: false,
             timeouts_connect_secs: 0,
             timeouts_tls_secs: 0,
@@ -482,6 +487,25 @@ impl Site {
             return Err("timeoutsResponseSecs 范围是 1..=86400（0 表示使用默认值）");
         }
         Ok((seconds != 0).then(|| Duration::from_secs(u64::from(seconds))))
+    }
+
+    pub(crate) fn upstream_tls_name(&self) -> Result<Option<DnsName<'static>>, &'static str> {
+        let name = self.upstream_tls_server_name.trim();
+        if name.is_empty() {
+            return Ok(None);
+        }
+        if self.site_type.trim() != "proxy" {
+            return Err("upstreamTlsServerName requires a proxy site");
+        }
+        if self.upstream_sni_from_host || self.insecure_skip_verify || self.upstream_h2c {
+            return Err(
+                "upstreamTlsServerName requires verified TLS and is incompatible with upstreamSniFromHost and upstreamH2c",
+            );
+        }
+        match ServerName::try_from(name.to_ascii_lowercase()) {
+            Ok(ServerName::DnsName(name)) => Ok(Some(name)),
+            _ => Err("upstreamTlsServerName requires a valid DNS name"),
+        }
     }
 
     /// Validates static-site settings for configuration compilation and migration.

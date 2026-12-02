@@ -74,8 +74,11 @@ pub async fn compile_site_handler(site: &Site) -> Result<CompiledSiteHandler, Ve
         .map_err(|error| vec![format!("site {label}: compression: {error}")])?;
     site.validate_static_options()
         .map_err(|(field, error)| vec![format!("site {label}: {field}: {error}")])?;
+    let upstream_tls_name = site
+        .upstream_tls_name()
+        .map_err(|error| vec![format!("site {label}: {error}")])?;
     match site.site_type.as_str() {
-        "proxy" => compile_proxy_site(site, &label),
+        "proxy" => compile_proxy_site(site, &label, upstream_tls_name),
         "redirect" => {
             if site.redirect_to.contains('{') {
                 return SiteResponse::redirect_template(
@@ -237,6 +240,7 @@ fn compile_wp23_options(
         use_target_host: site.use_target_host,
         forwarded_headers: site.forwarded_headers,
         connect_timeout,
+        upstream_tls_name: None,
         upstream_clients: None,
         response_header_timeout,
         client_read_idle,
@@ -515,7 +519,11 @@ pub(crate) async fn compile_routes_with_state(
 /// Builds the proxy handler: one primary backend per target (the
 /// webservice model has no weights or backups) plus the optional health
 /// check. Backend-pool and health errors are collected together.
-fn compile_proxy_site(site: &Site, label: &str) -> Result<CompiledSiteHandler, Vec<String>> {
+fn compile_proxy_site(
+    site: &Site,
+    label: &str,
+    upstream_tls_name: Option<rustls::pki_types::DnsName<'static>>,
+) -> Result<CompiledSiteHandler, Vec<String>> {
     let mut errors = Vec::new();
     if site.targets.is_empty() {
         errors.push(format!(
@@ -581,6 +589,7 @@ fn compile_proxy_site(site: &Site, label: &str) -> Result<CompiledSiteHandler, V
     if !errors.is_empty() {
         return Err(errors);
     }
+    options.upstream_tls_name = upstream_tls_name;
     if !site.access_allow.is_empty() || !site.access_deny.is_empty() {
         let source_rule = SourceRule::compile(RawSourceRule {
             allow: (!site.access_allow.is_empty()).then(|| site.access_allow.clone()),

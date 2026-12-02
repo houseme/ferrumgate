@@ -156,7 +156,7 @@ async fn run_check(
                         http_body_util::Empty::<Bytes>::new(),
                     ))
                     .expect("validated probe request");
-                proxy.probe_http(request, route.upstream_h2c).await
+                proxy.probe_http(request, route).await
             } else {
                 let address = backend.authority.host().trim_matches(['[', ']']);
                 let port = backend.authority.port_u16().unwrap_or(

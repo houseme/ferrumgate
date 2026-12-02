@@ -143,6 +143,8 @@ pub(crate) struct SiteProxyOptions {
     pub forwarded_headers: bool,
     /// Optional override for the upstream TCP connection deadline.
     pub connect_timeout: Option<Duration>,
+    /// Optional fixed DNS identity for SNI and certificate verification.
+    pub upstream_tls_name: Option<rustls::pki_types::DnsName<'static>>,
     /// Shared by routes with matching overrides within the generation.
     pub upstream_clients: Option<Arc<crate::proxy::UpstreamClients>>,
     /// Per-site response header deadline; None falls back to the
@@ -205,6 +207,7 @@ impl Default for SiteProxyOptions {
             use_target_host: true,
             forwarded_headers: true,
             connect_timeout: None,
+            upstream_tls_name: None,
             upstream_clients: None,
             response_header_timeout: None,
             client_read_idle: None,

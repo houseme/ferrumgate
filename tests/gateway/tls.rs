@@ -5,6 +5,117 @@ use super::common::*;
 
 #[cfg(unix)]
 #[tokio::test]
+async fn directory_upstream_tls_identity_verifies_names_and_isolates_shared_targets() -> Result<()>
+{
+    use serde_json::json;
+    use std::sync::Arc;
+    use tokio::{sync::Notify, time::timeout};
+
+    const TLS_NAME: &str = "origin.fixture.test";
+    let directory = tempfile::tempdir()?;
+    let ca = Ca::new()?;
+    ca.write(directory.path())?;
+    let health = Arc::new(Notify::new());
+    let upstream = Origin::spawn({
+        let acceptor = ca.identity(TLS_NAME)?.acceptor(b"http/1.1")?;
+        let health = health.clone();
+        move |socket| {
+            let acceptor = acceptor.clone();
+            let health = health.clone();
+            async move {
+                let stream = acceptor.accept(socket).await?;
+                let sni = stream.get_ref().1.server_name().unwrap_or("").to_owned();
+                serve_http(stream, move |request| {
+                    if request.uri().path() == "/health" {
+                        health.notify_one();
+                    }
+                    let host = request.headers()["host"].to_str().unwrap_or("");
+                    let body = format!("{sni}|{host}");
+                    async move { hyper::Response::new(full(body)) }
+                })
+                .await
+            }
+        }
+    })
+    .await?;
+    let default_origin = Origin::spawn({
+        let acceptor = ca.identity("127.0.0.1")?.acceptor(b"http/1.1")?;
+        move |socket| {
+            let acceptor = acceptor.clone();
+            async move {
+                let stream = acceptor.accept(socket).await?;
+                serve_http(stream, |_| async { response("URI identity") }).await
+            }
+        }
+    })
+    .await?;
+    let plaintext = Origin::http("cleartext").await?;
+    let untrusted = Origin::spawn({
+        let acceptor = Ca::new()?.identity(TLS_NAME)?.acceptor(b"http/1.1")?;
+        move |socket| {
+            let acceptor = acceptor.clone();
+            async move {
+                let stream = acceptor.accept(socket).await?;
+                serve_http(stream, |_| async { response("untrusted origin") }).await
+            }
+        }
+    })
+    .await?;
+    let endpoint = format!("https://{}", upstream.addr);
+    let sites = [
+        json!({"key":"pinned","domains":["pinned.test"],"siteType":"proxy",
+               "targets":[endpoint],"upstreamTlsServerName":"ORIGIN.FIXTURE.TEST.",
+               "healthMode":"http","healthPath":"/health",
+               "locations":[{"prefix":"/clear","targets":[format!("http://{}", plaintext.addr)]}]}),
+        json!({"key":"different","domains":["different.test"],"siteType":"proxy",
+               "targets":[endpoint],"upstreamTlsServerName":"different.fixture.test"}),
+        json!({"key":"ip-mismatch","domains":["ip-mismatch.test"],"siteType":"proxy",
+               "targets":[endpoint]}),
+        json!({"key":"default","domains":["default.test"],"siteType":"proxy",
+               "targets":[format!("https://{}", default_origin.addr)]}),
+        json!({"key":"untrusted","domains":["untrusted.test"],"siteType":"proxy",
+               "targets":[format!("https://{}", untrusted.addr)],"upstreamTlsServerName":TLS_NAME}),
+    ];
+    std::fs::write(
+        directory.path().join("ferrumgate.json"),
+        serde_json::to_vec(&json!({"upstreamCaFile":"ca.pem"}))?,
+    )?;
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&json!({
+            "settings":{"enable":true},
+            "listeners":[{"key":"edge","enable":true,"listenIp":"127.0.0.1",
+                          "port":free_tcp_ports(1)?[0],"sites":sites}]
+        }))?,
+    )?;
+    let gateway = Gateway::spawn_directory(directory).await?;
+    timeout(DEADLINE, health.notified()).await?;
+    let mut client = http_client(connect(gateway.addr).await?).await?;
+    let pinned_body = format!("{TLS_NAME}|pinned.test");
+    assert_eq!(
+        get(&mut client, "pinned.test", "/").await?,
+        (200, Bytes::from(pinned_body.clone()))
+    );
+    for host in ["different.test", "ip-mismatch.test", "untrusted.test"] {
+        assert_eq!(get(&mut client, host, "/").await?.0, 502, "{host}");
+    }
+    assert_eq!(
+        get(&mut client, "pinned.test", "/").await?,
+        (200, Bytes::from(pinned_body))
+    );
+    assert_eq!(
+        get(&mut client, "pinned.test", "/clear").await?,
+        (200, Bytes::from_static(b"cleartext"))
+    );
+    assert_eq!(
+        get(&mut client, "default.test", "/").await?,
+        (200, Bytes::from_static(b"URI identity"))
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn directory_oidc_uses_tls_issuer_and_rotates_live_signing_state() -> Result<()> {
     use anyhow::Context as _;
     use fg_gateway::web::oidc::{keys::KeyPair, model::*, token::compute_pkce_s256};
