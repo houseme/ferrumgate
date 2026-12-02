@@ -51,6 +51,9 @@ pub struct Settings {
     pub registries: Vec<RegistryLogin>,
     /// Automatic image update check interval in hours (`0` disables auto-check).
     pub auto_check_hours: u32,
+    /// Full local Engine container IDs whose start action is available to administrators.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub start_allowed_container_ids: Vec<String>,
 }
 
 impl Default for Settings {
@@ -61,6 +64,7 @@ impl Default for Settings {
             mirrors: Vec::new(),
             registries: Vec::new(),
             auto_check_hours: 0,
+            start_allowed_container_ids: Vec::new(),
         }
     }
 }

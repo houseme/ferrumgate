@@ -8,7 +8,7 @@ use axum::{
     extract::{Path, Query},
     http::{Method, StatusCode},
 };
-use fg_admin::{ApiError, ApiRouter};
+use fg_admin::{ApiError, ApiRouter, RouteModels};
 use fg_config::{ConfigStore, Loaded};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::Value;
@@ -32,12 +32,20 @@ const MAX_INFO_BYTES: usize = 256 * 1024;
 const MAX_CONTAINER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESOURCE_LIST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESOURCE_LIST_ITEMS: usize = 1_000;
+const MAX_START_ALLOWED_IDS: usize = 64;
 
 /// The request-driven Docker inventory does not run Docker workers.
 #[derive(Clone)]
 pub struct Inventory {
     client: DockerClient,
     reads: Arc<Semaphore>,
+    start_allowed_ids: Arc<[String]>,
+}
+
+#[derive(Deserialize)]
+struct ContainerIdentity {
+    #[serde(rename = "Id")]
+    id: String,
 }
 
 #[derive(Serialize)]
@@ -342,7 +350,7 @@ fn parse_image_digest(id: &str) -> Result<&str, ApiError> {
 }
 
 impl Inventory {
-    /// Prepares read-only access when an enabled `docker.json` names a Unix socket.
+    /// Prepares access when an enabled `docker.json` names a Unix socket.
     /// Startup does not connect to the Docker Engine.
     pub fn configured(store: &ConfigStore) -> Result<Option<Self>> {
         let Loaded::Found(settings) = store.load::<Settings>(CONFIG_NAME)? else {
@@ -358,13 +366,28 @@ impl Inventory {
         );
         let client = DockerClient::from_host(host)
             .map_err(|_| anyhow!("Docker inventory cannot use Unix sockets on this platform"))?;
+        let mut ids = settings.start_allowed_container_ids;
+        ensure!(
+            ids.len() <= MAX_START_ALLOWED_IDS
+                && ids
+                    .iter()
+                    .all(|id| id.len() == 64 && valid_container_id(id)),
+            "Docker startAllowedContainerIds requires at most 64 full container IDs"
+        );
+        ids.iter_mut().for_each(|id| id.make_ascii_lowercase());
+        ids.sort_unstable();
+        ensure!(
+            ids.windows(2).all(|pair| pair[0] != pair[1]),
+            "Docker startAllowedContainerIds must not contain duplicate container IDs"
+        );
         Ok(Some(Self {
             client,
             reads: Arc::new(Semaphore::new(MAX_ACTIVE_READS)),
+            start_allowed_ids: ids.into(),
         }))
     }
 
-    /// Registers read-only Engine and resource metadata under `docker:read`.
+    /// Registers Engine metadata and the optional administrator start action.
     pub fn mount_admin(&self, router: ApiRouter) -> ApiRouter {
         let info = self.clone();
         let containers = self.clone();
@@ -379,7 +402,7 @@ impl Inventory {
         let image_disk_usage = self.clone();
         let volumes = self.clone();
         let networks = self.clone();
-        router
+        let router = router
             .route(
                 Method::GET,
                 "/api/docker/info",
@@ -465,7 +488,80 @@ impl Inventory {
                 "/api/docker/networks",
                 "List bounded Docker network summaries from the local Engine",
                 move || async move { networks.networks().await.map(Json) },
-            )
+            );
+        if self.start_allowed_ids.is_empty() {
+            return router;
+        }
+        let starts = self.clone();
+        router.modeled_route(
+            Method::POST,
+            "/api/docker/security/container-start/{id}",
+            "Start one explicitly allowed local Docker container",
+            RouteModels::default()
+                .response_status(StatusCode::NO_CONTENT)
+                .error_response(StatusCode::BAD_REQUEST, "A full container ID is required")
+                .error_response(StatusCode::FORBIDDEN, "Container start is not allowed")
+                .error_response(StatusCode::NOT_FOUND, "Container not found")
+                .error_response(StatusCode::BAD_GATEWAY, "Docker Engine request failed")
+                .error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Docker Engine request limit reached",
+                )
+                .error_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "Docker Engine request timed out",
+                ),
+            move |Path(id): Path<String>| async move { starts.start_container(&id).await },
+        )
+    }
+
+    async fn start_container(&self, id: &str) -> Result<StatusCode, ApiError> {
+        if id.len() != 64 || !valid_container_id(id) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Docker container ID must be 64 hex digits",
+            ));
+        }
+        let id = id.to_ascii_lowercase();
+        if self.start_allowed_ids.binary_search(&id).is_err() {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "Docker container start is not allowed",
+            ));
+        }
+        let started = self
+            .read(async {
+                // The Engine accepts IDs and names on the same path.
+                let path = format!("/containers/{id}/json");
+                let container: ContainerIdentity =
+                    match self.client.inventory_json(&path, MAX_CONTAINER_BYTES).await {
+                        Ok(container) => container,
+                        Err(DockerError::Api { status: 404, .. }) => return Ok(false),
+                        Err(error) => return Err(error),
+                    };
+                if container.id != id {
+                    return Err(DockerError::Protocol(
+                        "Invalid Docker container identity".into(),
+                    ));
+                }
+                match self.client.inventory_start(&id).await? {
+                    StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED => Ok(true),
+                    StatusCode::NOT_FOUND => Ok(false),
+                    status => Err(DockerError::Api {
+                        status: status.as_u16(),
+                        message: String::new(),
+                    }),
+                }
+            })
+            .await?;
+        if started {
+            Ok(StatusCode::NO_CONTENT)
+        } else {
+            Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "Docker container not found",
+            ))
+        }
     }
 
     async fn info(&self) -> Result<EngineInfo, ApiError> {
@@ -853,6 +949,26 @@ mod tests {
         store.save(
             CONFIG_NAME,
             &json!({ "host": format!("unix://{}", socket.display()) }),
+        )?;
+        assert!(Inventory::configured(&store)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn only_full_distinct_container_ids_enable_start() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        let host = format!("unix://{}", directory.path().join("engine.sock").display());
+        for ids in [vec!["a".repeat(12)], vec!["b".repeat(64), "B".repeat(64)]] {
+            store.save(
+                CONFIG_NAME,
+                &json!({ "host": host, "startAllowedContainerIds": ids }),
+            )?;
+            assert!(Inventory::configured(&store).is_err());
+        }
+        store.save(
+            CONFIG_NAME,
+            &json!({ "host": host, "startAllowedContainerIds": ["a".repeat(64)] }),
         )?;
         assert!(Inventory::configured(&store)?.is_some());
         Ok(())

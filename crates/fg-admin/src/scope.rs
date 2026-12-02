@@ -244,6 +244,14 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
         return Access::Public;
     }
     let read = matches!(*method, Method::GET | Method::HEAD);
+    if *method == Method::POST
+        && module == "docker"
+        && tail
+            .strip_prefix("security/container-start/")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+    {
+        return Access::SessionOnly;
+    }
     if read
         && module == "webservice"
         && tail

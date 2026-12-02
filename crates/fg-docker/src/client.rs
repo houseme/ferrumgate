@@ -248,20 +248,7 @@ impl DockerClient {
         path: &str,
         max_bytes: usize,
     ) -> Result<T, DockerError> {
-        let io = self.transport.connect().await?;
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io))
-            .await
-            .map_err(|error| DockerError::Unavailable(error.to_string()))?;
-        let operation = async {
-            let request = Request::get(path)
-                .header(HOST, &self.host_header)
-                .header(CONNECTION, "close")
-                .body(Full::new(Bytes::new()))
-                .map_err(|error| DockerError::Protocol(error.to_string()))?;
-            let response = sender
-                .send_request(request)
-                .await
-                .map_err(|error| DockerError::Protocol(error.to_string()))?;
+        self.inventory_request(Method::GET, path, move |response| async move {
             if !response.status().is_success() {
                 return Err(DockerError::Api {
                     status: response.status().as_u16(),
@@ -274,6 +261,46 @@ impl DockerClient {
                 .map_err(|error| DockerError::Protocol(error.to_string()))?
                 .to_bytes();
             serde_json::from_slice(&bytes).map_err(|error| DockerError::Protocol(error.to_string()))
+        })
+        .await
+    }
+
+    pub(crate) async fn inventory_start(&self, id: &str) -> Result<StatusCode, DockerError> {
+        let path = format!("/containers/{}/start", encode_seg(id));
+        // The endpoint needs only the status. The Engine's body can contain
+        // daemon diagnostics and is never buffered or forwarded.
+        self.inventory_request(Method::POST, &path, |response| async move {
+            Ok(response.status())
+        })
+        .await
+    }
+
+    async fn inventory_request<T, F>(
+        &self,
+        method: Method,
+        path: &str,
+        handle: impl FnOnce(Response<Incoming>) -> F,
+    ) -> Result<T, DockerError>
+    where
+        F: Future<Output = Result<T, DockerError>>,
+    {
+        let io = self.transport.connect().await?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io))
+            .await
+            .map_err(|error| DockerError::Unavailable(error.to_string()))?;
+        let operation = async {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(HOST, &self.host_header)
+                .header(CONNECTION, "close")
+                .body(Full::new(Bytes::new()))
+                .map_err(|error| DockerError::Protocol(error.to_string()))?;
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|error| DockerError::Protocol(error.to_string()))?;
+            handle(response).await
         };
         tokio::pin!(operation);
         tokio::select! {

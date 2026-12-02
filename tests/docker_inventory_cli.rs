@@ -5,14 +5,17 @@ use std::{
     net::SocketAddr,
     process::Stdio,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
-use fg_auth::token::{TokenInput, TokenManager};
+use fg_auth::{
+    AccountManager,
+    token::{TokenInput, TokenManager},
+};
 use fg_config::ConfigStore;
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::{Method, Request, Response, StatusCode, body::Bytes, header, service::service_fn};
@@ -20,9 +23,9 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, BufReader, Lines},
     net::{TcpStream, UnixListener},
-    process::Command,
+    process::{Child, ChildStderr, Command},
     time::timeout,
 };
 
@@ -42,6 +45,8 @@ const IMAGE_ID: &str = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789a
 const IMAGE_DISK_USAGE: &str = "/api/docker/disk-usage/images";
 const VOLUMES: &str = "/api/docker/volumes";
 const NETWORKS: &str = "/api/docker/networks";
+const START_ROUTE: &str = "/api/docker/security/container-start/{id}";
+const START_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const CONTAINER_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const SECOND_CONTAINER_ID: &str =
     "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0";
@@ -133,6 +138,24 @@ async fn call(
     path: &str,
     token: Option<&str>,
 ) -> Result<(StatusCode, Bytes)> {
+    let bearer = token.map(|token| format!("Bearer {token}"));
+    request(
+        address,
+        method,
+        path,
+        bearer
+            .as_deref()
+            .map(|value| (header::AUTHORIZATION, value)),
+    )
+    .await
+}
+
+async fn request(
+    address: SocketAddr,
+    method: Method,
+    path: &str,
+    credential: Option<(header::HeaderName, &str)>,
+) -> Result<(StatusCode, Bytes)> {
     timeout(DEADLINE, async {
         let stream = TcpStream::connect(address).await?;
         let (mut sender, conn) =
@@ -143,8 +166,8 @@ async fn call(
             .uri(path)
             .header(header::HOST, "localhost")
             .header(header::CONNECTION, "close");
-        if let Some(token) = token {
-            req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some((name, value)) = credential {
+            req = req.header(name, value);
         }
         let response = sender
             .send_request(req.body(Empty::<Bytes>::new())?)
@@ -155,6 +178,38 @@ async fn call(
         ))
     })
     .await?
+}
+
+async fn launch_docker(
+    config: &std::path::Path,
+) -> Result<(Child, Lines<BufReader<ChildStderr>>, SocketAddr)> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["run", "-c"])
+        .arg(config)
+        .args(["--admin-listen", "127.0.0.1:0"])
+        .env_remove("FERRUMGATE_APPLY_DIR")
+        .env_remove("FERRUMGATE_LOG_LEVEL")
+        .env_remove("FERRUMGATE_DEMO")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut lines = BufReader::new(child.stderr.take().context("management stderr")?).lines();
+    let address = timeout(DEADLINE, async {
+        while let Some(line) = lines.next_line().await? {
+            if line.contains("management ready") {
+                return Ok::<_, anyhow::Error>(
+                    line.split_whitespace()
+                        .find_map(|field| field.strip_prefix("listen="))
+                        .context("management address")?
+                        .parse()?,
+                );
+            }
+        }
+        anyhow::bail!("management did not start")
+    })
+    .await??;
+    Ok((child, lines, address))
 }
 
 #[tokio::test]
@@ -444,32 +499,7 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
     let wrong_scope = token("status-reader", "status:read")?;
     drop(tokens);
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
-        .args(["run", "-c"])
-        .arg(&config)
-        .args(["--admin-listen", "127.0.0.1:0"])
-        .env_remove("FERRUMGATE_APPLY_DIR")
-        .env_remove("FERRUMGATE_LOG_LEVEL")
-        .env_remove("FERRUMGATE_DEMO")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut lines = BufReader::new(child.stderr.take().context("management stderr")?).lines();
-    let address = timeout(DEADLINE, async {
-        while let Some(line) = lines.next_line().await? {
-            if line.contains("management ready") {
-                return Ok::<_, anyhow::Error>(
-                    line.split_whitespace()
-                        .find_map(|field| field.strip_prefix("listen="))
-                        .context("management address")?
-                        .parse()?,
-                );
-            }
-        }
-        anyhow::bail!("management did not start")
-    })
-    .await??;
+    let (mut child, _logs, address) = launch_docker(&config).await?;
 
     assert_eq!(
         call(address, Method::GET, CONTAINERS, None).await?.0,
@@ -612,6 +642,7 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         "docker:read"
     );
     assert!(document["paths"][CONTAINERS]["post"].is_null());
+    assert!(document["paths"][START_ROUTE].is_null());
     let detail_path = &document["paths"]["/api/docker/containers/{id}"];
     assert_eq!(detail_path["get"]["x-required-scope"], "docker:read");
     assert!(detail_path["delete"].is_null());
@@ -1031,6 +1062,203 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
     let (status, body) = call(address, Method::GET, NETWORKS, Some(&reader)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(serde_json::from_slice::<Value>(&body)?, json!([]));
+    child.kill().await?;
+    engine.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn docker_start_is_bound_to_an_explicit_container_and_administrator_session() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let socket = directory.path().join("engine.sock");
+    let listener = UnixListener::bind(&socket)?;
+    let mode = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let engine = tokio::spawn({
+        let mode = mode.clone();
+        let calls = calls.clone();
+        async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mode = mode.clone();
+                let calls = calls.clone();
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |request: Request<hyper::body::Incoming>| {
+                                let mode = mode.load(Ordering::Relaxed);
+                                let calls = calls.clone();
+                                async move {
+                                    let (parts, body) = request.into_parts();
+                                    assert!(parts.uri.query().is_none());
+                                    assert!(body.collect().await.unwrap().to_bytes().is_empty());
+                                    calls.lock().unwrap().push(parts.method.clone());
+                                    let (status, body) = if parts.method == Method::GET {
+                                        assert_eq!(
+                                            parts.uri.path(),
+                                            format!("/containers/{START_ID}/json")
+                                        );
+                                        match mode {
+                                            2 => (
+                                                StatusCode::OK,
+                                                json!({"Id": "f".repeat(64)}).to_string(),
+                                            ),
+                                            3 => (
+                                                StatusCode::NOT_FOUND,
+                                                "engine-private-error".into(),
+                                            ),
+                                            _ => (
+                                                StatusCode::OK,
+                                                json!({"Id": START_ID}).to_string(),
+                                            ),
+                                        }
+                                    } else {
+                                        assert_eq!(parts.method, Method::POST);
+                                        assert_eq!(
+                                            parts.uri.path(),
+                                            format!("/containers/{START_ID}/start")
+                                        );
+                                        match mode {
+                                            1 => (StatusCode::NOT_MODIFIED, String::new()),
+                                            4 => (
+                                                StatusCode::NOT_FOUND,
+                                                "engine-private-error".into(),
+                                            ),
+                                            5 => (
+                                                StatusCode::INTERNAL_SERVER_ERROR,
+                                                "engine-private-error".into(),
+                                            ),
+                                            6 => std::future::pending().await,
+                                            _ => (StatusCode::NO_CONTENT, String::new()),
+                                        }
+                                    };
+                                    let response = Response::builder()
+                                        .status(status)
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap();
+                                    Ok::<_, Infallible>(response)
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        }
+    });
+
+    let config = directory.path().join("config");
+    let store = ConfigStore::open(&config)?;
+    let (accounts, _) = AccountManager::open(store.clone(), Some("Initial-fixture$123"))?;
+    accounts.change_credentials("Initial-fixture$123", "operator", "Docker-admin$123")?;
+    let admin = accounts
+        .login("operator", "Docker-admin$123")?
+        .context("administrator session")?;
+    accounts.add_readonly_user(&admin.token, "viewer", "Docker-observe$123")?;
+    let viewer = accounts
+        .login("viewer", "Docker-observe$123")?
+        .context("viewer session")?;
+    let admin_cookie = format!("gately_token={}", admin.token);
+    let viewer_cookie = format!("gately_token={}", viewer.token);
+    drop(accounts);
+    store.save(
+        "docker",
+        &json!({
+            "host": format!("unix://{}", socket.display()),
+            "startAllowedContainerIds": [START_ID],
+        }),
+    )?;
+    let tokens = TokenManager::open(store, ["docker".into()], Instant::now())?;
+    let (_, token) = tokens.create(
+        TokenInput {
+            name: "docker-writer".into(),
+            scopes: vec!["docker:write".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    let bearer = format!("Bearer {token}");
+    drop(tokens);
+    let (mut child, _logs, address) = launch_docker(&config).await?;
+    let path = START_ROUTE.replace("{id}", START_ID);
+
+    for (credential, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (
+            Some((header::AUTHORIZATION, bearer.as_str())),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Some((header::COOKIE, viewer_cookie.as_str())),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        assert_eq!(
+            request(address, Method::POST, &path, credential).await?.0,
+            expected
+        );
+    }
+    for (id, expected) in [
+        (&START_ID[..12], StatusCode::BAD_REQUEST),
+        ("f".repeat(64).as_str(), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            request(
+                address,
+                Method::POST,
+                &START_ROUTE.replace("{id}", id),
+                Some((header::COOKIE, &admin_cookie)),
+            )
+            .await?
+            .0,
+            expected
+        );
+    }
+    assert!(calls.lock().unwrap().is_empty());
+
+    let (_, bytes) = call(address, Method::GET, "/api/openapi.json", Some(&token)).await?;
+    let document: Value = serde_json::from_slice(&bytes)?;
+    let operation = &document["paths"][START_ROUTE]["post"];
+    assert_eq!(operation["x-required-scope"], "!denied");
+    assert_eq!(operation["x-token-allowed"], false);
+    assert!(operation["responses"]["204"].is_object());
+    assert_eq!(operation["parameters"][0]["name"], "id");
+    assert_eq!(operation["parameters"][0]["in"], "path");
+    assert!(!String::from_utf8_lossy(&bytes).contains(START_ID));
+
+    for (mode_value, expected, sent_start) in [
+        (0, StatusCode::NO_CONTENT, true),
+        (1, StatusCode::NO_CONTENT, true),
+        (2, StatusCode::BAD_GATEWAY, false),
+        (3, StatusCode::NOT_FOUND, false),
+        (4, StatusCode::NOT_FOUND, true),
+        (5, StatusCode::BAD_GATEWAY, true),
+        (6, StatusCode::GATEWAY_TIMEOUT, true),
+    ] {
+        mode.store(mode_value, Ordering::Relaxed);
+        let (status, body) = request(
+            address,
+            Method::POST,
+            &path,
+            Some((header::COOKIE, &admin_cookie)),
+        )
+        .await?;
+        assert_eq!(status, expected);
+        if status == StatusCode::NO_CONTENT {
+            assert!(body.is_empty());
+        }
+        assert!(!String::from_utf8_lossy(&body).contains("engine-private-error"));
+        let observed = std::mem::take(&mut *calls.lock().unwrap());
+        assert_eq!(
+            observed,
+            if sent_start {
+                vec![Method::GET, Method::POST]
+            } else {
+                vec![Method::GET]
+            }
+        );
+    }
     child.kill().await?;
     engine.abort();
     Ok(())
