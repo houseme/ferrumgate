@@ -27,6 +27,11 @@ pub struct ApiError {
     pub message: &'static str,
 }
 
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct ApiErrorBody {
+    error: &'static str,
+}
+
 impl ApiError {
     pub const fn new(status: StatusCode, message: &'static str) -> Self {
         Self { status, message }
@@ -44,7 +49,9 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (
             self.status,
-            Json(serde_json::json!({"error": self.message})),
+            Json(ApiErrorBody {
+                error: self.message,
+            }),
         )
             .into_response()
     }

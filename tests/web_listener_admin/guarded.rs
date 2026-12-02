@@ -88,6 +88,20 @@ async fn guarded_listener_cancels_restores_failed_bind_and_confirms_new_connecti
         )
     };
     let mut admin = http_client(connect(address).await?).await?;
+    let openapi = send_to_admin(Method::GET, "/api/openapi.json", Value::Null);
+    let (status, spec) = drain(send(&mut admin, openapi).await?).await?;
+    assert_eq!(status, 200);
+    let responses = &spec["paths"][ENABLE]["put"]["responses"];
+    assert_eq!(
+        responses["200"]["headers"][ACTIVATION]["schema"]["type"],
+        "string"
+    );
+    for status in ["409", "428", "503"] {
+        assert_eq!(
+            responses[status]["content"]["application/json"]["schema"]["properties"]["error"]["type"],
+            "string"
+        );
+    }
     assert_eq!(drain(send(&mut admin, stage(None)).await?).await?.0, 428);
     let receipt = receive_preview(&mut admin, preview()).await?;
     let mut bearer = stage(Some(&receipt));

@@ -265,7 +265,11 @@ pub(super) fn mount(
                 .optional_header(
                     CONFIRM_HEADER,
                     "Send 1 with an exact preflight receipt to stage a guarded restart from a direct administrator session",
-                ),
+                )
+                .response_header(ACTIVATION, "Activation required for a saved change. Listener topology changes return restart.")
+                .error_response(StatusCode::CONFLICT, "The candidate or saved configuration changed, another confirmation is pending, or Web service is disabled")
+                .error_response(StatusCode::PRECONDITION_REQUIRED, "A guarded save requires the Web listener preflight receipt")
+                .error_response(StatusCode::SERVICE_UNAVAILABLE, "The Web configuration write workers are busy"),
             {
                 let state = state.clone();
                 move |accepted: Option<Extension<TcpAcceptedAt>>,
