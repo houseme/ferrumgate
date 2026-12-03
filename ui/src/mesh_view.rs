@@ -3,14 +3,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{self, Error};
 
-const NETBIRD: &str = "NetBird";
 const MODULES: [(&str, &str, &str); 3] = [
     (
         "Tailscale",
         "api/tailscale/status",
         "api/tailscale/instance/pause",
     ),
-    (NETBIRD, "api/netbird/status", "api/netbird/instance/pause"),
+    (
+        "NetBird",
+        "api/netbird/status",
+        "api/netbird/instance/pause",
+    ),
     (
         "EasyTier",
         "api/easytier/status",
@@ -63,7 +66,7 @@ impl InstanceStatus {
         }
     }
 
-    fn netbird_program_labels(&self) -> (&'static str, &'static str) {
+    fn program_labels(&self) -> (&'static str, &'static str) {
         let pin = match self.program_pin_configured {
             Some(true) => "启动时已配置摘要校验",
             Some(false) => "启动时未配置摘要校验",
@@ -71,13 +74,18 @@ impl InstanceStatus {
         };
         let verification = match (
             self.running,
-            self.pid.filter(|pid| *pid != 0),
+            self.pid,
+            self.failed,
             self.program_pin_configured,
             self.running_program_verified,
         ) {
-            (Some(false), None, _, None | Some(false)) => "无运行进程",
-            (Some(true), Some(_), Some(true), Some(true)) => "进程由已校验副本启动",
-            (Some(true), Some(_), Some(false), Some(false)) => "进程启动时未校验",
+            (Some(false), None, _, Some(_), Some(false)) => "无运行进程",
+            (Some(true), Some(1..), None | Some(false), Some(true), Some(true)) => {
+                "进程由已校验副本启动"
+            }
+            (Some(true), Some(1..), None | Some(false), Some(false), Some(false)) => {
+                "进程启动时未校验"
+            }
             _ => "运行程序校验状态未知",
         };
         (pin, verification)
@@ -227,7 +235,7 @@ pub fn MeshView(administrator: bool) -> impl IntoView {
                                     instance.and_then(|instance| instance.paused),
                                     instance.map_or_else(|| "—".into(), InstanceStatus::process_label),
                                     instance.and_then(|instance| instance.restarts),
-                                    instance.filter(|_| name == NETBIRD).map(InstanceStatus::netbird_program_labels),
+                                    instance.map(InstanceStatus::program_labels),
                                     result.as_ref().and_then(|read| read.notice),
                                 )
                             })
@@ -301,7 +309,7 @@ pub fn MeshView(administrator: bool) -> impl IntoView {
                                 <thead><tr><th scope="col">"模块"</th><th scope="col">"启动配置"</th>
                                     <th scope="col">"清单模式"</th><th scope="col">"运行能力"</th>
                                     <th scope="col">"暂停设置"</th><th scope="col">"实际进程（上次读取）"</th>
-                                    <th scope="col">"NetBird 程序校验（上次读取）"</th>
+                                    <th scope="col">"程序校验（上次读取）"</th>
                                     {administrator.then(|| view! { <th scope="col">"操作"</th> })}
                                 </tr></thead>
                                 <tbody>{rows}</tbody>
@@ -373,7 +381,7 @@ mod tests {
     }
 
     #[test]
-    fn netbird_program_labels_require_consistent_process_and_pin_evidence() {
+    fn program_labels_require_consistent_process_and_pin_evidence() {
         for (payload, expected) in [
             (
                 json!({"running": true, "pid": 41, "paused": true,
@@ -403,7 +411,21 @@ mod tests {
                 ("启动时的摘要配置未知", "运行程序校验状态未知"),
             ),
             (
+                json!({"running": false, "pid": null, "programPinConfigured": true}),
+                ("启动时已配置摘要校验", "运行程序校验状态未知"),
+            ),
+            (
                 json!({"running": true, "pid": 0,
+                       "programPinConfigured": true, "runningProgramVerified": true}),
+                ("启动时已配置摘要校验", "运行程序校验状态未知"),
+            ),
+            (
+                json!({"running": false, "pid": 0,
+                       "programPinConfigured": true, "runningProgramVerified": false}),
+                ("启动时已配置摘要校验", "运行程序校验状态未知"),
+            ),
+            (
+                json!({"running": true, "pid": 41, "failed": true,
                        "programPinConfigured": true, "runningProgramVerified": true}),
                 ("启动时已配置摘要校验", "运行程序校验状态未知"),
             ),
@@ -419,7 +441,7 @@ mod tests {
             ),
         ] {
             let instance: InstanceStatus = serde_json::from_value(payload.clone()).unwrap();
-            assert_eq!(instance.netbird_program_labels(), expected, "{payload}");
+            assert_eq!(instance.program_labels(), expected, "{payload}");
         }
     }
 
