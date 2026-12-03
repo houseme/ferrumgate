@@ -9,9 +9,10 @@ use anyhow::{Context, Result, ensure};
 use clap::Args;
 use fg_admin::update::{
     MAX_CHECKSUMS_BODY, MAX_SIGNATURE_BODY, MAX_UPGRADE_ARCHIVE,
-    upgrade::download::inspect_release_tar_gz,
+    upgrade::download::{ReleaseLayout, inspect_release_tar_gz},
 };
 use fg_release_sig::ChecksumEntry;
+use serde::Serialize;
 
 const LAYOUT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -26,6 +27,9 @@ pub(super) struct VerifyReleaseArgs {
     /// Also inspect a single verified .tar.gz archive and report its executable layout.
     #[arg(long, conflicts_with = "directory")]
     inspect_layout: bool,
+    /// Emit one JSON document after all selected artifacts are verified.
+    #[arg(long)]
+    json: bool,
     /// Signed checksums.txt file.
     #[arg(long)]
     checksums: PathBuf,
@@ -35,6 +39,21 @@ pub(super) struct VerifyReleaseArgs {
     /// Independently trusted public key file. Defaults to the build's trusted keys.
     #[arg(long, value_name = "FILE")]
     public_key: Option<PathBuf>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VerificationReport<'a> {
+    signing_key_id: &'a str,
+    artifacts: &'a [VerifiedArtifact<'a>],
+}
+
+#[derive(Serialize)]
+struct VerifiedArtifact<'a> {
+    filename: &'a str,
+    sha256: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layout: Option<ReleaseLayout>,
 }
 
 pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
@@ -79,9 +98,23 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
             Ok(None)
         })?;
         let digest = &entry.sha256;
-        println!("Verified {name:?} (minisign key {key_id}, SHA-256 {digest})");
-        if let Some(layout) = layout {
-            println!("Layout {layout}");
+        if args.json {
+            print_report(
+                &key_id,
+                &[VerifiedArtifact {
+                    filename: name,
+                    sha256: digest,
+                    layout,
+                }],
+            )?;
+        } else {
+            let layout = layout
+                .map(|layout| serde_json::to_string(&layout))
+                .transpose()?;
+            println!("Verified {name:?} (minisign key {key_id}, SHA-256 {digest})");
+            if let Some(layout) = layout {
+                println!("Layout {layout}");
+            }
         }
     } else {
         // Remove trailing separators and `.` so no-follow checks apply to the
@@ -92,15 +125,40 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
             .components()
             .collect();
         verify_directory(&directory, &entries)?;
-        println!(
-            "Verified {} release artifacts (minisign key {key_id})",
-            entries.len()
-        );
+        if args.json {
+            let artifacts: Vec<_> = entries
+                .iter()
+                .map(|entry| VerifiedArtifact {
+                    filename: &entry.filename,
+                    sha256: &entry.sha256,
+                    layout: None,
+                })
+                .collect();
+            print_report(&key_id, &artifacts)?;
+        } else {
+            println!(
+                "Verified {} release artifacts (minisign key {key_id})",
+                entries.len()
+            );
+        }
     }
     Ok(())
 }
 
-fn inspect_verified_layout(file: &mut File, size: u64, entry: &ChecksumEntry) -> Result<String> {
+fn print_report(key_id: &str, artifacts: &[VerifiedArtifact<'_>]) -> Result<()> {
+    let report = serde_json::to_string(&VerificationReport {
+        signing_key_id: key_id,
+        artifacts,
+    })?;
+    println!("{report}");
+    Ok(())
+}
+
+fn inspect_verified_layout(
+    file: &mut File,
+    size: u64,
+    entry: &ChecksumEntry,
+) -> Result<ReleaseLayout> {
     ensure!(
         entry.filename.ends_with(".tar.gz"),
         "--inspect-layout requires a .tar.gz release artifact"
@@ -122,11 +180,10 @@ fn inspect_verified_layout(file: &mut File, size: u64, entry: &ChecksumEntry) ->
     snapshot.rewind()?;
 
     let started = Instant::now();
-    let layout = inspect_release_tar_gz(snapshot, &entry.filename, || {
+    inspect_release_tar_gz(snapshot, &entry.filename, || {
         started.elapsed() >= LAYOUT_TIMEOUT
     })
-    .context("inspect release archive layout")?;
-    Ok(serde_json::to_string(&layout)?)
+    .context("inspect release archive layout")
 }
 
 fn verify_digest(file: &mut File, size: u64, entry: &ChecksumEntry) -> Result<()> {

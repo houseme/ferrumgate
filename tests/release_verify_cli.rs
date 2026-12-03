@@ -146,20 +146,41 @@ fn inspects_only_a_digest_verified_release_archive() -> Result<()> {
             .strip_prefix(std::str::from_utf8(&default.stdout)?)
             .and_then(|report| report.strip_prefix("Layout "))
             .expect("unchanged verification output followed by an archive layout");
+        let expected_layout = serde_json::json!({
+            "memberCount": 2,
+            "binaryBytes": binary_bytes,
+            "binaryFormat": format,
+            "binaryArchitecture": "amd64"
+        });
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(layout)?,
+            expected_layout
+        );
+        let json = command()
+            .arg(&path)
+            .args(["--inspect-layout", "--json"])
+            .output()?;
+        assert!(json.status.success(), "{json:?}");
+        assert!(json.stderr.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&json.stdout)?,
             serde_json::json!({
-                "memberCount": 2,
-                "binaryBytes": binary_bytes,
-                "binaryFormat": format,
-                "binaryArchitecture": "amd64"
+                "signingKeyId": KeyId([64; 8]).to_string(),
+                "artifacts": [{
+                    "filename": name,
+                    "sha256": sha256_reader(contents.as_slice())?,
+                    "layout": expected_layout
+                }]
             })
         );
         assert_eq!(&fs::read(&path)?, contents);
     }
 
     let wrong_target = signed_fixture(linux, &pe)?;
-    let invalid = inspect(&wrong_target)?;
+    let invalid = command()
+        .arg(&wrong_target)
+        .args(["--inspect-layout", "--json"])
+        .output()?;
     assert!(!invalid.status.success());
     assert!(invalid.stdout.is_empty());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("inspect release archive layout"));
@@ -216,7 +237,7 @@ fn verifies_one_local_artifact_using_independent_minisign_trust() -> Result<()> 
     fs::write(&signature, &signed)?;
     fs::write(&public, &trusted)?;
 
-    let run = |key_file: Option<&Path>| {
+    let run = |key_file: Option<&Path>, json: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_fgate"));
         command
             .current_dir(scratch.path())
@@ -230,22 +251,34 @@ fn verifies_one_local_artifact_using_independent_minisign_trust() -> Result<()> 
         if let Some(path) = key_file {
             command.arg("--public-key").arg(path);
         }
+        if json {
+            command.arg("--json");
+        }
         command.output()
     };
     if fg_release_sig::trusted_keys().is_empty() {
-        let implicit = run(None)?;
+        let implicit = run(None, false)?;
         assert!(!implicit.status.success());
         assert!(
             String::from_utf8_lossy(&implicit.stderr)
                 .contains("no trusted release signing keys configured")
         );
     }
-    let good = run(Some(&public))?;
+    let good = run(Some(&public), false)?;
     assert!(good.status.success(), "{good:?}");
     assert!(String::from_utf8_lossy(&good.stdout).contains(&digest));
+    let json = run(Some(&public), true)?;
+    assert!(json.status.success(), "{json:?}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&json.stdout)?,
+        serde_json::json!({
+            "signingKeyId": KeyId([41; 8]).to_string(),
+            "artifacts": [{"filename": name, "sha256": digest}]
+        })
+    );
 
     fs::write(&public, wrong.public_key().to_pub_file("wrong trust"))?;
-    let untrusted = run(Some(&public))?;
+    let untrusted = run(Some(&public), true)?;
     assert!(!untrusted.status.success());
     assert!(untrusted.stdout.is_empty());
     assert!(
@@ -263,14 +296,14 @@ fn verifies_one_local_artifact_using_independent_minisign_trust() -> Result<()> 
             "ambiguous metadata",
         )?,
     )?;
-    let ambiguous = run(Some(&public))?;
+    let ambiguous = run(Some(&public), false)?;
     assert!(!ambiguous.status.success());
     assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("duplicate entry"));
     fs::write(&checksums, manifest)?;
     fs::write(&signature, signed)?;
 
     fs::write(&archive, b"changed artifact")?;
-    let bad_hash = run(Some(&public))?;
+    let bad_hash = run(Some(&public), true)?;
     assert!(!bad_hash.status.success());
     assert!(bad_hash.stdout.is_empty());
     assert!(String::from_utf8_lossy(&bad_hash.stderr).contains("SHA-256 mismatch"));
@@ -281,7 +314,7 @@ fn verifies_one_local_artifact_using_independent_minisign_trust() -> Result<()> 
         fs::write(&backing, &contents)?;
         fs::remove_file(&archive)?;
         std::os::unix::fs::symlink(backing, &archive)?;
-        let link = run(Some(&public))?;
+        let link = run(Some(&public), false)?;
         assert!(!link.status.success());
         assert!(String::from_utf8_lossy(&link.stderr).contains("is not a regular file"));
     }
@@ -301,11 +334,9 @@ fn verifies_only_the_signed_members_of_an_explicit_release_directory() -> Result
     let public = scratch.path().join("trusted.pub");
     let first_bytes = vec![0x47_u8; 32 << 10];
     let second_bytes = b"another release artifact";
-    let manifest = format!(
-        "{}  {first}\n{}  {second}\n",
-        sha256_reader(Cursor::new(&first_bytes))?,
-        sha256_reader(Cursor::new(second_bytes))?
-    );
+    let first_digest = sha256_reader(first_bytes.as_slice())?;
+    let second_digest = sha256_reader(second_bytes.as_slice())?;
+    let manifest = format!("{first_digest}  {first}\n{second_digest}  {second}\n");
     let key = SecretKey::from_seed(KeyId([52; 8]), [17; 32]);
     let wrong_key = SecretKey::from_seed(KeyId([52; 8]), [18; 32]);
     fs::write(directory.join(first), &first_bytes)?;
@@ -342,11 +373,32 @@ fn verifies_only_the_signed_members_of_an_explicit_release_directory() -> Result
     let verified = run(&directory)?;
     assert!(verified.status.success(), "{verified:?}");
     assert!(String::from_utf8_lossy(&verified.stdout).contains("Verified 2 release artifacts"));
+    let run_json = || {
+        command()
+            .arg("--directory")
+            .arg(&directory)
+            .arg("--json")
+            .output()
+    };
+    let verified_json = run_json()?;
+    assert!(verified_json.status.success(), "{verified_json:?}");
+    assert!(verified_json.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&verified_json.stdout)?,
+        serde_json::json!({
+            "signingKeyId": KeyId([52; 8]).to_string(),
+            "artifacts": [
+                {"filename": first, "sha256": first_digest},
+                {"filename": second, "sha256": second_digest}
+            ]
+        })
+    );
 
     let ambiguous = command()
         .arg(directory.join(first))
         .arg("--directory")
         .arg(&directory)
+        .arg("--json")
         .output()?;
     assert!(!ambiguous.status.success());
     assert!(ambiguous.stdout.is_empty());
@@ -362,14 +414,14 @@ fn verifies_only_the_signed_members_of_an_explicit_release_directory() -> Result
 
     let second_path = directory.join(second);
     fs::write(&second_path, b"wrong bytes")?;
-    let mismatch = run(&directory)?;
+    let mismatch = run_json()?;
     assert!(!mismatch.status.success());
     assert!(mismatch.stdout.is_empty());
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains("SHA-256 mismatch"));
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains(second));
 
     fs::remove_file(&second_path)?;
-    let missing = run(&directory)?;
+    let missing = run_json()?;
     assert!(!missing.status.success());
     assert!(missing.stdout.is_empty());
     assert!(String::from_utf8_lossy(&missing.stderr).contains(second));
