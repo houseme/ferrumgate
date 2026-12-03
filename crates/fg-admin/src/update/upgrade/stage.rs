@@ -27,7 +27,9 @@ use super::{
     artifact::{
         INVALID_PROOF, MAX_PROOF_BYTES, PROOF_HEADER, ProofSigner, UPLOAD_TIMEOUT, upload_proof,
     },
-    download::{MAX_UPGRADE_ARCHIVE, inspect_release_tar_gz},
+    download::{
+        ExecutableArchitecture, ExecutableFormat, MAX_UPGRADE_ARCHIVE, inspect_release_tar_gz,
+    },
 };
 use crate::{ApiError, ApiJson, ApiRouter, RouteModels};
 
@@ -47,7 +49,7 @@ const EXISTS: ApiError = ApiError::new(
 const NO_STORE: [(header::HeaderName, &str); 1] = [(header::CACHE_CONTROL, "no-store")];
 const INVALID_LAYOUT: ApiError = ApiError::new(
     StatusCode::UNPROCESSABLE_ENTITY,
-    "staged artifact does not match the expected release tar.gz layout",
+    "staged artifact does not match the expected release tar.gz layout or target",
 );
 
 #[derive(Clone, schemars::JsonSchema, serde::Serialize)]
@@ -71,6 +73,10 @@ struct InspectedArtifact {
     receipt: Receipt,
     member_count: usize,
     binary_bytes: u64,
+    /// Object format reported by the root executable header.
+    binary_format: ExecutableFormat,
+    /// Recognized release architecture, or unknown for a generic artifact.
+    binary_architecture: ExecutableArchitecture,
 }
 
 struct Pending {
@@ -169,11 +175,12 @@ impl Staging {
             )
         };
         let deadline = (Instant::now() + INSPECT_TIMEOUT).min(expires);
+        let artifact = receipt.artifact.clone();
         let (worker, _request) = oneshot::channel::<()>();
         let pending_result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             file.seek(SeekFrom::Start(0)).map_err(|_| UNAVAILABLE)?;
-            inspect_release_tar_gz(file, || {
+            inspect_release_tar_gz(file, &artifact, || {
                 worker.is_closed() || active.strong_count() == 0 || Instant::now() >= deadline
             })
             .map_err(|_| INVALID_LAYOUT)
@@ -192,15 +199,17 @@ impl Staging {
                 "artifact inspection timed out",
             ));
         }
-        let (member_count, binary_bytes) = result
+        let layout = result
             .map_err(|_| {
                 ApiError::new(StatusCode::REQUEST_TIMEOUT, "artifact inspection timed out")
             })?
             .map_err(|_| UNAVAILABLE)??;
         Ok(InspectedArtifact {
             receipt,
-            member_count,
-            binary_bytes,
+            member_count: layout.member_count,
+            binary_bytes: layout.binary_bytes,
+            binary_format: layout.executable.format,
+            binary_architecture: layout.executable.architecture,
         })
     }
 }
@@ -329,7 +338,7 @@ pub(super) fn mount(
                 .error_response(StatusCode::REQUEST_TIMEOUT, "Inspection deadline exceeded")
                 .error_response(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    "Unsupported or invalid release archive layout",
+                    "Unsupported release archive or mismatched layout or target",
                 )
                 .error_response(
                     StatusCode::SERVICE_UNAVAILABLE,

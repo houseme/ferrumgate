@@ -457,6 +457,7 @@ mod tests {
                     json!({
                         "id":current_id, "artifact":artifact, "sha256":digest, "bytes":archive_bytes,
                         "memberCount":3, "binaryBytes":binary.len(),
+                        "binaryFormat":"elf", "binaryArchitecture":"amd64",
                     })
                 );
             }

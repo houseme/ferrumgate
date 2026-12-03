@@ -120,6 +120,15 @@ async fn release_artifact_verification_requires_admin_session_and_build_trust() 
     assert_eq!(inspect["x-required-scope"], "!denied");
     assert_eq!(inspect["x-token-allowed"], false);
     assert_eq!(inspect["x-upload-max-bytes"], 1024);
+    let layout = &inspect["responses"]["200"]["content"]["application/json"]["schema"];
+    assert_eq!(
+        layout["properties"]["binaryFormat"]["enum"],
+        json!(["elf", "mach-o"])
+    );
+    assert_eq!(
+        layout["properties"]["binaryArchitecture"]["enum"],
+        json!(["amd64", "arm64", "arm", "unknown"])
+    );
 
     for identity in [
         None,

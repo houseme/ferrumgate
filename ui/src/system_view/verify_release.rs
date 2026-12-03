@@ -93,6 +93,7 @@ impl InspectedArtifact {
         if self.receipt.id != expected.id
             || !(1..=MAX_ARCHIVE_MEMBERS).contains(&self.layout.member_count)
             || !(20..=MAX_BINARY_BYTES).contains(&self.layout.binary_bytes)
+            || self.layout.binary_format.is_some() != self.layout.binary_architecture.is_some()
         {
             return Err(Error::BadResponse);
         }
@@ -108,6 +109,44 @@ impl InspectedArtifact {
 struct ArchiveLayout {
     member_count: u16,
     binary_bytes: u32,
+    binary_format: Option<ExecutableFormat>,
+    binary_architecture: Option<ExecutableArchitecture>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum ExecutableFormat {
+    Elf,
+    MachO,
+}
+
+impl ExecutableFormat {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Elf => "ELF",
+            Self::MachO => "Mach-O",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ExecutableArchitecture {
+    Amd64,
+    Arm64,
+    Arm,
+    Unknown,
+}
+
+impl ExecutableArchitecture {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Amd64 => "AMD64",
+            Self::Arm64 => "Arm64",
+            Self::Arm => "Arm",
+            Self::Unknown => "未识别",
+        }
+    }
 }
 
 enum Inspection {
@@ -273,7 +312,7 @@ fn inspection_failure(error: &Error) -> &'static str {
         Error::Http(404) => "暂存回执可能已失效，或此实例未提供归档结构检查。请重新读取回执。",
         Error::Http(405) => "此实例未提供归档结构检查。",
         Error::Http(408) => "归档结构检查超时，请重新读取暂存回执。",
-        Error::Http(422) => "归档结构未通过检查，请核对发布包格式。",
+        Error::Http(422) => "归档未通过检查，请核对发布包格式和目标架构。",
         Error::Http(503) => "归档结构检查暂不可用或正在处理。",
         Error::BadResponse => "检查结果与当前暂存回执不符，或超出归档上限。",
         other => other.notice(),
@@ -614,6 +653,10 @@ pub(super) fn VerifyReleaseView() -> impl IntoView {
                             <dl>
                                 <dt>"归档成员数"</dt><dd>{layout.member_count}</dd>
                                 <dt>"fgate 大小（字节）"</dt><dd>{layout.binary_bytes}</dd>
+                                {layout.binary_format.zip(layout.binary_architecture).map(|(format, architecture)| view! {
+                                    <dt>"二进制格式"</dt><dd>{format.label()}</dd>
+                                    <dt>"二进制架构"</dt><dd>{architecture.label()}</dd>
+                                })}
                             </dl>
                         }.into_any(),
                         Inspection::Failed(message) => view! {
@@ -785,6 +828,33 @@ mod tests {
             .unwrap();
         assert_eq!(layout.member_count, MAX_ARCHIVE_MEMBERS);
         assert_eq!(layout.binary_bytes, MAX_BINARY_BYTES);
+        assert!(layout.binary_format.is_none());
+        assert!(layout.binary_architecture.is_none());
+        let mut with_header = accepted.clone();
+        with_header["binaryFormat"] = json!("mach-o");
+        assert!(
+            serde_json::from_value::<InspectedArtifact>(with_header.clone())
+                .unwrap()
+                .layout_for(&receipt)
+                .is_err()
+        );
+        with_header["binaryArchitecture"] = json!("arm64");
+        let layout = serde_json::from_value::<InspectedArtifact>(with_header.clone())
+            .unwrap()
+            .layout_for(&receipt)
+            .unwrap();
+        assert_eq!(
+            layout.binary_format.map(ExecutableFormat::label),
+            Some("Mach-O")
+        );
+        assert_eq!(
+            layout
+                .binary_architecture
+                .map(ExecutableArchitecture::label),
+            Some("Arm64")
+        );
+        with_header["binaryArchitecture"] = json!("unsupported");
+        assert!(serde_json::from_value::<InspectedArtifact>(with_header).is_err());
         for (field, invalid) in [
             ("id", json!("8".repeat(32))),
             ("artifact", json!("different.tar.gz")),
@@ -822,6 +892,8 @@ mod tests {
             Ok(ArchiveLayout {
                 member_count: 1,
                 binary_bytes: 20,
+                binary_format: None,
+                binary_architecture: None,
             }),
         );
         assert!(matches!(stage, Stage::Notice(STAGING_EXPIRED)));

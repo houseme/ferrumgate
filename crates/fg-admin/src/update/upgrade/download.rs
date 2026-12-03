@@ -414,11 +414,41 @@ fn extract_binary_from_tar_gz(archive: &[u8]) -> Result<Vec<u8>> {
         .ok_or_else(|| anyhow!("no executable binary found in archive"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum ExecutableFormat {
+    Elf,
+    MachO,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum ExecutableArchitecture {
+    Amd64,
+    Arm64,
+    Arm,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ReleaseExecutable {
+    pub format: ExecutableFormat,
+    pub architecture: ExecutableArchitecture,
+}
+
+pub(super) struct ReleaseLayout {
+    pub member_count: usize,
+    pub binary_bytes: u64,
+    pub executable: ReleaseExecutable,
+}
+
 /// Check the release archive layout without retaining member data or extracting files.
 pub(super) fn inspect_release_tar_gz(
     input: impl Read,
+    artifact: &str,
     cancelled: impl Fn() -> bool,
-) -> Result<(usize, u64)> {
+) -> Result<ReleaseLayout> {
+    let target = expected_release_executable(artifact)?;
     let mut compressed = BufReader::new(InspectionReader {
         inner: input,
         cancelled: &cancelled,
@@ -440,7 +470,7 @@ pub(super) fn inspect_release_tar_gz(
         MAX_DECOMPRESSED_STREAM_BYTES,
     );
     let mut paths = BTreeMap::new();
-    let mut binary_bytes = None;
+    let mut binary = None;
     let mut pending_pax = false;
     let mut header = [0; 512];
     loop {
@@ -530,11 +560,9 @@ pub(super) fn inspect_release_tar_gz(
                 "missing executable fgate member"
             );
             reader.read_exact(&mut prefix)?;
-            ensure!(
-                release_executable_prefix(&prefix, size),
-                "invalid fgate executable header"
-            );
-            binary_bytes = Some(size);
+            let executable = release_executable_prefix(&prefix, size)
+                .context("invalid fgate executable header")?;
+            binary = Some((size, executable));
             skip_exact(&mut reader, size - prefix.len() as u64 + tar_padding(size))?;
         } else {
             skip_exact(&mut reader, size + tar_padding(size))?;
@@ -555,8 +583,18 @@ pub(super) fn inspect_release_tar_gz(
             );
         }
     }
-    let binary_bytes = binary_bytes.context("missing root fgate executable")?;
-    Ok((paths.len(), binary_bytes))
+    let (binary_bytes, executable) = binary.context("missing root fgate executable")?;
+    if let Some(target) = target {
+        ensure!(
+            executable == target,
+            "fgate executable format or architecture disagrees with the release target"
+        );
+    }
+    Ok(ReleaseLayout {
+        member_count: paths.len(),
+        binary_bytes,
+        executable,
+    })
 }
 
 fn inspect_release_pax(mut remaining: &[u8]) -> Result<()> {
@@ -592,27 +630,93 @@ fn inspect_release_pax(mut remaining: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn release_executable_prefix(prefix: &[u8; 20], size: u64) -> bool {
+fn expected_release_executable(artifact: &str) -> Result<Option<ReleaseExecutable>> {
+    use ExecutableArchitecture::{Amd64, Arm, Arm64};
+    use ExecutableFormat::{Elf, MachO};
+
+    let Some(name) = artifact
+        .strip_prefix("fgate_")
+        .and_then(|name| name.strip_suffix(".tar.gz"))
+    else {
+        return Ok(None);
+    };
+    // Match the packaging workflow's platform suffix after the version.
+    let mut fields = name.rsplitn(3, '_');
+    let (Some(arch), Some(os), Some(version)) = (fields.next(), fields.next(), fields.next())
+    else {
+        return Ok(None);
+    };
+    if version.is_empty() {
+        return Ok(None);
+    }
+    let (format, architecture) = match (os, arch) {
+        ("linux" | "freebsd", "amd64") => (Elf, Amd64),
+        ("linux", "arm64") => (Elf, Arm64),
+        ("linux", "arm") => (Elf, Arm),
+        ("darwin", "amd64") => (MachO, Amd64),
+        ("darwin", "arm64") => (MachO, Arm64),
+        ("windows", "amd64") => bail!("Windows release archives cannot be inspected here"),
+        _ => return Ok(None),
+    };
+    Ok(Some(ReleaseExecutable {
+        format,
+        architecture,
+    }))
+}
+
+fn release_executable_prefix(prefix: &[u8; 20], size: u64) -> Option<ReleaseExecutable> {
+    use ExecutableArchitecture::{Amd64, Arm, Arm64, Unknown};
+    use ExecutableFormat::{Elf, MachO};
+
     match prefix[..4] {
         [0x7f, b'E', b'L', b'F'] => {
             let header_size = match prefix[4] {
                 1 => 52,
                 2 => 64,
-                _ => return false,
+                _ => return None,
             };
             let object_type = match prefix[5] {
                 1 => u16::from_le_bytes([prefix[16], prefix[17]]),
                 2 => u16::from_be_bytes([prefix[16], prefix[17]]),
-                _ => return false,
+                _ => return None,
             };
-            size >= header_size
-                && prefix[6] == 1
-                && matches!(object_type, 2 | 3)
-                && prefix[18..20] != [0, 0]
+            if size < header_size
+                || prefix[6] != 1
+                || !matches!(object_type, 2 | 3)
+                || prefix[18..20] == [0, 0]
+            {
+                return None;
+            }
+            // Currently published ELF targets all use little-endian headers.
+            let architecture = match (prefix[4], prefix[5], [prefix[18], prefix[19]]) {
+                (2, 1, [62, 0]) => Amd64,
+                (2, 1, [183, 0]) => Arm64,
+                (1, 1, [40, 0]) => Arm,
+                _ => Unknown,
+            };
+            Some(ReleaseExecutable {
+                format: Elf,
+                architecture,
+            })
         }
-        [0xcf, 0xfa, 0xed, 0xfe] => size >= 32 && prefix[12..16] == [2, 0, 0, 0],
-        [0xfe, 0xed, 0xfa, 0xcf] => size >= 32 && prefix[12..16] == [0, 0, 0, 2],
-        _ => false,
+        [0xcf, 0xfa, 0xed, 0xfe] if size >= 32 && prefix[12..16] == [2, 0, 0, 0] => {
+            let architecture = match [prefix[4], prefix[5], prefix[6], prefix[7]] {
+                [7, 0, 0, 1] => Amd64,
+                [12, 0, 0, 1] => Arm64,
+                _ => Unknown,
+            };
+            Some(ReleaseExecutable {
+                format: MachO,
+                architecture,
+            })
+        }
+        [0xfe, 0xed, 0xfa, 0xcf] if size >= 32 && prefix[12..16] == [0, 0, 0, 2] => {
+            Some(ReleaseExecutable {
+                format: MachO,
+                architecture: Unknown,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -898,18 +1002,21 @@ mod tests {
     fn release_inspection_checks_members_and_the_complete_gzip_stream() -> Result<()> {
         let binary = release_elf_fixture();
         let valid = build_test_tar_gz(&[("fgate", 0o755, &binary), ("README.md", 0o644, b"docs")]);
-        assert_eq!(inspect_release_tar_gz(valid.as_slice(), || false)?, (2, 64));
-        assert!(inspect_release_tar_gz(valid.as_slice(), || true).is_err());
-        assert!(inspect_release_tar_gz(&valid[..valid.len() - 1], || false).is_err());
+        let inspect = |bytes: &[u8]| inspect_release_tar_gz(bytes, "fixture.tar.gz", || false);
+        let layout = inspect(&valid)?;
+        assert_eq!((layout.member_count, layout.binary_bytes), (2, 64));
+        assert!(inspect_release_tar_gz(valid.as_slice(), "fixture.tar.gz", || true).is_err());
+        assert!(inspect(&valid[..valid.len() - 1]).is_err());
         let mut trailing = valid.clone();
         trailing.extend_from_slice(&valid);
-        assert!(inspect_release_tar_gz(trailing.as_slice(), || false).is_err());
+        assert!(inspect(&trailing).is_err());
 
         let pax = build_typed_test_tar_gz([
             ("PaxHeader/fgate", 0o644, b'x', b"12 mtime=10\n".as_slice()),
             ("fgate", 0o755, b'0', binary.as_slice()),
         ]);
-        assert_eq!(inspect_release_tar_gz(pax.as_slice(), || false)?, (1, 64));
+        let layout = inspect(&pax)?;
+        assert_eq!((layout.member_count, layout.binary_bytes), (1, 64));
 
         let unsupported = [
             build_test_tar_gz(&[("fgate", 0o755, &binary), ("FGATE", 0o755, &binary)]),
@@ -933,8 +1040,73 @@ mod tests {
             ]),
         ];
         for archive in &unsupported {
-            assert!(inspect_release_tar_gz(archive.as_slice(), || false).is_err());
+            assert!(inspect(archive).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn release_inspection_matches_the_published_platform_suffix() -> Result<()> {
+        use ExecutableArchitecture::{Amd64, Arm, Arm64, Unknown};
+        use ExecutableFormat::{Elf, MachO};
+
+        let elf_x64 = release_elf_fixture();
+        let mut elf_arm64 = elf_x64;
+        elf_arm64[18..20].copy_from_slice(&183_u16.to_le_bytes());
+        let mut elf_arm = elf_x64;
+        elf_arm[4] = 1;
+        elf_arm[18..20].copy_from_slice(&40_u16.to_le_bytes());
+        let mut macho_x64 = [0; 32];
+        macho_x64[..8].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1]);
+        macho_x64[12] = 2;
+        let mut macho_arm64 = macho_x64;
+        macho_arm64[4] = 12;
+
+        for (target, binary, format, architecture) in [
+            ("linux_amd64", elf_x64.as_slice(), Elf, Amd64),
+            ("freebsd_amd64", elf_x64.as_slice(), Elf, Amd64),
+            ("linux_arm64", elf_arm64.as_slice(), Elf, Arm64),
+            ("linux_arm", elf_arm.as_slice(), Elf, Arm),
+            ("darwin_amd64", macho_x64.as_slice(), MachO, Amd64),
+            ("darwin_arm64", macho_arm64.as_slice(), MachO, Arm64),
+        ] {
+            let archive = build_test_tar_gz(&[("fgate", 0o755, binary)]);
+            let name = format!("fgate_v1.0.0-rc.2+build_{target}.tar.gz");
+            assert_eq!(
+                inspect_release_tar_gz(archive.as_slice(), &name, || false)?.executable,
+                ReleaseExecutable {
+                    format,
+                    architecture,
+                },
+                "{target}",
+            );
+        }
+
+        let archive = build_test_tar_gz(&[("fgate", 0o755, &elf_arm64)]);
+        for target in ["linux_amd64", "darwin_arm64", "windows_amd64"] {
+            let name = format!("fgate_v1.0.0_{target}.tar.gz");
+            assert!(inspect_release_tar_gz(archive.as_slice(), &name, || false).is_err());
+        }
+        let mut unusual_elf = elf_x64;
+        unusual_elf[5] = 2;
+        unusual_elf[16..20].copy_from_slice(&[0, 2, 0, 62]);
+        let archive = build_test_tar_gz(&[("fgate", 0o755, &unusual_elf)]);
+        assert!(
+            inspect_release_tar_gz(
+                archive.as_slice(),
+                "fgate_v1.0.0_linux_amd64.tar.gz",
+                || false
+            )
+            .is_err()
+        );
+        let layout = inspect_release_tar_gz(archive.as_slice(), "custom.tar.gz", || false)?;
+        assert_eq!(
+            layout.executable,
+            ReleaseExecutable {
+                format: Elf,
+                architecture: Unknown,
+            }
+        );
         Ok(())
     }
 
