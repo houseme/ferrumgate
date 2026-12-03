@@ -10,6 +10,7 @@ use crate::{
 
 mod channels;
 mod rule_preview;
+mod webhook_bearer;
 mod webhook_draft;
 mod webhook_endpoint;
 mod webhook_timeout;

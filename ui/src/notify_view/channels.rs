@@ -4,8 +4,8 @@ use leptos::prelude::*;
 use serde::Deserialize;
 
 use super::{
-    CHANNEL_LIMIT, CHANNELS_PATH, valid_item_key, webhook_endpoint::Editor as EndpointEditor,
-    webhook_timeout::Editor as TimeoutEditor,
+    CHANNEL_LIMIT, CHANNELS_PATH, valid_item_key, webhook_bearer::Editor as BearerEditor,
+    webhook_endpoint::Editor as EndpointEditor, webhook_timeout::Editor as TimeoutEditor,
 };
 use crate::{
     api::{self, Error},
@@ -120,26 +120,31 @@ fn editable_webhook<'a>(channels: &'a [Channel], key: &str) -> Option<&'a Channe
 enum WebhookField {
     Endpoint,
     Timeout,
+    Bearer,
 }
 
 #[derive(Clone, Copy)]
 struct Editors {
     endpoint: EndpointEditor,
     timeout: TimeoutEditor,
+    bearer: BearerEditor,
 }
 
 impl Editors {
     fn busy(self) -> bool {
-        self.endpoint.busy() || self.timeout.busy()
+        self.endpoint.busy() || self.timeout.busy() || self.bearer.busy()
     }
 
     fn busy_untracked(self) -> bool {
-        self.endpoint.busy_untracked() || self.timeout.busy_untracked()
+        self.endpoint.busy_untracked()
+            || self.timeout.busy_untracked()
+            || self.bearer.busy_untracked()
     }
 
     fn close(self) {
         self.endpoint.close();
         self.timeout.close();
+        self.bearer.close();
     }
 }
 
@@ -153,6 +158,7 @@ pub(super) fn NotifyChannels(administrator: bool) -> impl IntoView {
     let editors = administrator.then(|| Editors {
         endpoint: EndpointEditor::new(),
         timeout: TimeoutEditor::new(),
+        bearer: BearerEditor::new(),
     });
     let edit = editors.map(|editors| {
         Callback::new(move |(field, key): (WebhookField, String)| {
@@ -169,6 +175,7 @@ pub(super) fn NotifyChannels(administrator: bool) -> impl IntoView {
                     match field {
                         WebhookField::Endpoint => editors.endpoint.open(key, name),
                         WebhookField::Timeout => editors.timeout.open(key, name),
+                        WebhookField::Bearer => editors.bearer.open(key, name),
                     }
                 });
             }
@@ -219,6 +226,7 @@ pub(super) fn NotifyChannels(administrator: bool) -> impl IntoView {
             }}
             {editors.map(|editors| editors.endpoint.view())}
             {editors.map(|editors| editors.timeout.view())}
+            {editors.map(|editors| editors.bearer.view())}
         </section>
     }
 }
@@ -257,8 +265,10 @@ fn channel_table(
                 editable_webhook(channels, &channel.key).map(|_| {
                     let endpoint_key = channel.key.clone();
                     let timeout_key = channel.key.clone();
+                    let bearer_key = channel.key.clone();
                     let endpoint_label = format!("编辑 Webhook 地址 · {name}");
                     let timeout_label = format!("编辑 Webhook 超时 · {name}");
+                    let bearer_label = format!("编辑 Webhook 凭据 · {name}");
                     view! {
                         <button type="button" class="quiet" aria-label=endpoint_label
                             aria-controls="notify-webhook-endpoint" disabled=move || editors.busy()
@@ -266,6 +276,9 @@ fn channel_table(
                         <button type="button" class="quiet" aria-label=timeout_label
                             aria-controls="notify-webhook-timeout" disabled=move || editors.busy()
                             on:click=move |_| choose.run((WebhookField::Timeout, timeout_key.clone()))>"编辑超时"</button>
+                        <button type="button" class="quiet" aria-label=bearer_label
+                            aria-controls="notify-webhook-bearer" disabled=move || editors.busy()
+                            on:click=move |_| choose.run((WebhookField::Bearer, bearer_key.clone()))>"编辑凭据"</button>
                     }
                 })
             });
