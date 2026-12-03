@@ -31,6 +31,36 @@ fn service_cli_help_and_invalid_usage_are_available_without_side_effects() {
 }
 
 #[test]
+fn service_cli_documents_windows_registration_json() -> anyhow::Result<()> {
+    let executable = env!("CARGO_BIN_EXE_fgate");
+    let result = Command::new(executable)
+        .args(["service", "check-registration", "--help"])
+        .output()?;
+    assert!(result.status.success(), "{result:?}");
+    let help = String::from_utf8(result.stdout)?;
+    assert!(help.contains("--json"));
+    assert!(help.contains("Windows SCM only"));
+
+    #[cfg(not(windows))]
+    {
+        let fixture = tempfile::tempdir()?;
+        let registration = fixture.path().join("not read");
+        let result = Command::new(executable)
+            .args(["service", "check-registration", "--json", "--registration"])
+            .arg(&registration)
+            .output()?;
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("JSON service registration check is unavailable")
+        );
+        assert!(!registration.exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn service_cli_json_status_is_available_on_supported_service_managers() -> anyhow::Result<()> {
     let executable = env!("CARGO_BIN_EXE_fgate");
     let help = Command::new(executable)
@@ -346,12 +376,39 @@ fn service_cli_checks_windows_registration_without_creating_files() -> anyhow::R
         matches!(result.stdout.as_slice(), b"missing\n" | b"drifted\n"),
         "{result:?}"
     );
-    let result = run(&["--user"])?;
+    let json = run(&["--json"])?;
+    assert!(json.status.success(), "{json:?}");
+    assert!(json.stderr.is_empty(), "{json:?}");
+    let report: serde_json::Value = serde_json::from_slice(&json.stdout)?;
+    match report["state"].as_str() {
+        Some("missing") => assert_eq!(
+            report,
+            serde_json::json!({ "state": "missing", "drift": [] })
+        ),
+        Some("drifted") => assert!(
+            [
+                serde_json::json!(["image-path"]),
+                serde_json::json!(["image-path", "service-type"]),
+                serde_json::json!(["image-path", "startup-mode"]),
+                serde_json::json!(["image-path", "service-type", "startup-mode"]),
+            ]
+            .into_iter()
+            .any(|fields| report
+                == serde_json::json!({
+                    "state": "drifted",
+                    "drift": fields,
+                })),
+            "{report}"
+        ),
+        _ => panic!("unexpected registration check: {report}"),
+    }
+
+    let result = run(&["--json", "--user"])?;
     assert_eq!(result.status.code(), Some(1), "{result:?}");
     assert!(result.stdout.is_empty(), "{result:?}");
     assert!(String::from_utf8_lossy(&result.stderr).contains("--user requires macOS"));
     let result = Command::new(executable)
-        .args(["service", "check-registration", "--registration"])
+        .args(["service", "check-registration", "--json", "--registration"])
         .arg(&descriptor)
         .output()?;
     assert_eq!(result.status.code(), Some(1), "{result:?}");

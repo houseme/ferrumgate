@@ -282,7 +282,34 @@ pub fn check_registration(
     registration: Option<PathBuf>,
     out: &mut dyn Write,
 ) -> Result<()> {
+    check_registration_with_format(config_dir, listen, user, registration, false, out)
+}
+
+/// Check the saved Windows SCM registration and write its state and drift fields as JSON.
+pub fn check_registration_json(
+    config_dir: Option<PathBuf>,
+    listen: Option<SocketAddr>,
+    user: bool,
+    registration: Option<PathBuf>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    check_registration_with_format(config_dir, listen, user, registration, true, out)
+}
+
+fn check_registration_with_format(
+    config_dir: Option<PathBuf>,
+    listen: Option<SocketAddr>,
+    user: bool,
+    registration: Option<PathBuf>,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<()> {
     let platform = Platform::detect();
+    ensure!(
+        !json || platform == Platform::Windows,
+        "JSON service registration check is unavailable on {}",
+        platform.as_str()
+    );
     #[cfg(windows)]
     if platform == Platform::Windows {
         ensure!(
@@ -290,7 +317,7 @@ pub fn check_registration(
             "--registration is unavailable on Windows; SCM checks the installed FerrumGate service"
         );
         let spec = resolve_preview_spec(platform, config_dir, listen, user)?;
-        return manage::windows::check_registration(&spec, out);
+        return manage::windows::check_registration(&spec, json, out);
     }
     #[cfg(unix)]
     if platform == Platform::OpenWrt {

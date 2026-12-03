@@ -81,38 +81,58 @@ pub(crate) fn status_json(out: &mut dyn Write) -> Result<()> {
 }
 
 #[cfg(windows)]
-pub(crate) fn check_registration(spec: &Spec, out: &mut dyn Write) -> Result<()> {
+pub(crate) fn check_registration(spec: &Spec, json: bool, out: &mut dyn Write) -> Result<()> {
     let expected = windows_bin_path(spec);
-    let status = query_scm(ServiceAccess::QUERY_CONFIG, move |service| {
+    let drift = query_scm(ServiceAccess::QUERY_CONFIG, move |service| {
         let config = service
             .query_config()
             .context("read FerrumGate service registration")?;
-        Ok(registration_status(
+        Ok(registration_drift(
             &expected,
             config.executable_path.as_os_str(),
             config.service_type == ServiceType::OWN_PROCESS,
             config.start_type == ServiceStartType::AutoStart,
         ))
-    })?
-    .unwrap_or("missing");
-    writeln!(out, "{status}")?;
-    Ok(())
+    })?;
+    write_registration(drift.as_deref(), json, out)
 }
 
 #[cfg(any(windows, test))]
-fn registration_status(
+fn registration_drift(
     expected: &str,
     image_path: &std::ffi::OsStr,
     own_process: bool,
     automatic: bool,
-) -> &'static str {
+) -> Vec<&'static str> {
     // The SCM field includes command-line arguments. Compare the install
     // string as stored without path normalization or argument interpretation.
-    if own_process && automatic && image_path == std::ffi::OsStr::new(expected) {
-        "current"
+    [
+        (image_path == std::ffi::OsStr::new(expected), "image-path"),
+        (own_process, "service-type"),
+        (automatic, "startup-mode"),
+    ]
+    .into_iter()
+    .filter_map(|(matches, field)| (!matches).then_some(field))
+    .collect()
+}
+
+#[cfg(any(windows, test))]
+fn write_registration(drift: Option<&[&str]>, json: bool, out: &mut dyn Write) -> Result<()> {
+    let state = match drift {
+        None => "missing",
+        Some([]) => "current",
+        Some(_) => "drifted",
+    };
+    if json {
+        writeln!(
+            out,
+            "{}",
+            serde_json::json!({ "state": state, "drift": drift.unwrap_or_default() })
+        )?;
     } else {
-        "drifted"
+        writeln!(out, "{state}")?;
     }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -442,17 +462,14 @@ mod tests {
         };
         let expected = windows_bin_path(&spec);
         let image_path = OsStr::new(&expected);
+        assert!(registration_drift(&expected, image_path, true, true).is_empty());
         assert_eq!(
-            registration_status(&expected, image_path, true, true),
-            "current"
+            registration_drift(&expected, image_path, false, true),
+            ["service-type"]
         );
         assert_eq!(
-            registration_status(&expected, image_path, false, true),
-            "drifted"
-        );
-        assert_eq!(
-            registration_status(&expected, image_path, true, false),
-            "drifted"
+            registration_drift(&expected, image_path, true, false),
+            ["startup-mode"]
         );
 
         let different_config = Spec {
@@ -470,10 +487,41 @@ mod tests {
             expected.trim_start_matches('"').to_owned(),
         ] {
             assert_eq!(
-                registration_status(&expected, OsStr::new(&changed), true, true),
-                "drifted"
+                registration_drift(&expected, OsStr::new(&changed), true, true),
+                ["image-path"]
             );
         }
+    }
+
+    #[test]
+    fn registration_reports_only_state_and_drift_fields() -> Result<()> {
+        let drift = registration_drift(
+            "expected command",
+            std::ffi::OsStr::new("actual sensitive command"),
+            false,
+            false,
+        );
+        for (observed, state, fields) in [
+            (None, "missing", serde_json::json!([])),
+            (Some([].as_slice()), "current", serde_json::json!([])),
+            (
+                Some(drift.as_slice()),
+                "drifted",
+                serde_json::json!(["image-path", "service-type", "startup-mode"]),
+            ),
+        ] {
+            let mut text = Vec::new();
+            write_registration(observed, false, &mut text)?;
+            assert_eq!(text, format!("{state}\n").as_bytes());
+            let mut json = Vec::new();
+            write_registration(observed, true, &mut json)?;
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&json)?,
+                serde_json::json!({ "state": state, "drift": fields })
+            );
+            assert_eq!(json.last(), Some(&b'\n'));
+        }
+        Ok(())
     }
 
     #[test]

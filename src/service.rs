@@ -41,6 +41,9 @@ enum ServiceAction {
         /// Check a specified descriptor instead of the installed file (Unix only).
         #[arg(long)]
         registration: Option<PathBuf>,
+        /// Print registration state and drift fields as JSON (Windows SCM only).
+        #[arg(long)]
+        json: bool,
     },
     /// Stop and unregister the service, keeping the configuration directory.
     Uninstall,
@@ -89,8 +92,14 @@ pub(crate) fn run(args: ServiceArgs) -> Result<()> {
             config_dir,
             listen,
             registration,
+            json,
         } => {
-            return fg_service::check_registration(
+            let check = if json {
+                fg_service::check_registration_json
+            } else {
+                fg_service::check_registration
+            };
+            return check(
                 config_dir,
                 listen,
                 args.user,
