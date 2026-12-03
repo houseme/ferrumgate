@@ -4,6 +4,7 @@ use leptos::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize};
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::spawn_local;
+use web_sys::AbortController;
 
 use crate::{
     api::{self, Error},
@@ -11,6 +12,7 @@ use crate::{
 };
 
 const AUDIT_PAGE_SIZE: usize = 15;
+const AUDIT_REPORT_LIMIT: usize = 100;
 const MAX_QUERY_CHARS: usize = 128;
 const MAX_EXPORT_ACTOR_BYTES: usize = 256;
 const MAX_MODULE_BYTES: usize = 64;
@@ -145,7 +147,11 @@ where
 
 impl AuditPage {
     fn fits(&self, offset: usize, filters: &AuditFilters) -> bool {
-        self.entries.len() == self.total.saturating_sub(offset).min(AUDIT_PAGE_SIZE)
+        self.fits_limit(offset, AUDIT_PAGE_SIZE, filters)
+    }
+
+    fn fits_limit(&self, offset: usize, limit: usize, filters: &AuditFilters) -> bool {
+        self.entries.len() == self.total.saturating_sub(offset).min(limit)
             && self.entries.iter().all(|row| {
                 filters
                     .status_class
@@ -178,11 +184,33 @@ struct AuditState {
     loading: bool,
     error: Option<&'static str>,
     export_failed: bool,
+    report: ReportState,
+}
+
+#[derive(Default)]
+enum ReportState {
+    #[default]
+    Idle,
+    Loading,
+    Notice(&'static str),
 }
 
 impl AuditState {
+    fn busy(&self) -> bool {
+        self.loading || matches!(self.report, ReportState::Loading)
+    }
+
+    fn report_snapshot(&self) -> Option<&Snapshot> {
+        if self.busy() || self.error.is_some() {
+            return None;
+        }
+        self.snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.page.total != 0 && snapshot.page.page_anchor.is_some())
+    }
+
     fn export_rows(&self, query: &str) -> Option<(usize, Vec<&Entry>)> {
-        if self.loading || self.error.is_some() {
+        if self.busy() || self.error.is_some() {
             return None;
         }
         let snapshot = self.snapshot.as_ref()?;
@@ -196,7 +224,8 @@ impl AuditState {
 
 #[derive(Serialize)]
 struct AuditExport<'a> {
-    page: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page: Option<usize>,
     entries: Vec<AuditExportEntry<'a>>,
 }
 
@@ -249,7 +278,7 @@ fn matching_rows<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
 fn export_json(state: &AuditState, query: &str) -> Option<Result<String, serde_json::Error>> {
     let (page, rows) = state.export_rows(query)?;
     Some(serde_json::to_string_pretty(&AuditExport {
-        page,
+        page: Some(page),
         entries: rows.into_iter().map(AuditExportEntry::from).collect(),
     }))
 }
@@ -258,12 +287,87 @@ fn download_page(state: RwSignal<AuditState>, query: &str) {
     let Some(json) = state.with_untracked(|state| export_json(state, query)) else {
         return;
     };
-    let saved = json.is_ok_and(|json| {
-        let parts = web_sys::js_sys::Array::of1(&JsValue::from_str(&json));
-        web_sys::Blob::new_with_str_sequence(parts.as_ref())
-            .is_ok_and(|blob| api::save_blob(&blob, "ferrumgate-audit-page.json").is_ok())
-    });
+    let saved = json.is_ok_and(|json| save_json(&json, "ferrumgate-audit-page.json").is_ok());
     let _ = state.try_update(|state| state.export_failed = !saved);
+}
+
+fn save_json(json: &str, filename: &str) -> Result<(), Error> {
+    let parts = web_sys::js_sys::Array::of1(&JsValue::from_str(json));
+    let blob =
+        web_sys::Blob::new_with_str_sequence(parts.as_ref()).map_err(|_| Error::Connection)?;
+    api::save_blob(&blob, filename)
+}
+
+fn report_json(
+    page: &AuditPage,
+    filters: &AuditFilters,
+    total: usize,
+    anchor: &str,
+) -> Result<String, Error> {
+    if page.total != total
+        || page.page_anchor.as_deref() != Some(anchor)
+        || !page.fits_limit(0, AUDIT_REPORT_LIMIT, filters)
+    {
+        return Err(Error::BadResponse);
+    }
+    serde_json::to_string_pretty(&AuditExport {
+        page: None,
+        entries: page.entries.iter().map(AuditExportEntry::from).collect(),
+    })
+    .map_err(|_| Error::BadResponse)
+}
+
+fn download_report(
+    state: RwSignal<AuditState>,
+    active: StoredValue<Option<AbortController>, LocalStorage>,
+) {
+    let Some((filters, total, anchor)) = state.with_untracked(|state| {
+        let snapshot = state.report_snapshot()?;
+        Some((
+            snapshot.filters.clone(),
+            snapshot.page.total,
+            snapshot.page.page_anchor.clone()?,
+        ))
+    }) else {
+        return;
+    };
+    let Ok(controller) = AbortController::new() else {
+        state.update(|state| {
+            state.report = ReportState::Notice("此浏览器无法启动可取消的导出请求。");
+        });
+        return;
+    };
+    let signal = controller.signal();
+    active.set_value(Some(controller));
+    state.update(|state| state.report = ReportState::Loading);
+    spawn_local(async move {
+        let path = filters.report_path(&anchor);
+        let response = api::get_with_signal::<AuditPage>(&path, signal.clone()).await;
+        if signal.aborted() || active.try_update_value(Option::take).flatten().is_none() {
+            return;
+        }
+        let result = response.and_then(|page| report_json(&page, &filters, total, &anchor));
+        let save_failed = result
+            .as_ref()
+            .is_ok_and(|json| save_json(json, "ferrumgate-audit-report.json").is_err());
+        let _ = state.try_update(|state| {
+            state.report = if save_failed {
+                ReportState::Notice("无法下载筛选后的审计记录。")
+            } else {
+                ReportState::Idle
+            };
+            if let Err(error) = result {
+                if matches!(error, Error::Http(401 | 403 | 409)) {
+                    if matches!(error, Error::Http(401 | 403)) {
+                        state.snapshot = None;
+                    }
+                    state.error = Some(notice(&error));
+                } else {
+                    state.report = ReportState::Notice(notice(&error));
+                }
+            }
+        });
+    });
 }
 
 fn decode_path<'de, D: Deserializer<'de>>(decoder: D) -> Result<String, D::Error> {
@@ -294,7 +398,11 @@ struct AuditFilters {
 
 impl AuditFilters {
     fn path(&self, offset: usize) -> String {
-        let mut path = format!("api/audit?limit={AUDIT_PAGE_SIZE}&offset={offset}");
+        self.path_with_limit(offset, AUDIT_PAGE_SIZE)
+    }
+
+    fn path_with_limit(&self, offset: usize, limit: usize) -> String {
+        let mut path = format!("api/audit?limit={limit}&offset={offset}");
         if let Some(category) = self.category.and_then(Category::query_value) {
             path.push_str("&category=");
             path.push_str(category);
@@ -335,6 +443,13 @@ impl AuditFilters {
             path.push_str("&anchor=");
             path.push_str(value);
         }
+        path
+    }
+
+    fn report_path(&self, anchor: &str) -> String {
+        let mut path = self.path_with_limit(0, AUDIT_REPORT_LIMIT);
+        path.push_str("&anchor=");
+        path.push_str(anchor);
         path
     }
 
@@ -424,12 +539,13 @@ fn request_page(
     anchor: Option<String>,
 ) {
     if state.try_update(|state| {
-        if state.loading {
+        if state.busy() {
             return false;
         }
         state.loading = true;
         state.error = None;
         state.export_failed = false;
+        state.report = ReportState::Idle;
         true
     }) != Some(true)
     {
@@ -469,7 +585,19 @@ fn request_page(
 #[component]
 pub fn AuditView() -> impl IntoView {
     let state = RwSignal::new(AuditState::default());
-    let busy = move || state.with(|state| state.loading);
+    let busy = move || state.with(AuditState::busy);
+    let active = StoredValue::new_local(None::<AbortController>);
+    let stop_report = move || {
+        if let Some(controller) = active.try_update_value(Option::take).flatten() {
+            controller.abort();
+            true
+        } else {
+            false
+        }
+    };
+    on_cleanup(move || {
+        stop_report();
+    });
     let filters = RwSignal::new(AuditFilters::default());
     let local_query = RwSignal::new(String::new());
     let validation = RwSignal::new(None::<&'static str>);
@@ -508,6 +636,29 @@ pub fn AuditView() -> impl IntoView {
                 {move || state.with(|state| state.export_failed).then(|| view! {
                     <p class="list-empty" role="status">"无法下载本页审计记录。"</p>
                 })}
+                <div class="list-toolbar">
+                    <button type="button" class="quiet"
+                        disabled=move || state.with(|state| state.report_snapshot().is_none())
+                        on:click=move |_| download_report(state, active)>
+                        {format!("下载服务端筛选结果（最多 {AUDIT_REPORT_LIMIT} 条）")}
+                    </button>
+                    {move || state.with(|current| match current.report {
+                        ReportState::Loading => view! {
+                            <button type="button" class="quiet"
+                                on:click=move |_| {
+                                    if stop_report() {
+                                        state.update(|state| state.report =
+                                            ReportState::Notice("已取消导出。"));
+                                    }
+                                }>"取消导出"</button>
+                            <span role="status">"正在读取筛选结果…"</span>
+                        }.into_any(),
+                        ReportState::Notice(message) => view! {
+                            <span role="status">{message}</span>
+                        }.into_any(),
+                        ReportState::Idle => ().into_any(),
+                    })}
+                </div>
                 <form class="list-toolbar" on:submit=move |event: leptos::ev::SubmitEvent| {
                     event.prevent_default();
                     let chosen = filters.get_untracked();
@@ -614,7 +765,7 @@ pub fn AuditView() -> impl IntoView {
                                 {message}{retained.then_some(" 保留上次成功读取的记录。")}
                             </p>
                         })}
-                        {current.snapshot.as_ref().map(|snapshot| audit_table(snapshot, state, loading, &query))}
+                        {current.snapshot.as_ref().map(|snapshot| audit_table(snapshot, state, current.busy(), &query))}
                     }
                 })}
             </section>
@@ -836,6 +987,85 @@ mod tests {
         state.error = None;
         state.snapshot = None;
         assert!(export_json(&state, "").is_none());
+    }
+
+    #[test]
+    fn audit_report_requires_the_full_bounded_anchored_projection() {
+        let anchor = "ab".repeat(64);
+        let filter = AuditFilters {
+            status_class: Some(StatusClass::ServerError),
+            method: Some("POST"),
+            module: "storage".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            filter.report_path(&anchor),
+            format!(
+                "api/audit?limit=100&offset=0&statusClass=5xx&method=POST&module=storage&anchor={anchor}"
+            )
+        );
+        let entry = serde_json::json!({
+            "time":"2026-12-01T00:00:00Z","actor":"operator","ip":"127.0.0.1",
+            "category":"change","method":"POST","status":503,"module":"storage",
+            "path":"/api/storage?q=private","detail":"private detail"
+        });
+        let page = |len, total, anchor: &str| {
+            serde_json::from_value::<AuditPage>(serde_json::json!({
+                "total": total, "entries": vec![entry.clone(); len], "pageAnchor": anchor
+            }))
+            .unwrap()
+        };
+        let matched = page(100, 103, &anchor);
+        let result: serde_json::Value =
+            serde_json::from_str(&report_json(&matched, &filter, 103, &anchor).unwrap()).unwrap();
+        let shown = serde_json::json!({
+            "time":"2026-12-01T00:00:00Z","actor":"operator","ip":"127.0.0.1",
+            "category":"change","method":"POST","status":503,"path":"/api/storage"
+        });
+        assert_eq!(result, serde_json::json!({"entries": vec![shown; 100]}));
+
+        assert!(report_json(&page(2, 2, &anchor), &filter, 2, &anchor).is_ok());
+        for invalid in [
+            page(99, 103, &anchor),
+            page(101, 103, &anchor),
+            page(100, 104, &anchor),
+            page(100, 103, &"cd".repeat(64)),
+        ] {
+            assert!(report_json(&invalid, &filter, 103, &anchor).is_err());
+        }
+        let mut wrong_filter = filter.clone();
+        wrong_filter.module = "audit".into();
+        assert!(report_json(&matched, &wrong_filter, 103, &anchor).is_err());
+    }
+
+    #[test]
+    fn audit_report_is_available_only_for_the_current_successful_anchored_read() {
+        let mut state = AuditState {
+            snapshot: Some(Snapshot {
+                filters: AuditFilters::default(),
+                offset: 15,
+                page: AuditPage {
+                    entries: Vec::new(),
+                    total: 18,
+                    page_anchor: None,
+                },
+            }),
+            ..Default::default()
+        };
+        assert!(state.report_snapshot().is_none());
+        state.snapshot.as_mut().unwrap().page.page_anchor = Some("ab".repeat(64));
+        assert!(state.report_snapshot().is_some());
+        state.report = ReportState::Loading;
+        assert!(state.report_snapshot().is_none());
+        state.report = ReportState::Idle;
+        state.loading = true;
+        assert!(state.report_snapshot().is_none());
+        state.loading = false;
+        state.error = Some("read failed");
+        assert!(state.report_snapshot().is_none());
+        state.error = None;
+        state.snapshot.as_mut().unwrap().page.total = 0;
+        assert!(state.report_snapshot().is_none());
     }
 
     #[test]

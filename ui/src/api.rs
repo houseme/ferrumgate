@@ -191,6 +191,22 @@ pub(crate) async fn get<T: DeserializeOwned>(path: &str) -> Result<T, Error> {
     json(&checked("GET", path, None, None).await?).await
 }
 
+pub(crate) async fn get_with_signal<T: DeserializeOwned>(
+    path: &str,
+    signal: web_sys::AbortSignal,
+) -> Result<T, Error> {
+    json(
+        &checked(
+            "GET",
+            path,
+            Some(RequestBody::EmptyWithSignal(signal)),
+            None,
+        )
+        .await?,
+    )
+    .await
+}
+
 pub(crate) async fn get_with_header<T: DeserializeOwned>(
     path: &str,
     name: &str,
@@ -872,6 +888,7 @@ async fn acknowledgement(response: Response) -> Result<(), Error> {
 }
 
 enum RequestBody {
+    EmptyWithSignal(web_sys::AbortSignal),
     Json(String, Option<web_sys::AbortSignal>, Option<RequestHeader>),
     File(
         web_sys::File,
@@ -933,6 +950,10 @@ async fn fetch(
     options.set_credentials(RequestCredentials::SameOrigin);
     options.set_redirect(RequestRedirect::Error);
     let (content_type, header) = match body {
+        Some(RequestBody::EmptyWithSignal(signal)) => {
+            options.set_signal(Some(&signal));
+            (None, None)
+        }
         Some(RequestBody::Json(value, signal, header)) => {
             options.set_body(&JsValue::from(value));
             options.set_signal(signal.as_ref());
