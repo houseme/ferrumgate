@@ -11,6 +11,7 @@ use crate::{
     list::{DEFAULT_PAGE_SIZE, filter_sorted, paginate},
 };
 
+mod compose;
 mod stop;
 
 const CONTAINERS_PATH: &str = "api/docker/containers";
@@ -866,6 +867,7 @@ pub fn DockerView(administrator: bool) -> impl IntoView {
                     }
                 })
             })}
+            <compose::ComposeInventory/>
             <ImageInventory/>
             <VolumeInventory/>
             <NetworkInventory/>
