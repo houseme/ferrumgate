@@ -319,6 +319,7 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
                         "webdav-list-child"
                             | "webdav-file-stat"
                             | "webdav-file-download"
+                            | "webdav-file-range"
                             | "webdav-file-sha256"
                     )
             })

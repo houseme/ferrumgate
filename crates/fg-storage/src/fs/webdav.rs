@@ -6,6 +6,7 @@
 use std::{
     collections::HashSet,
     io,
+    ops::Range,
     pin::Pin,
     task::{Context, Poll},
     time::{Duration, SystemTime},
@@ -66,7 +67,7 @@ const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 
 const CHECK_BODY_LIMIT: usize = 64 * 1024;
 const CHECK_CA_LIMIT: usize = 16 * 1024;
-const DOWNLOAD_BODY_LIMIT: usize = 1024 * 1024;
+pub(crate) const DOWNLOAD_BODY_LIMIT: usize = 1024 * 1024;
 const MANAGED_LIST_LIMIT: usize = 256;
 const MANAGED_MEMBER_NAME_LIMIT: usize = 255;
 const MANAGED_LIST_BODY: &str = r#"<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/></D:prop></D:propfind>"#;
@@ -151,15 +152,72 @@ pub(crate) async fn download_managed_file(
         return Err(too_large());
     }
 
-    let failed = || FsError::Backend("WebDAV file download failed".into());
     let mut request =
         managed_request(&client, mount, Method::GET, target).header(ACCEPT_ENCODING, "identity");
     if let Some(validator) = &validator {
         request = request.header(IF_MATCH, validator.clone());
     }
+    read_managed_download(request, validator.as_ref(), metadata.size, None).await
+}
+
+/// Reads one bounded byte range of the exact strongly validated WebDAV representation.
+pub(crate) async fn download_managed_range(
+    mount: &Mount,
+    parent: Option<&str>,
+    name: &str,
+    range: &Range<u64>,
+) -> Result<(Vec<u8>, String), FsError> {
+    let (client, target) = managed_endpoint(mount, ManagedDavTarget::File { parent, name })?;
+    let xml = managed_propfind(&client, mount, &target, "0", MANAGED_FILE_DOWNLOAD_BODY).await?;
+    let (metadata, validator) = parse_managed_file(&xml, &target, name, true)?;
+    let (Some(total_size), Some(validator)) = (metadata.size, validator) else {
+        return Err(FsError::Unsupported(
+            "WebDAV range reads require a known file size and a strong ETag".into(),
+        ));
+    };
+    if range.is_empty() || range.end > total_size {
+        return Err(FsError::RangeNotSatisfiable { total_size });
+    }
+    let start = range.start;
+    let last = range.end - 1;
+    let length = range.end - start;
+    if length > DOWNLOAD_BODY_LIMIT as u64 {
+        return Err(FsError::TooLarge {
+            limit: DOWNLOAD_BODY_LIMIT as u64,
+        });
+    }
+    let content_range = format!("bytes {start}-{last}/{total_size}");
+    let request = managed_request(&client, mount, Method::GET, target)
+        .header(ACCEPT_ENCODING, "identity")
+        .header(IF_MATCH, validator.clone())
+        .header(RANGE, format!("bytes={start}-{last}"));
+    let bytes = read_managed_download(
+        request,
+        Some(&validator),
+        Some(length),
+        Some(&content_range),
+    )
+    .await?;
+    Ok((bytes, content_range))
+}
+
+async fn read_managed_download(
+    request: reqwest::RequestBuilder,
+    validator: Option<&HeaderValue>,
+    expected_length: Option<u64>,
+    expected_range: Option<&str>,
+) -> Result<Vec<u8>, FsError> {
+    let failed = || FsError::Backend("WebDAV file download failed".into());
     let mut response = request.send().await.map_err(|_| failed())?;
-    if response.status() != StatusCode::OK
-        || response.headers().contains_key(CONTENT_RANGE)
+    let status = if expected_range.is_some() {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    let mut returned_range = response.headers().get_all(CONTENT_RANGE).iter();
+    if response.status() != status
+        || returned_range.next().map(HeaderValue::as_bytes) != expected_range.map(str::as_bytes)
+        || returned_range.next().is_some()
         || response
             .headers()
             .get_all(CONTENT_ENCODING)
@@ -168,29 +226,31 @@ pub(crate) async fn download_managed_file(
     {
         return Err(failed());
     }
-    if let Some(expected) = &validator {
+    if let Some(expected) = validator {
         let mut returned = response.headers().get_all(ETAG).iter();
         if returned.next() != Some(expected) || returned.next().is_some() {
             return Err(failed());
         }
     }
+    let limit = DOWNLOAD_BODY_LIMIT as u64;
     let length = response.content_length();
     if length.is_some_and(|size| size > limit) {
-        return Err(too_large());
+        return Err(FsError::TooLarge { limit });
     }
-    if matches!((metadata.size, length), (Some(expected), Some(actual)) if expected != actual) {
+    if matches!((expected_length, length), (Some(expected), Some(actual)) if expected != actual) {
         return Err(failed());
     }
 
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| failed())? {
         if chunk.len() > DOWNLOAD_BODY_LIMIT - bytes.len() {
-            return Err(too_large());
+            return Err(FsError::TooLarge { limit });
         }
         bytes.extend_from_slice(&chunk);
     }
     let actual = bytes.len() as u64;
-    if metadata.size.is_some_and(|size| size != actual) || length.is_some_and(|size| size != actual)
+    if expected_length.is_some_and(|size| size != actual)
+        || length.is_some_and(|size| size != actual)
     {
         return Err(failed());
     }
