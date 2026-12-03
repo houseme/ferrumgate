@@ -162,6 +162,15 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
     const DOWNLOAD_MISMATCH: u8 = 29;
     const DOWNLOAD_WRONG_FILE: u8 = 30;
     const DOWNLOAD_HOLD: u8 = 31;
+    const DOWNLOAD_TAG: u8 = 32;
+    const DOWNLOAD_TAG_CHANGED: u8 = 33;
+    const DOWNLOAD_TAG_PRECONDITION: u8 = 34;
+    const DOWNLOAD_TAG_MISSING: u8 = 35;
+    const DOWNLOAD_TAG_DUPLICATE: u8 = 36;
+    const DOWNLOAD_TAG_WEAK: u8 = 37;
+    const DOWNLOAD_TAG_INVALID: u8 = 38;
+    const DOWNLOAD_TAG_CONFLICT: u8 = 39;
+    const EXPECTED_TAG: &str = r#""fixture&v1""#;
     const CHECK: &str = "/api/storage/mounts/dav/webdav-check";
     const LIST: &str = "/api/storage/mounts/dav/webdav-list";
     const CHILD: &str = "/api/storage/mounts/dav/webdav-list-child";
@@ -208,14 +217,20 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                             };
                             let target = match mode {
                                 CHILD_READY..=CHILD_HOLD => "/dav/sub/",
-                                FILE_STAT..=FILE_STAT_HOLD | DOWNLOAD_ROOT | DOWNLOAD_LARGE_STAT..=DOWNLOAD_HOLD => "/dav/report%20&%20notes.txt",
+                                FILE_STAT..=FILE_STAT_HOLD | DOWNLOAD_ROOT | DOWNLOAD_LARGE_STAT..=DOWNLOAD_TAG_CONFLICT => "/dav/report%20&%20notes.txt",
                                 CHILD_STAT..=CHILD_STAT_HOLD | DOWNLOAD_CHILD => "/dav/sub%20&%20docs/report%20&%20notes.txt",
                                 _ => "/dav/",
                             };
                             let method_and_headers = if download_get {
+                                let expects_tag = (DOWNLOAD_TAG..=DOWNLOAD_TAG_DUPLICATE).contains(&mode);
                                 request.headers().get(header::ACCEPT_ENCODING).is_some_and(|value| value == "identity")
                                     && !request.headers().contains_key("depth")
                                     && !request.headers().contains_key(header::RANGE)
+                                    && if expects_tag {
+                                        request.headers().get(header::IF_MATCH).is_some_and(|value| value == EXPECTED_TAG)
+                                    } else {
+                                        !request.headers().contains_key(header::IF_MATCH)
+                                    }
                             } else {
                                 request.method().as_str() == "PROPFIND"
                                     && request.headers().get("depth").is_some_and(|value| value == depth)
@@ -229,8 +244,15 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                     .headers()
                                     .get(header::AUTHORIZATION)
                                     .is_some_and(|value| value == "Basic dXNlcjpwYXNz");
-                            let _ = seen.send((mode, valid));
+                            let seen = seen.clone();
                             async move {
+                                let requested_validator = if !download_get && mode >= DOWNLOAD_TAG {
+                                    let body = request.into_body().collect().await.ok().map(|body| body.to_bytes());
+                                    body.is_some_and(|bytes| bytes.windows(b"<D:getetag/>".len()).any(|part| part == b"<D:getetag/>"))
+                                } else {
+                                    true
+                                };
+                                let _ = seen.send((mode, valid && requested_validator));
                                 if download_get {
                                     if mode == DOWNLOAD_HOLD {
                                         std::future::pending::<()>().await;
@@ -256,6 +278,23 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                             Bytes::from_static(b"trusted report body")
                                         }
                                         DOWNLOAD_MISMATCH => Bytes::from_static(b"short content"),
+                                        DOWNLOAD_TAG => {
+                                            answer = answer.header(header::ETAG, EXPECTED_TAG);
+                                            Bytes::from_static(b"trusted report body")
+                                        }
+                                        DOWNLOAD_TAG_CHANGED => {
+                                            answer = answer.header(header::ETAG, r#""fixture-v2""#);
+                                            Bytes::from_static(b"changed report body")
+                                        }
+                                        DOWNLOAD_TAG_PRECONDITION => {
+                                            answer = answer.status(StatusCode::PRECONDITION_FAILED);
+                                            Bytes::new()
+                                        }
+                                        DOWNLOAD_TAG_DUPLICATE => {
+                                            answer = answer.header(header::ETAG, EXPECTED_TAG)
+                                                .header(header::ETAG, EXPECTED_TAG);
+                                            Bytes::from_static(b"trusted report body")
+                                        }
                                         _ => Bytes::from_static(b"trusted report body"),
                                     };
                                     return Ok::<_, Infallible>(answer.body(Full::new(body)).unwrap());
@@ -330,12 +369,16 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                         };
                                         format!(r#"<D:multistatus xmlns:D="DAV:">{file}</D:multistatus>"#)
                                     }
-                                    DOWNLOAD_ROOT..=DOWNLOAD_HOLD => {
+                                    DOWNLOAD_ROOT..=DOWNLOAD_TAG_CONFLICT => {
                                         let file = match mode {
                                             DOWNLOAD_CHILD => FILE_XML.replace("/dav/report", "/dav/sub%20%26%20docs/report"),
                                             DOWNLOAD_LARGE_STAT => FILE_XML.replace(">19<", ">1048577<"),
                                             DOWNLOAD_LARGE_BODY => FILE_XML.replace("<D:getcontentlength>19</D:getcontentlength>", ""),
                                             DOWNLOAD_WRONG_FILE => FILE_XML.replace("/dav/report", "/dav/other/report"),
+                                            DOWNLOAD_TAG..=DOWNLOAD_TAG_DUPLICATE => FILE_XML.replace("</D:prop>", "<D:getetag>&quot;fixture&amp;v1&quot;</D:getetag></D:prop>"),
+                                            DOWNLOAD_TAG_WEAK => FILE_XML.replace("</D:prop>", "<D:getetag>W/&quot;fixture&amp;v1&quot;</D:getetag></D:prop>"),
+                                            DOWNLOAD_TAG_INVALID => FILE_XML.replace("</D:prop>", "<D:getetag>*</D:getetag></D:prop>"),
+                                            DOWNLOAD_TAG_CONFLICT => FILE_XML.replace("</D:prop>", "<D:getetag>&quot;fixture&amp;v1&quot;</D:getetag><D:getetag>&quot;fixture-v2&quot;</D:getetag></D:prop>"),
                                             _ => FILE_XML.to_owned(),
                                         };
                                         format!(r#"<D:multistatus xmlns:D="DAV:">{file}</D:multistatus>"#)
@@ -758,7 +801,12 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
     assert_eq!(child(&query, FILE).await?.0, StatusCode::BAD_REQUEST);
     assert!(traffic.try_recv().is_err());
 
-    for (file, success) in [(FILE, DOWNLOAD_ROOT), (CHILD_FILE, DOWNLOAD_CHILD)] {
+    for (file, success) in [
+        (FILE, DOWNLOAD_ROOT),
+        (CHILD_FILE, DOWNLOAD_CHILD),
+        (FILE, DOWNLOAD_TAG),
+        (FILE, DOWNLOAD_TAG_WEAK),
+    ] {
         mode.store(success, Ordering::Relaxed);
         let (status, headers, body) = child(DOWNLOAD, file).await?;
         assert_eq!(status, StatusCode::OK, "{body:?}");
@@ -784,6 +832,12 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
         (DOWNLOAD_ENCODED, StatusCode::BAD_GATEWAY, 2),
         (DOWNLOAD_MISMATCH, StatusCode::BAD_GATEWAY, 2),
         (DOWNLOAD_WRONG_FILE, StatusCode::BAD_GATEWAY, 1),
+        (DOWNLOAD_TAG_CHANGED, StatusCode::BAD_GATEWAY, 2),
+        (DOWNLOAD_TAG_PRECONDITION, StatusCode::BAD_GATEWAY, 2),
+        (DOWNLOAD_TAG_MISSING, StatusCode::BAD_GATEWAY, 2),
+        (DOWNLOAD_TAG_DUPLICATE, StatusCode::BAD_GATEWAY, 2),
+        (DOWNLOAD_TAG_INVALID, StatusCode::BAD_GATEWAY, 1),
+        (DOWNLOAD_TAG_CONFLICT, StatusCode::BAD_GATEWAY, 1),
     ] {
         mode.store(failure, Ordering::Relaxed);
         let (status, headers, body) = child(DOWNLOAD, FILE).await?;

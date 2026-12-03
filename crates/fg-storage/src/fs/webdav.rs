@@ -17,7 +17,7 @@ use hyper::{
     body::{Body, Bytes, Frame},
     header::{
         ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
-        CONTENT_TYPE, HeaderValue, RANGE,
+        CONTENT_TYPE, ETAG, HeaderValue, IF_MATCH, RANGE,
     },
 };
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
@@ -71,6 +71,7 @@ const MANAGED_LIST_LIMIT: usize = 256;
 const MANAGED_MEMBER_NAME_LIMIT: usize = 255;
 const MANAGED_LIST_BODY: &str = r#"<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/></D:prop></D:propfind>"#;
 const MANAGED_FILE_STAT_BODY: &str = r#"<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/><D:getlastmodified/></D:prop></D:propfind>"#;
+const MANAGED_FILE_DOWNLOAD_BODY: &str = r#"<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/><D:getlastmodified/><D:getetag/></D:prop></D:propfind>"#;
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -131,18 +132,19 @@ pub(crate) async fn stat_managed_file(
 ) -> Result<ManagedDavFile, FsError> {
     let (client, target) = managed_endpoint(mount, ManagedDavTarget::File { parent, name })?;
     let xml = managed_propfind(&client, mount, &target, "0", MANAGED_FILE_STAT_BODY).await?;
-    parse_managed_file(&xml, &target, name)
+    parse_managed_file(&xml, &target, name, false).map(|(file, _)| file)
 }
 
 /// Buffers one verified file so an incomplete or oversized response is never forwarded.
+/// When WebDAV provides a strong validator, the read also requires that exact validator.
 pub(crate) async fn download_managed_file(
     mount: &Mount,
     parent: Option<&str>,
     name: &str,
 ) -> Result<Vec<u8>, FsError> {
     let (client, target) = managed_endpoint(mount, ManagedDavTarget::File { parent, name })?;
-    let xml = managed_propfind(&client, mount, &target, "0", MANAGED_FILE_STAT_BODY).await?;
-    let metadata = parse_managed_file(&xml, &target, name)?;
+    let xml = managed_propfind(&client, mount, &target, "0", MANAGED_FILE_DOWNLOAD_BODY).await?;
+    let (metadata, validator) = parse_managed_file(&xml, &target, name, true)?;
     let limit = DOWNLOAD_BODY_LIMIT as u64;
     let too_large = || FsError::TooLarge { limit };
     if metadata.size.is_some_and(|size| size > limit) {
@@ -150,11 +152,12 @@ pub(crate) async fn download_managed_file(
     }
 
     let failed = || FsError::Backend("WebDAV file download failed".into());
-    let mut response = managed_request(&client, mount, Method::GET, target)
-        .header(ACCEPT_ENCODING, "identity")
-        .send()
-        .await
-        .map_err(|_| failed())?;
+    let mut request =
+        managed_request(&client, mount, Method::GET, target).header(ACCEPT_ENCODING, "identity");
+    if let Some(validator) = &validator {
+        request = request.header(IF_MATCH, validator.clone());
+    }
+    let mut response = request.send().await.map_err(|_| failed())?;
     if response.status() != StatusCode::OK
         || response.headers().contains_key(CONTENT_RANGE)
         || response
@@ -164,6 +167,12 @@ pub(crate) async fn download_managed_file(
             .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
     {
         return Err(failed());
+    }
+    if let Some(expected) = &validator {
+        let mut returned = response.headers().get_all(ETAG).iter();
+        if returned.next() != Some(expected) || returned.next().is_some() {
+            return Err(failed());
+        }
     }
     let length = response.content_length();
     if length.is_some_and(|size| size > limit) {
@@ -381,7 +390,12 @@ fn managed_member_href(response: &str, target: &Url) -> Result<Url, FsError> {
     Ok(href)
 }
 
-fn parse_managed_file(xml: &str, target: &Url, name: &str) -> Result<ManagedDavFile, FsError> {
+fn parse_managed_file(
+    xml: &str,
+    target: &Url,
+    name: &str,
+    check_validator: bool,
+) -> Result<(ManagedDavFile, Option<HeaderValue>), FsError> {
     let multistatus = extract_all_elements(xml, "multistatus");
     let [multistatus] = multistatus.as_slice() else {
         return Err(check_failed());
@@ -399,6 +413,7 @@ fn parse_managed_file(xml: &str, target: &Url, name: &str) -> Result<ManagedDavF
         return Err(check_failed());
     }
     let mut modified = None;
+    let mut validator = None;
     for part in extract_all_elements(response, "propstat") {
         if let Some(props) = successful_member_properties(&part)? {
             for timestamp in extract_all_elements(&props, "getlastmodified") {
@@ -412,18 +427,58 @@ fn parse_managed_file(xml: &str, target: &Url, name: &str) -> Result<ManagedDavF
                     return Err(check_failed());
                 }
             }
+            if check_validator {
+                for value in extract_all_elements(&props, "getetag") {
+                    let decoded = managed_entity_tag(&value)?;
+                    if validator
+                        .as_ref()
+                        .is_some_and(|existing| existing != &decoded)
+                    {
+                        return Err(check_failed());
+                    }
+                    validator = Some(decoded);
+                }
+            }
         }
     }
     let modified = modified
         .map(|value| value.format(&Rfc3339))
         .transpose()
         .map_err(|_| check_failed())?;
-    Ok(ManagedDavFile {
-        name: name.to_owned(),
-        is_dir,
-        size,
-        modified,
-    })
+    Ok((
+        ManagedDavFile {
+            name: name.to_owned(),
+            is_dir,
+            size,
+            modified,
+        },
+        validator.and_then(|(value, strong)| strong.then_some(value)),
+    ))
+}
+
+/// Parses one DAV:getetag as an HTTP entity-tag, including its strength.
+fn managed_entity_tag(raw: &str) -> Result<(HeaderValue, bool), FsError> {
+    if raw.contains('<') {
+        return Err(check_failed());
+    }
+    let tag = unescape_xml(raw.trim_ascii());
+    let weak = tag.strip_prefix("W/");
+    let opaque = weak
+        .unwrap_or(&tag)
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .ok_or_else(check_failed)?;
+    // RFC 9110 entity-tag permits quoted opaque bytes, not wildcard or lists.
+    if !opaque
+        .bytes()
+        .all(|byte| matches!(byte, b'!' | b'#'..=b'~' | 0x80..=0xff))
+    {
+        return Err(check_failed());
+    }
+    Ok((
+        HeaderValue::from_bytes(tag.as_bytes()).map_err(|_| check_failed())?,
+        weak.is_none(),
+    ))
 }
 
 fn successful_member_properties(part: &str) -> Result<Option<String>, FsError> {
@@ -1337,7 +1392,9 @@ mod tests {
                 &format!(r#"<D:multistatus xmlns:D="DAV:">{responses}</D:multistatus>"#),
                 &target,
                 "report.txt",
+                false,
             )
+            .map(|(file, _)| file)
         };
         let kind = "<D:resourcetype/>";
         let file = response("/dav/%72eport.txt", kind);
@@ -1377,6 +1434,28 @@ mod tests {
             parse(&timed).unwrap().modified.as_deref(),
             Some("2026-12-02T22:23:45Z"),
         );
+    }
+
+    #[test]
+    fn managed_entity_tag_accepts_one_quoted_opaque_validator() {
+        let strong = managed_entity_tag(" &quot;revision&amp;1&quot; ").unwrap();
+        assert_eq!(strong, (HeaderValue::from_static("\"revision&1\""), true));
+        assert_eq!(
+            managed_entity_tag(r#"W/"""#).unwrap(),
+            (HeaderValue::from_static(r#"W/"""#), false)
+        );
+        for invalid in [
+            "",
+            "*",
+            "unquoted",
+            r#""one", "two""#,
+            r#"w/"weak""#,
+            r#""bad space""#,
+            r#""<D:element/>""#,
+            "&quot;tag&#x0A;Extra&quot;",
+        ] {
+            assert!(managed_entity_tag(invalid).is_err(), "{invalid:?}");
+        }
     }
 
     #[test]
