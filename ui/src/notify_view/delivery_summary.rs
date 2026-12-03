@@ -4,11 +4,14 @@ use serde::Deserialize;
 use super::{Outcome, valid_item_key};
 use crate::api::{self, Error};
 
-const MAX_SAMPLE: usize = 20;
+const DEFAULT_SAMPLE: usize = 20;
+const SAMPLE_SIZES: [usize; 3] = [5, 10, DEFAULT_SAMPLE];
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Summary {
     key: String,
+    sample_limit: Option<usize>,
     count: usize,
     sent: usize,
     pending: usize,
@@ -25,9 +28,10 @@ struct Delivery {
 }
 
 impl Summary {
-    fn validate(self, key: &str) -> Result<Self, Error> {
+    fn validate(self, key: &str, sample: usize) -> Result<Self, Error> {
         if self.key != key
-            || self.count > MAX_SAMPLE
+            || self.sample_limit.unwrap_or(DEFAULT_SAMPLE) != sample
+            || self.count > sample
             || [self.sent, self.pending, self.dropped]
                 .into_iter()
                 .any(|count| count > self.count)
@@ -51,26 +55,43 @@ impl Summary {
     }
 }
 
-fn summary_path(key: &str) -> Option<String> {
-    valid_item_key(key).then(|| format!("api/notify/channels/{key}/delivery-summary"))
+fn summary_path(key: &str, sample: usize) -> Option<String> {
+    if !valid_item_key(key) || !SAMPLE_SIZES.contains(&sample) {
+        return None;
+    }
+    let path = format!("api/notify/channels/{key}/delivery-summary");
+    // Older instances support the default sample without a query or a limit echo.
+    Some(if sample == DEFAULT_SAMPLE {
+        path
+    } else {
+        format!("{path}?limit={sample}")
+    })
+}
+
+#[derive(Clone)]
+struct Selection {
+    key: String,
+    name: String,
+    sample: usize,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Panel {
-    selection: RwSignal<Option<String>>,
-    read: Action<String, Result<Summary, Error>>,
+    selection: RwSignal<Option<Selection>>,
+    read: Action<(String, usize), Result<Summary, Error>>,
 }
 
 impl Panel {
     pub(super) fn new() -> Self {
         Self {
             selection: RwSignal::new(None),
-            read: Action::new_local(|key: &String| {
-                let path = summary_path(key);
+            read: Action::new_local(|(key, sample): &(String, usize)| {
+                let sample = *sample;
+                let path = summary_path(key, sample);
                 let key = key.clone();
                 async move {
                     let path = path.ok_or(Error::BadResponse)?;
-                    api::get::<Summary>(&path).await?.validate(&key)
+                    api::get::<Summary>(&path).await?.validate(&key, sample)
                 }
             }),
         }
@@ -92,19 +113,28 @@ impl Panel {
     }
 
     pub(super) fn open(self, key: String, name: String) {
+        self.request(Selection {
+            key,
+            name,
+            sample: DEFAULT_SAMPLE,
+        });
+    }
+
+    fn request(self, selection: Selection) {
         if self.busy_untracked() {
             return;
         }
+        let input = (selection.key.clone(), selection.sample);
         batch(|| {
-            self.selection.set(Some(name));
+            self.selection.set(Some(selection));
             self.read.value().set(None);
-            self.read.dispatch(key);
+            self.read.dispatch(input);
         });
     }
 
     pub(super) fn view(self) -> impl IntoView {
         move || {
-            let name = self.selection.get()?;
+            let Selection { name, sample, .. } = self.selection.get()?;
             Some(view! {
                 <section id="notify-delivery-summary" class="configuration-panel"
                     aria-labelledby="notify-delivery-summary-heading">
@@ -116,6 +146,26 @@ impl Panel {
                                     self.close();
                                 }
                             }>"收起投递摘要"</button>
+                    </div>
+                    <div class="list-toolbar">
+                        <label for="notify-delivery-sample">"最近常规投递记录"</label>
+                        <select id="notify-delivery-sample" disabled=move || self.busy()
+                            on:change=move |event| {
+                                let Ok(sample) = event_target_value(&event).parse::<usize>() else {
+                                    return;
+                                };
+                                if let Some(mut current) = self.selection.get_untracked()
+                                    && current.sample != sample
+                                    && SAMPLE_SIZES.contains(&sample)
+                                {
+                                    current.sample = sample;
+                                    self.request(current);
+                                }
+                            }>
+                            {SAMPLE_SIZES.into_iter().map(|size| view! {
+                                <option value=size.to_string() selected=size == sample>{format!("最多 {size} 条")}</option>
+                            }).collect_view()}
+                        </select>
                     </div>
                     {move || {
                         if self.busy() {
@@ -146,7 +196,6 @@ fn summary_details(summary: &Summary) -> impl IntoView + use<> {
         Some((at, last.outcome.label(), last.attempts))
     });
     view! {
-        <p class="help">"统计最近至多 20 条常规投递记录。"</p>
         <dl class="metrics">
             <div><dt>"样本记录"</dt><dd>{count}</dd></div>
             <div><dt>"已发送"</dt><dd>{sent}</dd></div>
@@ -185,34 +234,47 @@ mod tests {
     #[test]
     fn only_safe_selected_channel_keys_form_request_paths() {
         assert_eq!(
-            summary_path("ops-a").as_deref(),
+            summary_path("ops-a", 20).as_deref(),
             Some("api/notify/channels/ops-a/delivery-summary")
         );
+        assert_eq!(
+            summary_path("ops-a", 5).as_deref(),
+            Some("api/notify/channels/ops-a/delivery-summary?limit=5")
+        );
+        assert_eq!(
+            summary_path("ops-a", 10).as_deref(),
+            Some("api/notify/channels/ops-a/delivery-summary?limit=10")
+        );
+        assert!(summary_path("ops-a", 15).is_none());
         for key in ["", "batch-delete", "../ops", "ops?key=a"] {
-            assert!(summary_path(key).is_none());
+            assert!(summary_path(key, 20).is_none());
         }
     }
 
     #[test]
     fn summary_matches_the_selection_and_a_bounded_consistent_sample() {
-        let parse = |value| {
+        let parse = |value, sample| {
             serde_json::from_value::<Summary>(value)
                 .unwrap()
-                .validate("ops")
+                .validate("ops", sample)
         };
         let good = json!({
             "key":"ops","count":3,"sent":1,"pending":2,"dropped":0,
             "last":{"at":"2026-12-03T12:00:00Z","outcome":"pending","attempts":4}
         });
-        assert!(parse(good.clone()).is_ok());
+        assert!(parse(good.clone(), 20).is_ok());
         assert!(
-            parse(json!({
-                "key":"ops","count":0,"sent":0,"pending":0,"dropped":0,"last":null
-            }))
+            parse(
+                json!({
+                    "key":"ops","count":0,"sent":0,"pending":0,"dropped":0,"last":null
+                }),
+                20
+            )
             .is_ok()
         );
         for (field, value) in [
             ("key", json!("other")),
+            ("sampleLimit", json!(5)),
             ("count", json!(21)),
             ("sent", json!(usize::MAX)),
             ("pending", json!(1)),
@@ -232,7 +294,18 @@ mod tests {
         ] {
             let mut bad = good.clone();
             bad[field] = value;
-            assert!(matches!(parse(bad), Err(Error::BadResponse)), "{field}");
+            assert!(matches!(parse(bad, 20), Err(Error::BadResponse)), "{field}");
         }
+
+        // A response from an older endpoint may happen to have fewer than five
+        // rows even when the endpoint ignored the query parameter.
+        assert!(parse(good.clone(), 5).is_err());
+        let mut explicitly_limited = good;
+        explicitly_limited["sampleLimit"] = json!(5);
+        assert!(parse(explicitly_limited.clone(), 5).is_ok());
+        assert!(parse(explicitly_limited.clone(), 10).is_err());
+        explicitly_limited["count"] = json!(6);
+        explicitly_limited["sent"] = json!(4);
+        assert!(parse(explicitly_limited, 5).is_err());
     }
 }

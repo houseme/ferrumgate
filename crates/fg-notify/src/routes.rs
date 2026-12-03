@@ -45,7 +45,7 @@
 //! | POST | `/api/notify/rules/{key}/preview` (managed API) | `{"event":string,"level"?:string}` | `{"event","level","matched"}` without delivery |
 //! | GET | `/api/notify/event-types` | — | `[{"name","defaultLevel","titleKey"}]` (fg-core kinds) |
 //! | GET | `/api/notify/history` | optional `event`, `outcome`, `limit` (1–200) | `[{"at","event","channel","outcome","attempts","error"}]` with fixed failure text |
-//! | GET | `/api/notify/channels/{key}/delivery-summary` (managed API) | — | counts and latest result from up to 20 delivery records, excluding test sends |
+//! | GET | `/api/notify/channels/{key}/delivery-summary` (managed API) | optional `limit` of 5, 10, or 20 (default 20) | counts and latest result, excluding test sends. Explicit limits are returned as `sampleLimit` |
 //! | GET | `/api/notify/pending` | — | `{"channels":[{key,count,waitSeconds,nextAttempt,messages}],"total":N}` (read identities may view) |
 //! | GET | `/api/notify/pending?summary=true` | — | `{"channels":[{key,name,count,nextAttempt}],"total":N}` for configured channels |
 //! | DELETE | `/api/notify/pending` | — | `{"ok":true,"cleared":N}` |
@@ -551,11 +551,11 @@ pub(crate) fn mount_admin(
         .route(
             Method::GET,
             "/api/notify/channels/{key}/delivery-summary",
-            "Summarize recent delivery records for one notification channel",
+            "Summarize recent delivery records for one notification channel (limit: 5, 10, or 20; default 20)",
             {
                 let state = state.clone();
-                move |path: Result<Path<String>, PathRejection>| {
-                    channel_delivery_summary(state, path)
+                move |path: Result<Path<String>, PathRejection>, uri: Uri| {
+                    channel_delivery_summary(state, path, uri)
                 }
             },
         )
@@ -1879,23 +1879,46 @@ async fn history_view(state: Arc<RoutesState>, uri: Uri) -> Response {
 
 const CHANNEL_DELIVERY_SAMPLE: usize = 20;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChannelDeliveryQuery {
+    limit: Option<usize>,
+}
+
 async fn channel_delivery_summary(
     state: Arc<RoutesState>,
     path: Result<Path<String>, PathRejection>,
+    uri: Uri,
 ) -> Response {
     let key = match item_key(path) {
         Ok(key) => key,
         Err(error) => return error.into_response(),
     };
+    let invalid_query = || {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid notification delivery summary query",
+        )
+        .into_response()
+    };
+    if uri.query().is_some_and(|query| query.len() > 64) {
+        return invalid_query();
+    }
+    let Ok(Query(query)) = Query::<ChannelDeliveryQuery>::try_from_uri(&uri) else {
+        return invalid_query();
+    };
+    let limit = match query.limit {
+        Some(limit @ (5 | 10 | CHANNEL_DELIVERY_SAMPLE)) => limit,
+        None => CHANNEL_DELIVERY_SAMPLE,
+        Some(_) => return invalid_query(),
+    };
     let config = state.config.read().await;
     if !config.channels.iter().any(|channel| channel.key == key) {
         return missing_item().into_response();
     }
-    let records = state
-        .dispatcher
-        .history_matching(CHANNEL_DELIVERY_SAMPLE, |record| {
-            record.channel == key && record.event != "notify.test"
-        });
+    let records = state.dispatcher.history_matching(limit, |record| {
+        record.channel == key && record.event != "notify.test"
+    });
     drop(config);
 
     let (mut sent, mut pending, mut dropped) = (0, 0, 0);
@@ -1913,18 +1936,18 @@ async fn channel_delivery_summary(
             "attempts": record.attempts,
         })
     });
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({
-            "key": key,
-            "count": records.len(),
-            "sent": sent,
-            "pending": pending,
-            "dropped": dropped,
-            "last": last,
-        })),
-    )
-        .into_response()
+    let mut summary = json!({
+        "key": key,
+        "count": records.len(),
+        "sent": sent,
+        "pending": pending,
+        "dropped": dropped,
+        "last": last,
+    });
+    if query.limit.is_some() {
+        summary["sampleLimit"] = json!(limit);
+    }
+    ([(header::CACHE_CONTROL, "no-store")], Json(summary)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -2565,7 +2588,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let server = tokio::spawn(async move { axum::serve(listener, router).await });
-        let get = |path, identity| send_request(addr, "GET", path, identity, None);
+        let get = async |path: &str, identity: &str| {
+            send_request(addr, "GET", path, identity, None).await
+        };
         for (identity, expected) in [
             ("", StatusCode::UNAUTHORIZED),
             ("other", StatusCode::FORBIDDEN),
@@ -2591,6 +2616,46 @@ mod tests {
                 })
             )
         );
+        for (limit, sent) in [(5, 3), (10, 8), (20, 18)] {
+            assert_eq!(
+                get(&format!("{PATH}?limit={limit}"), "reader").await,
+                (
+                    StatusCode::OK,
+                    json!({
+                        "key":"ops","sampleLimit":limit,"count":limit,
+                        "sent":sent,"pending":1,"dropped":1,
+                        "last":{"at":"1970-01-01T00:00:04Z","outcome":"pending","attempts":4}
+                    })
+                )
+            );
+        }
+        assert_eq!(
+            get(&format!("{QUIET_PATH}?limit=5"), "reader").await,
+            (
+                StatusCode::OK,
+                json!({
+                    "key":"quiet","sampleLimit":5,"count":0,
+                    "sent":0,"pending":0,"dropped":0,"last":null
+                })
+            )
+        );
+        for query in [
+            "limit=0",
+            "limit=11",
+            "limit=21",
+            "limit=-5",
+            "limit=ten",
+            "limit=5&limit=10",
+            "limit=5&unknown=1",
+        ] {
+            assert_eq!(
+                get(&format!("{PATH}?{query}"), "reader").await,
+                (
+                    StatusCode::BAD_REQUEST,
+                    json!({"error":"invalid notification delivery summary query"})
+                )
+            );
+        }
         assert_eq!(get(OLD_PATH, "reader").await.0, StatusCode::NOT_FOUND);
         assert_eq!(
             get(
