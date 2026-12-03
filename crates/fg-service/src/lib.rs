@@ -182,7 +182,7 @@ pub fn run(action: Action, user: bool, out: &mut dyn Write) -> Result<()> {
     run_for_platform(Platform::detect(), action, user, out)
 }
 
-/// Write the Linux systemd, macOS launchd or OpenWrt service state as a JSON object.
+/// Write the service manager's status as a JSON object on Linux, macOS, Windows or OpenWrt.
 pub fn status_json(user: bool, out: &mut dyn Write) -> Result<()> {
     let platform = Platform::detect();
     ensure!(
@@ -199,6 +199,8 @@ pub fn status_json(user: bool, out: &mut dyn Write) -> Result<()> {
                 .transpose()?;
             manage::launchd::status_json(&runner::SystemRunner, user_uid, out)
         }
+        #[cfg(windows)]
+        Platform::Windows => manage::windows::status_json(out),
         _ => anyhow::bail!(
             "JSON service status is unavailable on {}",
             platform.as_str()

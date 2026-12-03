@@ -53,6 +53,78 @@ const ADMIN_REQUIRED_MSG: &str =
 const START_TYPE: &str = "delayed-auto";
 const FAILURE_FLAG: &str = "1";
 
+#[cfg(windows)]
+pub(crate) fn status_json(out: &mut dyn Write) -> Result<()> {
+    use std::{
+        sync::{Mutex, mpsc},
+        thread,
+        time::Instant,
+    };
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    static QUERY: Mutex<()> = Mutex::new(());
+
+    // SCM calls are synchronous. If one outlives the CLI wait, it still owns
+    // the query slot until the OS returns. Later callers cannot pile up.
+    let deadline = Instant::now() + TIMEOUT;
+    let (send, receive) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .spawn(move || {
+            let result = (|| {
+                let _query = QUERY
+                    .try_lock()
+                    .map_err(|_| anyhow!("Windows service status query is busy"))?;
+                ensure!(
+                    Instant::now() < deadline,
+                    "Windows service status query timed out"
+                );
+                query_scm_state()
+            })();
+            let _ = send.send(result);
+        })
+        .context("start Windows service status query")?;
+    let state = receive
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => anyhow!("Windows service status query timed out"),
+            mpsc::RecvTimeoutError::Disconnected => {
+                anyhow!("Windows service status query worker stopped")
+            }
+        })??;
+    writeln!(out, "{}", serde_json::json!({ "state": state }))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn query_scm_state() -> Result<&'static str> {
+    use windows_service::{
+        Error,
+        service::{ServiceAccess, ServiceState},
+        service_manager::{ServiceManager, ServiceManagerAccess},
+    };
+
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .context("open the Windows Service Control Manager")?;
+    let service = match manager.open_service(NAME, ServiceAccess::QUERY_STATUS) {
+        Err(Error::Winapi(error)) if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) => {
+            return Ok("not-installed");
+        }
+        result => result.context("open FerrumGate service status handle")?,
+    };
+    let status = service
+        .query_status()
+        .context("read FerrumGate service status")?;
+    Ok(match status.current_state {
+        ServiceState::Stopped => "stopped",
+        ServiceState::StartPending => "start-pending",
+        ServiceState::StopPending => "stop-pending",
+        ServiceState::Running => "running",
+        ServiceState::ContinuePending => "continue-pending",
+        ServiceState::PausePending => "pause-pending",
+        ServiceState::Paused => "paused",
+    })
+}
+
 /// Execute a Windows SCM operation using `runner`.
 pub fn run(runner: &impl CommandRunner, action: Action, out: &mut dyn Write) -> Result<()> {
     ensure!(runner.has_command(SC), "{SC} is unavailable on this system");
