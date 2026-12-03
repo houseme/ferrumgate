@@ -168,6 +168,8 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
     assert_eq!(status["readOnly"], true);
     assert_eq!(status["instance"]["running"], false);
     assert_eq!(status["instance"]["paused"], false);
+    assert_eq!(status["instance"]["programPinConfigured"], true);
+    assert_eq!(status["instance"]["runningProgramVerified"], false);
     assert!(!ready.exists());
 
     let pause = |credentials, body| {
@@ -209,20 +211,27 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
             Ok::<_, anyhow::Error>(())
         }
     };
-    let running_pid = || async {
-        loop {
-            let (code, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
-            assert_eq!(code, StatusCode::OK);
-            assert!(!status.to_string().contains("fixture-netbird-setup-key"));
-            assert!(!status.to_string().contains(&digest));
-            if let Some(pid) = status["instance"]["pid"].as_u64()
-                && ready.exists()
-            {
-                assert_eq!(status["instance"]["running"], true);
-                assert_eq!(status["instance"]["paused"], false);
-                return Ok::<_, anyhow::Error>(pid.to_string());
+    let running_pid = |admin, pinned| {
+        let (read, ready, digest, root) = (&read, &ready, &digest, store.dir());
+        async move {
+            loop {
+                let (code, status) = request(admin, Method::GET, STATUS, Some(read)).await?;
+                assert_eq!(code, StatusCode::OK);
+                let published = status.to_string();
+                assert!(!published.contains("fixture-netbird-setup-key"));
+                assert!(!published.contains(digest));
+                assert!(!published.contains(root.to_string_lossy().as_ref()));
+                assert_eq!(status["instance"]["programPinConfigured"], pinned);
+                if let Some(pid) = status["instance"]["pid"].as_u64()
+                    && ready.exists()
+                {
+                    assert_eq!(status["instance"]["running"], true);
+                    assert_eq!(status["instance"]["paused"], false);
+                    assert_eq!(status["instance"]["runningProgramVerified"], pinned);
+                    return Ok::<_, anyhow::Error>(pid.to_string());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
     let wait_stopped = |pid: String| async move {
@@ -237,9 +246,20 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
         }
         Ok::<_, anyhow::Error>(())
     };
+    let shutdown = async |child: &mut tokio::process::Child| -> Result<()> {
+        assert!(
+            Command::new("kill")
+                .args(["-TERM", &child.id().context("fgate pid")?.to_string()])
+                .status()
+                .await?
+                .success()
+        );
+        assert!(timeout(DEADLINE, child.wait()).await??.success());
+        Ok(())
+    };
 
     policy(false).await?;
-    let pid = timeout(DEADLINE, running_pid()).await??;
+    let pid = timeout(DEADLINE, running_pid(admin, true)).await??;
     fs::rename(&binary, store.dir().join("previous-trusted-netbird"))?;
     fs::write(&binary, b"replacement fixture without configured digest")?;
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
@@ -252,7 +272,7 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
             .success()
     );
     timeout(DEADLINE, wait_stopped(pid.clone())).await??;
-    let restarted = timeout(DEADLINE, running_pid()).await??;
+    let restarted = timeout(DEADLINE, running_pid(admin, true)).await??;
     assert_ne!(pid, restarted);
     let pid = restarted;
     for _ in 0..2 {
@@ -268,6 +288,8 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
         assert_eq!(code, StatusCode::OK);
         assert_eq!(status["instance"]["paused"], paused);
         assert_eq!(status["instance"]["running"], false);
+        assert_eq!(status["instance"]["programPinConfigured"], true);
+        assert_eq!(status["instance"]["runningProgramVerified"], false);
         assert!(status["instance"]["pid"].is_null());
         assert!(!ready.exists());
         Ok::<_, anyhow::Error>(())
@@ -283,26 +305,19 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
     );
     assert_stopped(false).await?;
     assert!(
-        timeout(Duration::from_millis(200), running_pid())
+        timeout(Duration::from_millis(200), running_pid(admin, true))
             .await
             .is_err()
     );
 
     policy(false).await?;
-    let resumed = timeout(DEADLINE, running_pid()).await??;
+    let resumed = timeout(DEADLINE, running_pid(admin, true)).await??;
     assert_ne!(pid, resumed);
     assert_eq!(store.load_raw("netbird")?, original);
     policy(true).await?;
     timeout(DEADLINE, wait_stopped(resumed)).await??;
     assert!(ready.exists());
-    assert!(
-        Command::new("kill")
-            .args(["-TERM", &child.id().context("fgate pid")?.to_string()])
-            .status()
-            .await?
-            .success()
-    );
-    assert!(timeout(DEADLINE, child.wait()).await??.success());
+    shutdown(&mut child).await?;
     assert!(!snapshot.exists());
     assert!(start(&store).await.is_err());
     for entry in fs::read_dir(store.dir())? {
@@ -313,5 +328,20 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
                 .starts_with(".netbird-program-")
         );
     }
+
+    store.save("ferrumgate", &json!({"restrictOutbound":false}))?;
+    store.save(
+        "netbird",
+        &json!({
+            "manageInstance":true,
+            "settings":{"programPath":store.dir().join("previous-trusted-netbird")},
+            "instances":[{"key":"012345abcdef","enable":true,"setupKey":"fixture-netbird-setup-key"}],
+        }),
+    )?;
+    fs::remove_file(&ready)?;
+    let (mut child, admin) = start(&store).await?;
+    let unpinned = timeout(DEADLINE, running_pid(admin, false)).await??;
+    shutdown(&mut child).await?;
+    timeout(DEADLINE, wait_stopped(unpinned)).await??;
     Ok(())
 }

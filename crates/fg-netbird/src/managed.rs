@@ -20,13 +20,18 @@ pub struct ManagedInstance {
     process: ManagedProcess,
     paused: watch::Sender<bool>,
     // Retain the verified executable for every supervisor restart in this process.
-    _program_snapshot: Option<tempfile::TempDir>,
+    program_snapshot: Option<tempfile::TempDir>,
 }
 
 impl ManagedInstance {
     /// Current supervisor state, including the actual child PID when running.
     pub fn status(&self) -> ProcessStatus {
         self.process.status()
+    }
+
+    /// Whether this supervisor loaded a program pin and retained the verified copy.
+    pub fn program_pin_configured(&self) -> bool {
+        self.program_snapshot.is_some()
     }
 
     /// Requested pause state for this FerrumGate process.
@@ -217,7 +222,7 @@ pub(crate) fn prepare(store: &ConfigStore, config: FileConfig) -> Result<Managed
     Ok(ManagedInstance {
         process: ManagedProcess::new(spec),
         paused: watch::channel(false).0,
-        _program_snapshot: program_snapshot,
+        program_snapshot,
     })
 }
 
@@ -320,7 +325,7 @@ mod tests {
             "settings": {"programPath": source},
             "instances": [{"key": "fixture", "enable": true, "setupKey": "fixture-key"}],
         }))?;
-        assert!(prepare(&store, config.clone())?._program_snapshot.is_none());
+        assert!(!prepare(&store, config.clone())?.program_pin_configured());
         for malformed in [
             " ".into(),
             "g".repeat(64),
