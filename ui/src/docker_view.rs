@@ -1,4 +1,4 @@
-use std::cmp::Ordering;
+use std::{cmp::Ordering, num::NonZeroU32};
 
 use leptos::prelude::*;
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
@@ -23,6 +23,7 @@ const VOLUMES_PATH: &str = "api/docker/volumes";
 const NETWORKS_PATH: &str = "api/docker/networks";
 const VISIBLE_IMAGE_TAGS: usize = 3;
 const MAX_VISIBLE_CONTAINER_PORTS: usize = 50;
+const MAX_CONTAINER_PROCESSES: usize = 1_000;
 
 #[derive(Deserialize)]
 struct Container {
@@ -201,6 +202,21 @@ struct Stats {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ContainerProcess {
+    pid: NonZeroU32,
+    parent_pid: u32,
+    resident_bytes: u64,
+}
+
+fn process_snapshot(rows: Vec<ContainerProcess>) -> Result<ContainerSnapshot, Error> {
+    if rows.len() > MAX_CONTAINER_PROCESSES {
+        return Err(Error::BadResponse);
+    }
+    Ok(ContainerSnapshot::Processes(rows))
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ContainerDetails {
     id: String,
@@ -343,21 +359,30 @@ struct ContainerTarget {
 enum ContainerRead {
     Details,
     Stats,
+    Processes,
 }
 
 impl ContainerRead {
+    const OPTIONS: [Self; 3] = [Self::Details, Self::Stats, Self::Processes];
+
     fn label(self) -> &'static str {
         match self {
             Self::Details => "详情",
             Self::Stats => "统计",
+            Self::Processes => "进程",
         }
     }
 
+    fn accepts_id(self, id: &str) -> bool {
+        valid_container_id(id) && (self != Self::Processes || id.len() == 64)
+    }
+
     fn path(self, id: &str) -> Option<String> {
-        valid_container_id(id).then(|| {
+        self.accepts_id(id).then(|| {
             let suffix = match self {
                 Self::Details => "",
                 Self::Stats => "/stats",
+                Self::Processes => "/processes",
             };
             format!("{CONTAINERS_PATH}/{id}{suffix}")
         })
@@ -367,6 +392,7 @@ impl ContainerRead {
 enum ContainerSnapshot {
     Details(ContainerDetails),
     Stats(Stats),
+    Processes(Vec<ContainerProcess>),
 }
 
 struct Selection {
@@ -617,6 +643,7 @@ fn load_container_selection(
                     })
             }
             ContainerRead::Stats => api::get(&path).await.map(ContainerSnapshot::Stats),
+            ContainerRead::Processes => api::get(&path).await.and_then(process_snapshot),
         };
         batch(|| {
             match result {
@@ -632,6 +659,7 @@ fn load_container_selection(
                             let not_found = match target.kind {
                                 ContainerRead::Details => "容器或详情接口不存在。",
                                 ContainerRead::Stats => "容器或统计接口不存在。",
+                                ContainerRead::Processes => "容器或进程接口不存在。",
                             };
                             selection.snapshot = match result {
                                 Ok(snapshot) => Load::Ready(snapshot),
@@ -822,6 +850,7 @@ pub fn DockerView(administrator: bool) -> impl IntoView {
                             details_view(details, summary).into_any()
                         }),
                         Load::Ready(ContainerSnapshot::Stats(stats)) => stats_view(stats).into_any(),
+                        Load::Ready(ContainerSnapshot::Processes(rows)) => processes_view(rows),
                     };
                     view! {
                         <section class="module-panel configuration-panel">
@@ -1651,12 +1680,11 @@ fn container_table(
             let name = item.label().chars().take(255).collect::<String>();
             let image = item.image.chars().take(255).collect::<String>();
             let state = container_state_label(&item.state);
-            let id = valid_container_id(&item.id).then(|| item.id.clone());
-            let actions = [ContainerRead::Details, ContainerRead::Stats]
+            let actions = ContainerRead::OPTIONS
                 .into_iter()
                 .map(|kind| {
-                    let target = id.as_ref().map(|id| ContainerTarget {
-                        id: id.clone(),
+                    let target = kind.accepts_id(&item.id).then(|| ContainerTarget {
+                        id: item.id.clone(),
                         name: name.clone(),
                         kind,
                     });
@@ -1688,7 +1716,8 @@ fn container_table(
         <div class="table-scroll configuration-panel">
             <table>
                 <thead><tr><th scope="col">"容器名称"</th><th scope="col">"镜像"</th>
-                    <th scope="col">"状态"</th><th scope="col">"详情"</th><th scope="col">"统计"</th></tr></thead>
+                    <th scope="col">"状态"</th><th scope="col">"详情"</th><th scope="col">"统计"</th>
+                    <th scope="col">"进程"</th></tr></thead>
                 <tbody>{rendered}</tbody>
             </table>
         </div>
@@ -1869,6 +1898,34 @@ fn stats_view(stats: &Stats) -> impl IntoView + use<> {
     }
 }
 
+fn processes_view(rows: &[ContainerProcess]) -> AnyView {
+    if rows.is_empty() {
+        return view! { <p class="list-empty" role="status">"容器暂无进程记录。"</p> }.into_any();
+    }
+    let rows = rows
+        .iter()
+        .map(|row| {
+            let pid = row.pid.get();
+            let parent = row.parent_pid;
+            let memory = bytes_label(row.resident_bytes);
+            view! { <tr><th scope="row">{pid}</th><td>{parent}</td><td>{memory}</td></tr> }
+        })
+        .collect_view();
+    view! {
+        <div class="table-scroll">
+            <table aria-label="容器进程">
+                <thead><tr>
+                    <th scope="col">"PID"</th>
+                    <th scope="col">"父进程 PID"</th>
+                    <th scope="col">"常驻内存"</th>
+                </tr></thead>
+                <tbody>{rows}</tbody>
+            </table>
+        </div>
+    }
+    .into_any()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2047,6 +2104,52 @@ mod tests {
                 assert!(kind.path(bad).is_none());
             }
         }
+    }
+
+    #[test]
+    fn process_requests_require_the_full_container_id() {
+        let full_id = "0123456789abcdef".repeat(4);
+        assert_eq!(
+            ContainerRead::Processes.path(&full_id),
+            Some(format!("api/docker/containers/{full_id}/processes"))
+        );
+        assert!(ContainerRead::Processes.path(&full_id[..12]).is_none());
+        assert!(
+            ContainerRead::Processes
+                .path(&format!("{}g", &full_id[..63]))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn process_snapshot_accepts_only_bounded_numeric_rows() {
+        let row = serde_json::json!({"pid": 42, "parentPid": 0, "residentBytes": 4096});
+        let rows =
+            serde_json::from_value::<Vec<ContainerProcess>>(serde_json::json!([row])).unwrap();
+        assert_eq!(rows[0].pid.get(), 42);
+        assert_eq!(rows[0].parent_pid, 0);
+        assert_eq!(rows[0].resident_bytes, 4096);
+        let mut invalid = row.clone();
+        for payload in [
+            serde_json::json!({"pid": 0, "parentPid": 42, "residentBytes": 4096}),
+            serde_json::json!({"pid": "42", "parentPid": 0, "residentBytes": 4096}),
+            serde_json::json!({"pid": 42, "parentPid": -1, "residentBytes": 4096}),
+            serde_json::json!({"pid": 42, "parentPid": 0}),
+            serde_json::json!({"pid": 42, "parentPid": 0, "residentBytes": 1.5}),
+        ] {
+            assert!(serde_json::from_value::<ContainerProcess>(payload).is_err());
+        }
+        invalid["command"] = serde_json::json!("private fixture");
+        assert!(serde_json::from_value::<ContainerProcess>(invalid).is_err());
+        assert!(process_snapshot(Vec::new()).is_ok());
+        assert!(process_snapshot(rows).is_ok());
+        let too_many = (0..=MAX_CONTAINER_PROCESSES)
+            .map(|_| serde_json::from_value::<ContainerProcess>(row.clone()).unwrap())
+            .collect();
+        assert!(matches!(
+            process_snapshot(too_many),
+            Err(Error::BadResponse)
+        ));
     }
 
     #[test]
