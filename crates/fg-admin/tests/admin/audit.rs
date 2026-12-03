@@ -183,7 +183,14 @@ async fn audit_records_logins_changes_and_sensitive_reads_without_bodies() -> Re
         .await?;
     assert_eq!(missing["total"], 0);
     assert_eq!(missing["entries"].as_array().unwrap().len(), 0);
-    for query in ["category=bogus", "limit=1001", "from=2026"] {
+    for query in [
+        "category=bogus",
+        "limit=1001",
+        "from=2026",
+        "statusClass=200",
+        "statusClass=",
+        "statusClass=2xx&statusClass=4xx",
+    ] {
         assert_eq!(
             server
                 .call("GET", &format!("/api/audit?{query}"), &auth, Body::empty())
@@ -219,7 +226,7 @@ async fn audit_offsets_cross_rotated_files_after_all_filters() -> Result<()> {
         module: "fixture".into(),
         method: "PUT".into(),
         path: format!("/api/fixture/{sequence:02}"),
-        status: 200,
+        status: [101, 204, 501, 503, 303, 401, 999, 504][usize::from(sequence)],
         detail: format!("page-{sequence:02}"),
     };
     let line_bytes = (serde_json::to_vec(&fixture(0))?.len() + 1) as u64;
@@ -256,6 +263,18 @@ async fn audit_offsets_cross_rotated_files_after_all_filters() -> Result<()> {
     assert_eq!(offset["required"], false);
     assert_eq!(offset["schema"]["type"], "integer");
     assert_eq!(offset["schema"]["minimum"].as_f64(), Some(0.0));
+    let status_class = document["paths"]["/api/audit"]["get"]["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|parameter| parameter["name"] == "statusClass")
+        .context("OpenAPI audit statusClass parameter")?;
+    assert_eq!(status_class["in"], "query");
+    assert_eq!(status_class["required"], false);
+    assert_eq!(
+        status_class["schema"]["enum"],
+        json!(["1xx", "2xx", "3xx", "4xx", "5xx", "unknown"])
+    );
     let server = Server::start(router.router).await?;
     let filters = "/api/audit?category=change&q=PAGE-sample&from=2026-12-02T00%3A00%3A01Z&to=2026-12-02T00%3A00%3A07Z&limit=2";
     let auth = [("cookie", admin_cookie.as_str())];
@@ -281,6 +300,50 @@ async fn audit_offsets_cross_rotated_files_after_all_filters() -> Result<()> {
             .collect::<Vec<_>>();
         assert_eq!(details, expected, "{suffix}");
     }
+    for (status_class, offset, total, expected) in [
+        ("5xx", 0, 3, &["page-07", "page-03"][..]),
+        ("5xx", 2, 3, &["page-02"][..]),
+        ("4xx", 0, 1, &["page-05"][..]),
+        ("2xx", 0, 1, &["page-01"][..]),
+        ("1xx", 0, 0, &[][..]),
+        ("3xx", 0, 0, &[][..]),
+        ("unknown", 0, 0, &[][..]),
+    ] {
+        let (status, _, page) = server
+            .call(
+                "GET",
+                &format!("{filters}&statusClass={status_class}&offset={offset}"),
+                &auth,
+                Body::empty(),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{status_class}");
+        assert_eq!(page["total"], total, "{status_class}");
+        let details = page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["detail"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(details, expected, "{status_class}");
+    }
+    for (class, detail) in [
+        ("1xx", "page-00"),
+        ("3xx", "page-04"),
+        ("unknown", "page-06"),
+    ] {
+        let (status, _, page) = server
+            .call(
+                "GET",
+                &format!("/api/audit?statusClass={class}"),
+                &auth,
+                Body::empty(),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{class}");
+        assert_eq!(page["total"], 1, "{class}");
+        assert_eq!(page["entries"][0]["detail"], detail, "{class}");
+    }
     for invalid in [
         "-1",
         "1.5",
@@ -305,7 +368,7 @@ async fn audit_offsets_cross_rotated_files_after_all_filters() -> Result<()> {
     }
     assert_eq!(
         server
-            .call("GET", "/api/audit?offset=1", &[], Body::empty())
+            .call("GET", "/api/audit?statusClass=5xx", &[], Body::empty())
             .await?
             .0,
         StatusCode::UNAUTHORIZED,
@@ -314,7 +377,7 @@ async fn audit_offsets_cross_rotated_files_after_all_filters() -> Result<()> {
         server
             .call(
                 "GET",
-                "/api/audit?offset=1",
+                "/api/audit?statusClass=5xx",
                 &[("cookie", viewer_cookie.as_str())],
                 Body::empty()
             )
@@ -400,7 +463,12 @@ async fn audit_names_tokens_and_denies_non_administrative_readers() -> Result<()
     );
     assert_eq!(
         server
-            .call("GET", "/api/audit", &token_auth, Body::empty())
+            .call(
+                "GET",
+                "/api/audit?statusClass=2xx",
+                &token_auth,
+                Body::empty()
+            )
             .await?
             .0,
         StatusCode::FORBIDDEN

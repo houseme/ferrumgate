@@ -67,6 +67,35 @@ pub enum Category {
     Access,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum StatusClass {
+    #[serde(rename = "1xx")]
+    Informational,
+    #[serde(rename = "2xx")]
+    Success,
+    #[serde(rename = "3xx")]
+    Redirect,
+    #[serde(rename = "4xx")]
+    ClientError,
+    #[serde(rename = "5xx")]
+    ServerError,
+    Unknown,
+}
+
+impl StatusClass {
+    fn of(status: u16) -> Self {
+        match status / 100 {
+            1 => Self::Informational,
+            2 => Self::Success,
+            3 => Self::Redirect,
+            4 => Self::ClientError,
+            5 => Self::ServerError,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
@@ -227,13 +256,14 @@ impl AuditLog {
     /// Returns matching entries newest-first across the rotation chain.
     /// Call from a blocking context.
     pub fn search(&self, query: &Query) -> Result<Page> {
-        self.search_at(query, 0, || false)
+        self.search_at(query, 0, None, || false)
     }
 
     fn search_at(
         &self,
         query: &Query,
         offset: usize,
+        status_class: Option<StatusClass>,
         cancelled: impl Fn() -> bool,
     ) -> Result<Page> {
         let text = query
@@ -266,7 +296,9 @@ impl AuditLog {
                 let Ok(entry) = serde_json::from_slice::<Entry>(line) else {
                     continue;
                 };
-                if matches(&entry, query, text.as_deref()) {
+                if status_class.is_none_or(|class| StatusClass::of(entry.status) == class)
+                    && matches(&entry, query, text.as_deref())
+                {
                     if total >= offset && entries.len() < query.limit {
                         entries.push(entry);
                     }
@@ -301,6 +333,7 @@ pub(crate) fn mount_query(router: ApiRouter, audit: Arc<AuditLog>) -> ApiRouter 
         move |query: Result<RawQuery<AuditQuery>, QueryRejection>| async move {
             let RawQuery(request) = query.map_err(|_| INVALID)?;
             let offset = request.offset;
+            let status_class = request.status_class;
             let query = request.into_query()?;
             let permit = budget.clone().try_acquire_owned().map_err(|_| BUSY)?;
             let audit = audit.clone();
@@ -309,7 +342,7 @@ pub(crate) fn mount_query(router: ApiRouter, audit: Arc<AuditLog>) -> ApiRouter 
             let (worker, request) = oneshot::channel::<()>();
             let result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                audit.search_at(&query, offset, || worker.is_closed())
+                audit.search_at(&query, offset, status_class, || worker.is_closed())
             })
             .await;
             drop(request);
@@ -328,13 +361,16 @@ pub(crate) fn mount_query(router: ApiRouter, audit: Arc<AuditLog>) -> ApiRouter 
 }
 
 #[derive(Default, Deserialize, JsonSchema)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 struct AuditQuery {
     category: String,
     q: String,
     from: String,
     to: String,
     limit: usize,
+    /// HTTP status class. Unknown includes absent and nonstandard status codes.
+    #[schemars(with = "StatusClass")]
+    status_class: Option<StatusClass>,
     /// Number of matching newest-first entries to skip, defaulting to zero.
     offset: usize,
 }
@@ -572,6 +608,27 @@ mod tests {
     }
 
     #[test]
+    fn audit_status_class_covers_each_http_range_and_missing_entries() {
+        for (first, last, class) in [
+            (100, 199, StatusClass::Informational),
+            (200, 299, StatusClass::Success),
+            (300, 399, StatusClass::Redirect),
+            (400, 499, StatusClass::ClientError),
+            (500, 599, StatusClass::ServerError),
+        ] {
+            assert_eq!(StatusClass::of(first), class);
+            assert_eq!(StatusClass::of(last), class);
+        }
+        let legacy: Entry = serde_json::from_str(
+            r#"{"time":"2026-12-02T00:00:00Z","actor":"operator","ip":"127.0.0.1","category":"change"}"#,
+        )
+        .unwrap();
+        assert_eq!(StatusClass::of(legacy.status), StatusClass::Unknown);
+        assert_eq!(StatusClass::of(99), StatusClass::Unknown);
+        assert_eq!(StatusClass::of(600), StatusClass::Unknown);
+    }
+
+    #[test]
     fn audit_search_stops_counting_after_the_request_is_dropped() -> Result<()> {
         use std::cell::Cell;
 
@@ -585,7 +642,7 @@ mod tests {
         let request = Cell::new(Some(request));
         let checks = Cell::new(0);
         let error = audit
-            .search_at(&query(), 0, || {
+            .search_at(&query(), 0, None, || {
                 checks.set(checks.get() + 1);
                 if checks.get() == 4 {
                     drop(request.take());

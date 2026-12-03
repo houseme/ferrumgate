@@ -42,6 +42,60 @@ impl Category {
     }
 }
 
+#[derive(Clone, Copy)]
+enum StatusClass {
+    Informational,
+    Success,
+    Redirect,
+    ClientError,
+    ServerError,
+    Unknown,
+}
+
+impl StatusClass {
+    const OPTIONS: [Self; 6] = [
+        Self::Informational,
+        Self::Success,
+        Self::Redirect,
+        Self::ClientError,
+        Self::ServerError,
+        Self::Unknown,
+    ];
+
+    fn query_value(self) -> &'static str {
+        match self {
+            Self::Informational => "1xx",
+            Self::Success => "2xx",
+            Self::Redirect => "3xx",
+            Self::ClientError => "4xx",
+            Self::ServerError => "5xx",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Informational => "HTTP 1xx",
+            Self::Success => "HTTP 2xx",
+            Self::Redirect => "HTTP 3xx",
+            Self::ClientError => "HTTP 4xx",
+            Self::ServerError => "HTTP 5xx",
+            Self::Unknown => "未记录或非标准状态",
+        }
+    }
+
+    fn matches(self, status: u16) -> bool {
+        match self {
+            Self::Informational => status / 100 == 1,
+            Self::Success => status / 100 == 2,
+            Self::Redirect => status / 100 == 3,
+            Self::ClientError => status / 100 == 4,
+            Self::ServerError => status / 100 == 5,
+            Self::Unknown => !(100..600).contains(&status),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Entry {
     time: String,
@@ -63,8 +117,10 @@ struct AuditPage {
 }
 
 impl AuditPage {
-    fn fits(&self, offset: usize) -> bool {
+    fn fits(&self, offset: usize, status_class: Option<StatusClass>) -> bool {
         self.entries.len() == self.total.saturating_sub(offset).min(AUDIT_PAGE_SIZE)
+            && status_class
+                .is_none_or(|class| self.entries.iter().all(|row| class.matches(row.status)))
     }
 }
 
@@ -99,6 +155,7 @@ fn display_path(path: &str) -> String {
 #[derive(Clone, Default)]
 struct AuditFilters {
     category: Option<Category>,
+    status_class: Option<StatusClass>,
     text: String,
     from: String,
     to: String,
@@ -110,6 +167,10 @@ impl AuditFilters {
         if let Some(category) = self.category.and_then(Category::query_value) {
             path.push_str("&category=");
             path.push_str(category);
+        }
+        if let Some(class) = self.status_class {
+            path.push_str("&statusClass=");
+            path.push_str(class.query_value());
         }
         let text = self.text.trim();
         if !text.is_empty() {
@@ -211,7 +272,7 @@ fn request_page(state: RwSignal<AuditState>, filters: AuditFilters, offset: usiz
         let result = api::get::<AuditPage>(&filters.path(offset))
             .await
             .and_then(|page| {
-                if page.fits(offset) {
+                if page.fits(offset, filters.status_class) {
                     Ok(page)
                 } else {
                     Err(Error::BadResponse)
@@ -299,6 +360,21 @@ pub fn AuditView() -> impl IntoView {
                         <option value="change">"修改"</option>
                         <option value="access">"访问"</option>
                     </select>
+                    <label for="audit-status-class">"状态类别"</label>
+                    <select id="audit-status-class" disabled=busy
+                        on:change=move |event| {
+                            let value = event_target_value(&event);
+                            filters.update(|filters| {
+                                filters.status_class = StatusClass::OPTIONS
+                                    .into_iter()
+                                    .find(|class| class.query_value() == value);
+                            });
+                        }>
+                        <option value="">"全部状态"</option>
+                        {StatusClass::OPTIONS.into_iter().map(|class| view! {
+                            <option value=class.query_value()>{class.label()}</option>
+                        }).collect_view()}
+                    </select>
                     <label for="audit-from">"起始日期（UTC）"</label>
                     <input id="audit-from" type="date" min="0001-01-01" max="9999-12-31"
                         disabled=busy
@@ -361,7 +437,7 @@ fn audit_table(
         },
         |_, _| Ordering::Equal,
     );
-    let summary = match snapshot.filters.category {
+    let mut summary = match snapshot.filters.category {
         Some(category) => format!(
             "本页 {} 条{}记录，共 {} 条",
             result.entries.len(),
@@ -374,6 +450,10 @@ fn audit_table(
             result.total
         ),
     };
+    if let Some(class) = snapshot.filters.status_class {
+        summary.push_str(" · ");
+        summary.push_str(class.label());
+    }
     let offset = snapshot.offset;
     let outside = offset > 0 && offset >= result.total;
     let current = offset / AUDIT_PAGE_SIZE + 1;
@@ -548,14 +628,50 @@ mod tests {
             entries: Vec::new(),
             total: 9,
         };
-        assert!(page.fits(15));
-        assert!(!page.fits(0));
+        assert!(page.fits(15, None));
+        assert!(!page.fits(0, None));
         assert!(
             AuditPage {
                 entries: Vec::new(),
                 total: 0
             }
-            .fits(0)
+            .fits(0, None)
         );
+    }
+
+    #[test]
+    fn audit_status_selection_requires_matching_page_rows() {
+        for (class, value) in StatusClass::OPTIONS
+            .into_iter()
+            .zip(["1xx", "2xx", "3xx", "4xx", "5xx", "unknown"])
+        {
+            let filters = AuditFilters {
+                status_class: Some(class),
+                ..AuditFilters::default()
+            };
+            assert_eq!(
+                filters.path(15),
+                format!("api/audit?limit=15&offset=15&statusClass={value}")
+            );
+        }
+        let page = |status| {
+            serde_json::from_value::<AuditPage>(serde_json::json!({
+                "total": 1,
+                "entries": [{
+                    "time": "2026-12-01T00:00:00Z",
+                    "actor": "admin",
+                    "ip": "127.0.0.1",
+                    "category": "change",
+                    "status": status
+                }]
+            }))
+            .unwrap()
+        };
+        assert!(page(101).fits(0, Some(StatusClass::Informational)));
+        assert!(!page(101).fits(0, Some(StatusClass::Success)));
+        assert!(!page(200).fits(0, Some(StatusClass::ServerError)));
+        assert!(page(503).fits(0, Some(StatusClass::ServerError)));
+        assert!(page(0).fits(0, Some(StatusClass::Unknown)));
+        assert!(page(600).fits(0, Some(StatusClass::Unknown)));
     }
 }
