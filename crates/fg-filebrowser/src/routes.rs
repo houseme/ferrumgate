@@ -776,6 +776,7 @@ async fn list_instances(state: Arc<RoutesState>, managed: bool) -> Response {
         .iter()
         .map(|instance| {
             let mut view = view_instance(instance);
+            let status = state.runtime.status(instance);
             if managed {
                 let origins: Vec<String> = instance
                     .access_urls
@@ -793,8 +794,9 @@ async fn list_instances(state: Arc<RoutesState>, managed: bool) -> Response {
                 });
                 view["accessUrls"] = json!(origins);
                 view["effectiveUrl"] = json!(effective_url);
+                view["programPinConfigured"] = json!(status.program_pin_configured);
+                view["runningProgramVerified"] = json!(status.running_program_verified);
             }
-            let status = state.runtime.status(instance);
             view["running"] = json!(status.running);
             view["pid"] = json!(status.pid);
             view["since"] = json!(status.since);

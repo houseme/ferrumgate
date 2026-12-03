@@ -23,6 +23,8 @@ pub struct InstanceStatus {
     pub key: String,
     pub running: bool,
     pub pid: Option<u32>,
+    pub program_pin_configured: bool,
+    pub running_program_verified: bool,
     /// RFC 3339 start time.
     pub since: Option<String>,
     pub restarts: u32,
@@ -51,7 +53,7 @@ pub struct InstanceRuntime {
 struct SupervisedInstance {
     process: Arc<fg_proc::supervise::Supervisor>,
     _published: Vec<Arc<Path>>,
-    _program: Option<Arc<VerifiedProgram>>,
+    program: Option<Arc<VerifiedProgram>>,
 }
 
 pub(crate) struct VerifiedProgram {
@@ -160,7 +162,7 @@ impl InstanceRuntime {
             SupervisedInstance {
                 process: Arc::clone(&supervisor),
                 _published: published,
-                _program: program,
+                program,
             },
         );
         supervisor
@@ -292,12 +294,20 @@ impl InstanceRuntime {
     pub fn status(&self, instance: &Instance) -> InstanceStatus {
         let mut status = InstanceStatus {
             key: instance.key.clone(),
+            program_pin_configured: self.program_digest.is_some(),
             ..InstanceStatus::default()
         };
-        if let Some(supervisor) = self.supervisor_for_key(&instance.key) {
-            let state = supervisor.state();
+        if let Some((state, pinned)) = self
+            .supervisors
+            .lock()
+            .expect("supervisors lock")
+            .get(&instance.key)
+            .map(|supervisor| (supervisor.process.state(), supervisor.program.is_some()))
+        {
             status.running = state.running;
             status.pid = state.pid;
+            status.running_program_verified =
+                pinned && state.running && state.pid.is_some_and(|pid| pid != 0);
             status.restarts = state.restarts;
             status.failed = state.failed;
             status.since = state.since.map(rfc3339)

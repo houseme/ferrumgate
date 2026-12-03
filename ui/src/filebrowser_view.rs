@@ -24,6 +24,11 @@ struct Instance {
     name: String,
     enable: bool,
     running: bool,
+    pid: Option<u32>,
+    #[serde(rename = "programPinConfigured")]
+    program_pin_configured: Option<bool>,
+    #[serde(rename = "runningProgramVerified")]
+    running_program_verified: Option<bool>,
     #[serde(default, deserialize_with = "failure_present")]
     failed: bool,
     restarts: Option<u32>,
@@ -126,6 +131,27 @@ impl Instance {
             (false, true) => Some("当前配置已停用，但进程仍在运行。"),
             _ => None,
         }
+    }
+
+    fn program_labels(&self) -> (&'static str, &'static str) {
+        let pin = match self.program_pin_configured {
+            Some(true) => "启动时已配置摘要校验",
+            Some(false) => "启动时未配置摘要校验",
+            None => "启动时的摘要配置未知",
+        };
+        let evidence = match (
+            self.running,
+            self.pid,
+            self.failed,
+            self.program_pin_configured,
+            self.running_program_verified,
+        ) {
+            (true, Some(1..), false, Some(true), Some(true)) => "进程由已校验副本启动",
+            (true, Some(1..), false, Some(false), Some(false)) => "进程启动时未校验",
+            (false, None, _, Some(_), Some(false)) => "无运行进程",
+            _ => "运行程序校验状态未知",
+        };
+        (pin, evidence)
     }
 }
 
@@ -279,6 +305,7 @@ fn instance_details(
     let title = format!("运行与访问策略 · {}", instance.display_name());
     let configured = instance.configuration_label();
     let runtime = instance.runtime_label();
+    let (pin, verification) = instance.program_labels();
     let note = instance.runtime_note();
     let restarts = instance.restarts;
     let auth = instance.auth_method.map(AuthMethod::label);
@@ -293,6 +320,8 @@ fn instance_details(
             <dl class="metrics">
                 <div><dt>"当前配置"</dt><dd>{configured}</dd></div>
                 <div><dt>"运行状态"</dt><dd>{runtime}</dd></div>
+                <div><dt>"程序固定"</dt><dd>{pin}</dd></div>
+                <div><dt>"运行程序校验"</dt><dd>{verification}</dd></div>
                 {restarts.map(|count| view! { <div><dt>"进程重启次数"</dt><dd>{count}</dd></div> })}
                 {auth.map(|mode| view! { <div><dt>"配置的认证方式"</dt><dd>{mode}</dd></div> })}
                 {web_dav.map(|status| view! { <div><dt>"加载的 WebDAV"</dt><dd>{status}</dd></div> })}
@@ -374,6 +403,42 @@ mod tests {
     }
 
     #[test]
+    fn program_labels_require_consistent_running_verification_evidence() {
+        let labels = |running, pid, failed, pin, verified| {
+            serde_json::from_value::<Instance>(serde_json::json!({
+                "name": "filebrowser", "enable": true, "running": running, "pid": pid,
+                "failed": failed, "programPinConfigured": pin, "runningProgramVerified": verified
+            }))
+            .unwrap()
+            .program_labels()
+        };
+        let actual =
+            |running, pid, failed, pin, verified| labels(running, pid, failed, pin, verified).1;
+        assert_eq!(
+            labels(true, Some(12), None, Some(true), Some(true)),
+            ("启动时已配置摘要校验", "进程由已校验副本启动")
+        );
+        assert_eq!(
+            actual(true, Some(12), None, Some(false), Some(false)),
+            "进程启动时未校验"
+        );
+        assert_eq!(
+            actual(false, None, Some("failed"), Some(true), Some(false)),
+            "无运行进程"
+        );
+        for state in [
+            actual(true, None, None, None, None),
+            actual(true, Some(12), None, Some(true), None),
+            actual(true, Some(0), None, Some(true), Some(true)),
+            actual(true, Some(12), Some("failed"), Some(true), Some(true)),
+            actual(true, Some(12), None, Some(false), Some(true)),
+            actual(false, None, None, Some(true), Some(true)),
+        ] {
+            assert_eq!(state, "运行程序校验状态未知");
+        }
+    }
+
+    #[test]
     fn instance_detail_selection_requires_current_page_and_exact_key() {
         let instances = (0..=DEFAULT_PAGE_SIZE)
             .map(|index| Instance {
@@ -381,6 +446,9 @@ mod tests {
                 name: format!("Instance {index}"),
                 enable: true,
                 running: true,
+                pid: None,
+                program_pin_configured: None,
+                running_program_verified: None,
                 failed: false,
                 restarts: None,
                 auth_method: None,

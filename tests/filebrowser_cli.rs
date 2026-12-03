@@ -484,6 +484,8 @@ async fn filebrowser_starts_only_the_configured_program_and_protects_management_
         .await??;
         assert_eq!(view["enable"], !already_staged, "{view}");
         assert_eq!(view["running"], configured && !already_staged, "{view}");
+        assert_eq!(view["programPinConfigured"], false);
+        assert_eq!(view["runningProgramVerified"], false);
         assert_eq!(
             view["name"],
             if already_staged {
@@ -835,6 +837,8 @@ async fn filebrowser_restarts_only_the_pinned_local_executable() -> Result<()> {
     let (mut child, address) = launch(&store).await?;
     let initial = status(address, None).await?;
     assert_eq!(initial["running"], true, "{initial}");
+    assert_eq!(initial["programPinConfigured"], true);
+    assert_eq!(initial["runningProgramVerified"], true);
     let pid = initial["pid"].as_u64().context("pinned child pid")? as u32;
     let replacement = directory.path().join("replacement");
     fs::write(&replacement, b"program bytes do not match")?;
@@ -843,6 +847,10 @@ async fn filebrowser_restarts_only_the_pinned_local_executable() -> Result<()> {
     send_term(pid).await?;
     let restarted = status(address, Some(pid)).await?;
     assert_eq!(restarted["running"], true, "{restarted}");
+    assert_eq!(restarted["programPinConfigured"], true);
+    assert_eq!(restarted["runningProgramVerified"], true);
+    assert!(!restarted.to_string().contains(&fingerprint));
+    assert!(!restarted.to_string().contains(".filebrowser-program-"));
     timeout(DEADLINE, async {
         while TcpStream::connect(listener).await.is_err() {
             sleep(Duration::from_millis(50)).await;
@@ -861,6 +869,8 @@ async fn filebrowser_restarts_only_the_pinned_local_executable() -> Result<()> {
         let (mut child, address) = launch(&store).await?;
         let refused = status(address, None).await?;
         assert_eq!(refused["running"], false, "{refused}");
+        assert_eq!(refused["programPinConfigured"], true);
+        assert_eq!(refused["runningProgramVerified"], false);
         assert!(
             refused["failed"]
                 .as_str()
