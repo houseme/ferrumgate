@@ -22,6 +22,7 @@ use tokio::{
 const DEADLINE: Duration = Duration::from_secs(10);
 const RULES: &str = "/api/portforward/rules";
 const SETTINGS: &str = "/api/portforward/settings";
+const UDP_SESSION_USAGE: &str = "x-ferrumgate-udp-session-usage";
 const GROUP: &str = "/api/portforward/rules-group";
 
 #[cfg(unix)]
@@ -188,12 +189,10 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
         call(admin, Method::GET, RULES, None, None).await?.0,
         StatusCode::UNAUTHORIZED
     );
-    assert_eq!(
-        call(admin, Method::GET, SETTINGS, Some(&unrelated), None)
-            .await?
-            .0,
-        StatusCode::FORBIDDEN
-    );
+    let (status, _, headers) =
+        call_with_headers(admin, Method::GET, SETTINGS, Some(&unrelated), None).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!headers.contains_key(UDP_SESSION_USAGE));
     let (status, before) = call(admin, Method::GET, RULES, Some(&read), None).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(before[0]["key"], "edge");
@@ -205,6 +204,7 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
     assert_eq!(settings["max_udp_sessions"], 1024);
     assert_eq!(headers["x-ferrumgate-saved-udp-max-sessions"], "0");
     assert_eq!(headers["x-ferrumgate-saved-udp-startup-limit"], "1024");
+    assert_eq!(headers[UDP_SESSION_USAGE], "0/1024");
 
     let (status, schema) = call(admin, Method::GET, "/api/openapi.json", Some(&read), None).await?;
     assert_eq!(status, StatusCode::OK);
@@ -219,6 +219,11 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
     assert_eq!(
         schema["paths"][SETTINGS]["get"]["x-required-scope"],
         "portforward:read"
+    );
+    assert_eq!(
+        schema["paths"][SETTINGS]["get"]["responses"]["200"]["headers"][UDP_SESSION_USAGE]["schema"]
+            ["type"],
+        "string"
     );
     assert_eq!(
         schema["paths"][GROUP]["put"]["x-required-scope"],
@@ -239,6 +244,10 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
     udp_backend.send_to(b"before", peer).await?;
     let bytes = timeout(DEADLINE, udp_client.recv(&mut buffer)).await??;
     assert_eq!(&buffer[..bytes], b"before");
+    let (status, _, headers) =
+        call_with_headers(admin, Method::GET, SETTINGS, Some(&read), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[UDP_SESSION_USAGE], "1/1024");
 
     let group = json!({"keys": ["edge"], "group": "  Ops  "});
     let original = store.load_raw("portforward")?;
@@ -492,6 +501,7 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
             headers["x-ferrumgate-saved-udp-startup-limit"].to_str()?,
             configured.min(4096).to_string()
         );
+        assert!(headers[UDP_SESSION_USAGE].to_str()?.ends_with("/1024"));
     }
 
     forwarded.write_all(b"after!").await?;

@@ -16,7 +16,7 @@ use fg_auth::AccountManager;
 use fg_config::{ConfigStore, confirm::GuardedConfig};
 use fg_core::access_path::{PathRisk, RiskKind};
 use fg_gateway::l4::portforward::{
-    FileConfig, Protocol as ForwardProtocol, Rule, Settings, normalize,
+    FileConfig, Protocol as ForwardProtocol, Rule, Settings, SharedSessionBudget, normalize,
     routes::{self, BatchEnable, Change, Enable, Failure, Group, Keys},
     startup_udp_session_limit,
 };
@@ -33,6 +33,7 @@ const PREVIEW_DOMAIN: &[u8] = b"ferrumgate:portforward-batch-enable:v1\0";
 const TCP_APPEND_PREVIEW_DOMAIN: &[u8] = b"ferrumgate:portforward-tcp-append:v1\0";
 const UDP_APPEND_PREVIEW_DOMAIN: &[u8] = b"ferrumgate:portforward-udp-append:v1\0";
 const ACTIVATION: &str = "x-ferrumgate-activation";
+const UDP_SESSION_USAGE: &str = "x-ferrumgate-udp-session-usage";
 const MAX_CONFIG_WORKERS: usize = 2;
 // The data-plane loader rejects portforward.json above 1 MiB.
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
@@ -322,6 +323,7 @@ pub(super) fn mount(
     store: Arc<ConfigStore>,
     preview_key: Option<[u8; 32]>,
     guarded: Option<(Arc<SettingsState>, Arc<AccountManager>)>,
+    udp_budget: Option<SharedSessionBudget>,
 ) -> ApiRouter {
     let admin = Arc::new(PortforwardAdmin {
         store,
@@ -338,14 +340,18 @@ pub(super) fn mount(
             "List configured port forwards",
             move || rules.with_config(|_, _, config| Ok(Json(normalize(config).rules))),
         )
-        .route(
+        .modeled_route(
             Method::GET,
             "/api/portforward/settings",
             "Get port forwarding settings",
+            RouteModels::default().response_header(
+                UDP_SESSION_USAGE,
+                "Occupied slots and startup limit of the directory runtime UDP session pool (active/limit)",
+            ),
             move || {
-                settings.with_config(|_, _, config| {
+                settings.with_config(move |_, _, config| {
                     let configured = config.settings.max_udp_sessions;
-                    let headers = [
+                    let mut headers = HeaderMap::from_iter([
                         (
                             "x-ferrumgate-saved-udp-max-sessions",
                             HeaderValue::from(configured),
@@ -354,7 +360,13 @@ pub(super) fn mount(
                             "x-ferrumgate-saved-udp-startup-limit",
                             HeaderValue::from(startup_udp_session_limit(configured)),
                         ),
-                    ];
+                    ].map(|(name, value)| (axum::http::HeaderName::from_static(name), value)));
+                    if let Some(budget) = &udp_budget {
+                        let (active, limit) = budget.usage();
+                        let usage = HeaderValue::from_str(&format!("{active}/{limit}"))
+                            .expect("two decimal integers form a valid header");
+                        headers.insert(UDP_SESSION_USAGE, usage);
+                    }
                     Ok((headers, Json(normalize(config).settings)))
                 })
             },

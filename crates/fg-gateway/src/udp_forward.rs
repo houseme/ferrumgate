@@ -67,20 +67,24 @@ pub(crate) struct UdpForward {
     pub limit_listener_sessions: bool,
 }
 
+/// The shared session pool retained by the active directory-mode UDP listeners.
 #[derive(Clone)]
-pub(crate) struct SharedSessionBudget {
-    #[cfg(unix)]
+pub struct SharedSessionBudget {
     limit: usize,
     permits: Arc<Semaphore>,
 }
 
 impl SharedSessionBudget {
-    pub fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         Self {
-            #[cfg(unix)]
             limit,
             permits: Arc::new(Semaphore::new(limit)),
         }
+    }
+
+    /// Samples the number of occupied slots and the fixed startup limit.
+    pub fn usage(&self) -> (usize, usize) {
+        (self.limit - self.permits.available_permits(), self.limit)
     }
 }
 

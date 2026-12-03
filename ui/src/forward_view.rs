@@ -17,6 +17,8 @@ use crate::{
 };
 
 const SETTINGS_PATH: &str = "api/portforward/settings";
+const UDP_SESSION_USAGE: &str = "x-ferrumgate-udp-session-usage";
+const MAX_LOADED_UDP_SESSIONS: u32 = 4096;
 const MAX_LISTENER_FINDINGS: usize = 128;
 const MAX_PATH_FINDINGS: usize = 8;
 
@@ -233,17 +235,46 @@ enum PolicyRead {
     Failed(&'static str),
 }
 
-fn load_policy(snapshot: RwSignal<Option<SavedPolicy>>, read: RwSignal<PolicyRead>) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UdpSessionUsage {
+    active: u32,
+    limit: u32,
+}
+
+fn udp_session_usage(header: &str) -> Option<UdpSessionUsage> {
+    let (active, limit) = header.split_once('/')?;
+    if !active
+        .bytes()
+        .chain(limit.bytes())
+        .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let active = active.parse().ok()?;
+    let limit = limit.parse().ok()?;
+    ((1..=MAX_LOADED_UDP_SESSIONS).contains(&limit) && active <= limit)
+        .then_some(UdpSessionUsage { active, limit })
+}
+
+struct PolicySnapshot {
+    saved: SavedPolicy,
+    udp: Option<UdpSessionUsage>,
+}
+
+fn load_policy(snapshot: RwSignal<Option<PolicySnapshot>>, read: RwSignal<PolicyRead>) {
     if read.get_untracked() == PolicyRead::Pending {
         return;
     }
     read.set(PolicyRead::Pending);
     spawn_local(async move {
-        let result = api::get(SETTINGS_PATH).await;
+        let result = api::get_with_header(SETTINGS_PATH, UDP_SESSION_USAGE).await;
         batch(|| {
             let next = match result {
-                Ok(policy) => {
-                    let _ = snapshot.try_set(Some(policy));
+                Ok((saved, header)) => {
+                    let _ = snapshot.try_set(Some(PolicySnapshot {
+                        saved,
+                        udp: header.as_deref().and_then(udp_session_usage),
+                    }));
                     PolicyRead::Ready
                 }
                 Err(error) => {
@@ -266,7 +297,7 @@ fn load_policy(snapshot: RwSignal<Option<SavedPolicy>>, read: RwSignal<PolicyRea
 
 #[component]
 fn SavedPolicyPanel() -> impl IntoView {
-    let snapshot = RwSignal::new(None::<SavedPolicy>);
+    let snapshot = RwSignal::new(None::<PolicySnapshot>);
     let read = RwSignal::new(PolicyRead::Idle);
 
     view! {
@@ -289,11 +320,22 @@ fn SavedPolicyPanel() -> impl IntoView {
                     let stale = snapshot.with(Option::is_some);
                     Some(view! {
                         <p class="configuration-message" role="status">
-                            {message}{stale.then_some(" 当前显示上次成功读取的保存值。")}
+                            {message}{stale.then_some(" 当前显示上次成功读取的快照。")}
                         </p>
                     })
                 }}
-                {move || snapshot.with(|value| value.as_ref().map(saved_policy_view))}
+                {move || snapshot.with(|value| value.as_ref().map(|snapshot| {
+                    let active = snapshot.udp.map_or_else(|| "未提供".to_owned(), |usage| usage.active.to_string());
+                    let limit = snapshot.udp.map_or_else(|| "未提供".to_owned(), |usage| usage.limit.to_string());
+                    view! {
+                        {saved_policy_view(&snapshot.saved)}
+                        <h3>"UDP 会话池（读取时）"</h3>
+                        <dl class="perf-card-body perf-readings">
+                            <div><dt>"已占用会话槽位"</dt><dd>{active}</dd></div>
+                            <div><dt>"已加载会话上限"</dt><dd>{limit}</dd></div>
+                        </dl>
+                    }
+                }))}
             </div>
         </section>
     }
@@ -578,6 +620,39 @@ fn listen_label(address: &str, ports: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udp_pool_usage_requires_a_bounded_pair_from_one_read() {
+        assert_eq!(
+            udp_session_usage("0/1024"),
+            Some(UdpSessionUsage {
+                active: 0,
+                limit: 1024,
+            })
+        );
+        assert_eq!(
+            udp_session_usage("4096/4096"),
+            Some(UdpSessionUsage {
+                active: 4096,
+                limit: 4096,
+            })
+        );
+        for invalid in [
+            "",
+            "0",
+            "1024/",
+            "/1024",
+            "1/0",
+            "1/4097",
+            "2/1",
+            "+1/2",
+            "1/2/3",
+            " 1/2",
+            "1/4294967296",
+        ] {
+            assert_eq!(udp_session_usage(invalid), None, "{invalid}");
+        }
+    }
 
     #[test]
     fn saved_policy_projects_normalized_limits_and_distinguishes_automatic_source_limits() {
