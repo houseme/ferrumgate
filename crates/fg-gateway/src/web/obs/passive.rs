@@ -98,6 +98,7 @@ fn attach_listener(hub: &ObsHub, listener: &Listener, previous: Option<&ObsHub>)
 #[serde(rename_all = "camelCase")]
 struct Topology {
     active_requests: u64,
+    status_counts: StatusCounts,
     listeners: Vec<ListenerTopology>,
 }
 
@@ -106,6 +107,7 @@ struct Topology {
 struct ListenerTopology {
     key: String,
     active_requests: u64,
+    status_counts: StatusCounts,
     sites: Vec<SiteTopology>,
 }
 
@@ -116,6 +118,41 @@ struct SiteTopology {
     site_type: String,
     active_requests: u32,
     requests: u64,
+    status_counts: StatusCounts,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+struct StatusCounts {
+    #[serde(rename = "2xx")]
+    successful: u64,
+    #[serde(rename = "3xx")]
+    redirection: u64,
+    #[serde(rename = "4xx")]
+    client_error: u64,
+    #[serde(rename = "5xx")]
+    server_error: u64,
+}
+
+impl StatusCounts {
+    fn sample(site: &SiteObs) -> Self {
+        let [successful, redirection, client_error, server_error] = site
+            .cum_by_class
+            .each_ref()
+            .map(|value| value.load(Ordering::Relaxed));
+        Self {
+            successful,
+            redirection,
+            client_error,
+            server_error,
+        }
+    }
+
+    fn accumulate(&mut self, counts: Self) {
+        self.successful = self.successful.saturating_add(counts.successful);
+        self.redirection = self.redirection.saturating_add(counts.redirection);
+        self.client_error = self.client_error.saturating_add(counts.client_error);
+        self.server_error = self.server_error.saturating_add(counts.server_error);
+    }
 }
 
 /// Projects the bounded directory snapshot without endpoint addresses, domains,
@@ -138,12 +175,15 @@ pub(super) fn topology(hub: &ObsHub) -> impl Serialize {
             .clone();
         let mut sites = Vec::with_capacity(site_order.len());
         let mut active_requests = 0;
+        let mut status_counts = StatusCounts::default();
         for site_key in site_order {
             let Some(site) = listener.site(&site_key) else {
                 continue;
             };
             let site_active = site.topo.active.load(Ordering::Relaxed);
             active_requests += u64::from(site_active);
+            let site_status = StatusCounts::sample(&site);
+            status_counts.accumulate(site_status);
             sites.push(SiteTopology {
                 key: site_key,
                 site_type: site
@@ -154,12 +194,15 @@ pub(super) fn topology(hub: &ObsHub) -> impl Serialize {
                     .clone(),
                 active_requests: site_active,
                 requests: site.topo.cum_requests.load(Ordering::Relaxed),
+                status_counts: site_status,
             });
         }
         view.active_requests += active_requests;
+        view.status_counts.accumulate(status_counts);
         view.listeners.push(ListenerTopology {
             key,
             active_requests,
+            status_counts,
             sites,
         });
     }

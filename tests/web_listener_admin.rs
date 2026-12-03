@@ -1438,6 +1438,13 @@ async fn protected_site_stats_reports_live_health_without_backend_details() -> R
             common::serve_http(stream, move |request| {
                 let healthy = signal.load(Ordering::Relaxed);
                 let held = request.uri().path() == "/private-request-fixture";
+                let status = match request.uri().path() {
+                    "/redirect-outcome-fixture" => 302,
+                    "/missing-outcome-fixture" => 404,
+                    "/failed-outcome-fixture" => 503,
+                    _ if healthy => 200,
+                    _ => 503,
+                };
                 let request_started = request_started.clone();
                 let release_request = release_request.clone();
                 async move {
@@ -1446,7 +1453,7 @@ async fn protected_site_stats_reports_live_health_without_backend_details() -> R
                         release_request.notified().await;
                     }
                     hyper::Response::builder()
-                        .status(if healthy { 200 } else { 503 })
+                        .status(status)
                         .body(full("fixture"))
                         .unwrap()
                 }
@@ -1488,6 +1495,12 @@ async fn protected_site_stats_reports_live_health_without_backend_details() -> R
     let path = format!("{STATS}?listener=edge&site=site");
     assert_eq!(
         api(&mut admin, Method::GET, &path, None, Value::Null)
+            .await?
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        api(&mut admin, Method::GET, TOPOLOGY, None, Value::Null)
             .await?
             .0,
         StatusCode::UNAUTHORIZED
@@ -1565,14 +1578,18 @@ async fn protected_site_stats_reports_live_health_without_backend_details() -> R
     assert_eq!(topology.headers()[header::CACHE_CONTROL], "no-store");
     let body = topology.into_body().collect().await?.to_bytes();
     let active: Value = serde_json::from_slice(&body)?;
+    let none = json!({"2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0});
+    let one = json!({"2xx": 1, "3xx": 0, "4xx": 0, "5xx": 0});
     assert_eq!(
         active,
-        json!({"activeRequests": 1, "listeners": [
-            {"key": "edge", "activeRequests": 1, "sites": [
-                {"key": "site", "siteType": "proxy", "activeRequests": 1, "requests": 0}
+        json!({"activeRequests": 1, "statusCounts": one, "listeners": [
+            {"key": "edge", "activeRequests": 1, "statusCounts": none, "sites": [
+                {"key": "site", "siteType": "proxy", "activeRequests": 1,
+                 "requests": 0, "statusCounts": none}
             ]},
-            {"key": "second", "activeRequests": 0, "sites": [
-                {"key": "site", "siteType": "text", "activeRequests": 0, "requests": 1}
+            {"key": "second", "activeRequests": 0, "statusCounts": one, "sites": [
+                {"key": "site", "siteType": "text", "activeRequests": 0,
+                 "requests": 1, "statusCounts": one}
             ]}
         ]})
     );
@@ -1592,5 +1609,32 @@ async fn protected_site_stats_reports_live_health_without_backend_details() -> R
     .await??;
     assert_eq!(finished["listeners"][0]["sites"][0]["requests"], 1);
     assert_eq!(finished["listeners"][1], active["listeners"][1]);
+
+    let mut primary_client = http_client(connect(([127, 0, 0, 1], ports[0]).into()).await?).await?;
+    for (path, expected) in [
+        ("/redirect-outcome-fixture", 302),
+        ("/missing-outcome-fixture", 404),
+        ("/failed-outcome-fixture", 503),
+    ] {
+        assert_eq!(
+            get(&mut primary_client, "one.test", path).await?.0,
+            expected
+        );
+    }
+    let (status, _, mixed) =
+        api(&mut admin, Method::GET, TOPOLOGY, Some(&read), Value::Null).await?;
+    assert_eq!(status, StatusCode::OK);
+    let mixed_counts = json!({"2xx": 1, "3xx": 1, "4xx": 1, "5xx": 1});
+    assert_eq!(mixed["listeners"][0]["statusCounts"], mixed_counts);
+    assert_eq!(mixed["listeners"][0]["sites"][0]["requests"], 4);
+    assert_eq!(
+        mixed["listeners"][0]["sites"][0]["statusCounts"],
+        mixed_counts
+    );
+    assert_eq!(mixed["listeners"][1]["statusCounts"], one);
+    assert_eq!(
+        mixed["statusCounts"],
+        json!({"2xx": 2, "3xx": 1, "4xx": 1, "5xx": 1})
+    );
     Ok(())
 }

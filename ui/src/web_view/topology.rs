@@ -15,6 +15,7 @@ const MAX_SITES: usize = 64;
 #[serde(rename_all = "camelCase")]
 struct Snapshot {
     active_requests: u64,
+    status_counts: Option<StatusCounts>,
     listeners: Vec<Listener>,
 }
 
@@ -23,6 +24,7 @@ struct Snapshot {
 struct Listener {
     key: String,
     active_requests: u64,
+    status_counts: Option<StatusCounts>,
     sites: Vec<Site>,
 }
 
@@ -33,6 +35,28 @@ struct Site {
     site_type: String,
     active_requests: u32,
     requests: u64,
+    status_counts: Option<StatusCounts>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+struct StatusCounts {
+    #[serde(rename = "2xx")]
+    successful: u64,
+    #[serde(rename = "3xx")]
+    redirection: u64,
+    #[serde(rename = "4xx")]
+    client_error: u64,
+    #[serde(rename = "5xx")]
+    server_error: u64,
+}
+
+impl StatusCounts {
+    fn accumulate(&mut self, counts: Self) {
+        self.successful = self.successful.saturating_add(counts.successful);
+        self.redirection = self.redirection.saturating_add(counts.redirection);
+        self.client_error = self.client_error.saturating_add(counts.client_error);
+        self.server_error = self.server_error.saturating_add(counts.server_error);
+    }
 }
 
 impl Snapshot {
@@ -50,6 +74,7 @@ impl Snapshot {
 
         let mut listener_keys = HashSet::new();
         let mut total = 0;
+        let mut total_counts = StatusCounts::default();
         for listener in &self.listeners {
             let mut site_keys = HashSet::new();
             if !listener_keys.insert(&listener.key)
@@ -68,9 +93,21 @@ impl Snapshot {
             if active != listener.active_requests {
                 return Err(Error::BadResponse);
             }
+            let mut listener_counts = StatusCounts::default();
+            for site in &listener.sites {
+                match (self.status_counts.is_some(), site.status_counts) {
+                    (true, Some(counts)) => listener_counts.accumulate(counts),
+                    (false, None) => {}
+                    _ => return Err(Error::BadResponse),
+                }
+            }
+            if listener.status_counts != self.status_counts.map(|_| listener_counts) {
+                return Err(Error::BadResponse);
+            }
+            total_counts.accumulate(listener_counts);
             total += active;
         }
-        if total != self.active_requests {
+        if total != self.active_requests || self.status_counts.is_some_and(|v| v != total_counts) {
             return Err(Error::BadResponse);
         }
         Ok(self)
@@ -167,6 +204,7 @@ fn show_snapshot(snapshot: &Snapshot) -> AnyView {
                             <td>{kind}</td>
                             <td>{active}</td>
                             <td>{requests}</td>
+                            {site.status_counts.map(status_cells)}
                         </tr>
                     }
                 })
@@ -177,6 +215,7 @@ fn show_snapshot(snapshot: &Snapshot) -> AnyView {
                         <th scope="rowgroup" colspan="2">{listener_name}</th>
                         <td>{listener_active}</td>
                         <td>"—"</td>
+                        {listener.status_counts.map(status_cells)}
                     </tr>
                     {sites}
                 </tbody>
@@ -188,12 +227,30 @@ fn show_snapshot(snapshot: &Snapshot) -> AnyView {
         <div class="configuration-table">
             <table aria-label="Web 运行拓扑计数">
                 <thead><tr><th scope="col">"节点"</th><th scope="col">"站点类型"</th>
-                    <th scope="col">"处理中请求"</th><th scope="col">"累计完成请求"</th></tr></thead>
+                    <th scope="col">"处理中请求"</th><th scope="col">"累计完成请求"</th>
+                    {snapshot.status_counts.map(|_| view! {
+                        <th scope="col">"2xx"</th><th scope="col">"3xx"</th>
+                        <th scope="col">"4xx"</th><th scope="col">"5xx"</th>
+                    })}
+                </tr></thead>
                 {groups}
+                {snapshot.status_counts.map(|counts| view! {
+                    <tfoot><tr>
+                        <th scope="row" colspan="4">"全局累计状态计数"</th>
+                        {status_cells(counts)}
+                    </tr></tfoot>
+                })}
             </table>
         </div>
     }
     .into_any()
+}
+
+fn status_cells(counts: StatusCounts) -> impl IntoView {
+    view! {
+        <td>{counts.successful}</td><td>{counts.redirection}</td>
+        <td>{counts.client_error}</td><td>{counts.server_error}</td>
+    }
 }
 
 #[cfg(test)]
@@ -220,6 +277,7 @@ mod tests {
             .validate()
             .unwrap();
         assert_eq!(data.active_requests, 1);
+        assert_eq!(data.status_counts, None);
         assert_eq!(data.listeners[1].sites[0].requests, 1);
         assert_eq!(
             node_label("监听器", &data.listeners[0].key, 1),
@@ -230,6 +288,40 @@ mod tests {
             "站点（第 2 项）"
         );
         assert_eq!(site_kind("https://private.test"), "未知");
+    }
+
+    #[test]
+    fn snapshot_binds_status_totals_to_the_same_sampled_rows() {
+        let counts = json!({"2xx": 1, "3xx": 2, "4xx": 3, "5xx": 4});
+        let payload = json!({
+            "activeRequests": 0,
+            "statusCounts": counts,
+            "listeners": [{
+                "key": "edge",
+                "activeRequests": 0,
+                "statusCounts": counts,
+                "sites": [{
+                    "key": "site", "siteType": "proxy", "activeRequests": 0,
+                    "requests": 12, "statusCounts": counts
+                }]
+            }]
+        });
+        let read = |value| {
+            serde_json::from_value::<Snapshot>(value)
+                .unwrap()
+                .validate()
+        };
+        let data = read(payload.clone()).unwrap();
+        assert_eq!(data.status_counts.unwrap().server_error, 4);
+        let mut invalid = payload.clone();
+        invalid["listeners"][0]["statusCounts"]["3xx"] = json!(3);
+        assert!(read(invalid).is_err());
+        let mut missing = payload;
+        missing["listeners"][0]["sites"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("statusCounts");
+        assert!(read(missing).is_err());
     }
 
     #[test]
