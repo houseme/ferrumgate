@@ -6,6 +6,7 @@
 //! `ci` plan reference.
 
 use std::collections::BTreeSet;
+use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -240,6 +241,7 @@ impl Job {
             Job::ApiDocs => cargo(root, API_DOCS_ARGS)?,
             Job::Ui => run_ui_job(root, None)?,
             Job::SupplyChain => {
+                check_advisory_ignores(root)?;
                 // WP-91 §3.3: licenses + advisories + sources through
                 // cargo-deny, the RustSec audit, and an informational
                 // duplicate listing. A missing tool skips its part with an
@@ -273,6 +275,42 @@ impl Job {
         }
         Ok(())
     }
+}
+
+fn check_advisory_ignores(root: &Path) -> Result<()> {
+    let deny = rustsec_ignores(&root.join("deny.toml"))?;
+    let audit = rustsec_ignores(&root.join(".cargo/audit.toml"))?;
+    ensure!(
+        deny == audit,
+        "RustSec advisory exceptions differ between deny.toml {deny:?} and .cargo/audit.toml {audit:?}"
+    );
+    Ok(())
+}
+
+fn rustsec_ignores(path: &Path) -> Result<BTreeSet<String>> {
+    let read = || -> Result<_> {
+        let policy: toml::Table = toml::from_str(&fs::read_to_string(path)?)?;
+        let Some(advisories) = policy.get("advisories") else {
+            return Ok(BTreeSet::new());
+        };
+        let advisories = advisories
+            .as_table()
+            .context("advisories must be a table")?;
+        let Some(ignore) = advisories.get("ignore") else {
+            return Ok(BTreeSet::new());
+        };
+        let ignore = ignore
+            .as_array()
+            .context("advisories.ignore must be an array")?;
+        // cargo-deny also supports table entries and package-level ignores.
+        Ok(ignore
+            .iter()
+            .filter_map(|entry| entry.as_str().or_else(|| entry.get("id")?.as_str()))
+            .filter(|id| id.starts_with("RUSTSEC-"))
+            .map(str::to_owned)
+            .collect())
+    };
+    read().with_context(|| format!("read advisory policy {}", path.display()))
 }
 
 pub(super) fn run_ui_job(root: &Path, chrome: Option<&Path>) -> Result<()> {
@@ -497,6 +535,51 @@ fn run_each_feature_job(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supply_chain_rejects_one_sided_rustsec_ignores() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join(".cargo"))?;
+        let deny = root.path().join("deny.toml");
+        let audit = root.path().join(".cargo/audit.toml");
+        let deny_policy = r#"
+            [advisories]
+            ignore = [
+                { id = "RUSTSEC-2023-0071", reason = "fixture", expiry = "2026-12-31" },
+                "fixture-crate@1.2.3",
+            ]
+        "#;
+        let audit_policy = r#"
+            [advisories]
+            ignore = ["RUSTSEC-2023-0071"]
+        "#;
+        fs::write(&deny, deny_policy)?;
+        fs::write(&audit, audit_policy)?;
+        check_advisory_ignores(root.path())?;
+
+        fs::write(&audit, "[advisories]\n")?;
+        let error = Job::SupplyChain.run(root.path()).unwrap_err().to_string();
+        assert!(error.starts_with("RustSec advisory exceptions differ"));
+        assert!(error.contains("RUSTSEC-2023-0071"));
+
+        fs::write(&deny, "[advisories]\nignore = []\n")?;
+        check_advisory_ignores(root.path())?;
+        fs::write(&audit, audit_policy)?;
+        let error = check_advisory_ignores(root.path()).unwrap_err();
+        assert!(error.to_string().contains("RUSTSEC-2023-0071"));
+        Ok(())
+    }
+
+    #[test]
+    fn supply_chain_requires_both_advisory_policy_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let error = check_advisory_ignores(root.path()).unwrap_err();
+        assert!(error.to_string().contains("deny.toml"));
+        fs::write(root.path().join("deny.toml"), "[advisories]\n")?;
+        let error = check_advisory_ignores(root.path()).unwrap_err();
+        assert!(error.to_string().contains("audit.toml"));
+        Ok(())
+    }
 
     #[test]
     fn core_dependency_tree_rejects_optional_module_crates() -> Result<()> {
