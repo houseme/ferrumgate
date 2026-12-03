@@ -323,3 +323,40 @@ fn service_cli_previews_windows_registration_without_creating_files() -> anyhow:
     assert!(fixture.path().read_dir()?.next().is_none());
     Ok(())
 }
+
+#[cfg(windows)]
+#[test]
+fn service_cli_checks_windows_registration_without_creating_files() -> anyhow::Result<()> {
+    let executable = env!("CARGO_BIN_EXE_fgate");
+    let fixture = tempfile::tempdir()?;
+    let config = fixture.path().join("not created");
+    let descriptor = fixture.path().join("unread fixture");
+    let run = |extra: &[&str]| {
+        Command::new(executable)
+            .args(["service", "check-registration", "--listen", ":16680", "-c"])
+            .arg(&config)
+            .args(extra)
+            .output()
+    };
+
+    let result = run(&[])?;
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stderr.is_empty(), "{result:?}");
+    assert!(
+        matches!(result.stdout.as_slice(), b"missing\n" | b"drifted\n"),
+        "{result:?}"
+    );
+    let result = run(&["--user"])?;
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(result.stdout.is_empty(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("--user requires macOS"));
+    let result = Command::new(executable)
+        .args(["service", "check-registration", "--registration"])
+        .arg(&descriptor)
+        .output()?;
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(result.stdout.is_empty(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("--registration is unavailable"));
+    assert!(fixture.path().read_dir()?.next().is_none());
+    Ok(())
+}

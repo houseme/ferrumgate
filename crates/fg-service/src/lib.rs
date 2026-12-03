@@ -271,8 +271,10 @@ pub fn preview_install(
     Ok(())
 }
 
-/// Compare a service descriptor with the install plan (Linux and macOS) or package (OpenWrt).
-/// Writes a status of `current`, `drifted` or `missing` without exposing file contents.
+/// Compare a saved service registration with the install plan or packaged OpenWrt script.
+///
+/// On Windows, compare the SCM image path and arguments, own-process type, and
+/// automatic start mode. Writes only `current`, `drifted` or `missing`.
 pub fn check_registration(
     config_dir: Option<PathBuf>,
     listen: Option<SocketAddr>,
@@ -281,6 +283,15 @@ pub fn check_registration(
     out: &mut dyn Write,
 ) -> Result<()> {
     let platform = Platform::detect();
+    #[cfg(windows)]
+    if platform == Platform::Windows {
+        ensure!(
+            registration.is_none(),
+            "--registration is unavailable on Windows; SCM checks the installed FerrumGate service"
+        );
+        let spec = resolve_preview_spec(platform, config_dir, listen, user)?;
+        return manage::windows::check_registration(&spec, out);
+    }
     #[cfg(unix)]
     if platform == Platform::OpenWrt {
         ensure!(!user, "--user requires macOS");

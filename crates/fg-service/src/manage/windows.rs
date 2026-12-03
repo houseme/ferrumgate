@@ -7,6 +7,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Error, Result, anyhow, bail, ensure};
 
+#[cfg(windows)]
+use windows_service::{
+    service::{Service, ServiceAccess, ServiceStartType, ServiceState, ServiceType},
+    service_manager::{ServiceManager, ServiceManagerAccess},
+};
+
 use crate::{
     Action, resolve_spec,
     runner::{CommandOutput, CommandRunner},
@@ -55,6 +61,65 @@ const FAILURE_FLAG: &str = "1";
 
 #[cfg(windows)]
 pub(crate) fn status_json(out: &mut dyn Write) -> Result<()> {
+    let state = query_scm(ServiceAccess::QUERY_STATUS, |service| {
+        let status = service
+            .query_status()
+            .context("read FerrumGate service status")?;
+        Ok(match status.current_state {
+            ServiceState::Stopped => "stopped",
+            ServiceState::StartPending => "start-pending",
+            ServiceState::StopPending => "stop-pending",
+            ServiceState::Running => "running",
+            ServiceState::ContinuePending => "continue-pending",
+            ServiceState::PausePending => "pause-pending",
+            ServiceState::Paused => "paused",
+        })
+    })?
+    .unwrap_or("not-installed");
+    writeln!(out, "{}", serde_json::json!({ "state": state }))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn check_registration(spec: &Spec, out: &mut dyn Write) -> Result<()> {
+    let expected = windows_bin_path(spec);
+    let status = query_scm(ServiceAccess::QUERY_CONFIG, move |service| {
+        let config = service
+            .query_config()
+            .context("read FerrumGate service registration")?;
+        Ok(registration_status(
+            &expected,
+            config.executable_path.as_os_str(),
+            config.service_type == ServiceType::OWN_PROCESS,
+            config.start_type == ServiceStartType::AutoStart,
+        ))
+    })?
+    .unwrap_or("missing");
+    writeln!(out, "{status}")?;
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn registration_status(
+    expected: &str,
+    image_path: &std::ffi::OsStr,
+    own_process: bool,
+    automatic: bool,
+) -> &'static str {
+    // The SCM field includes command-line arguments. Compare the install
+    // string as stored without path normalization or argument interpretation.
+    if own_process && automatic && image_path == std::ffi::OsStr::new(expected) {
+        "current"
+    } else {
+        "drifted"
+    }
+}
+
+#[cfg(windows)]
+fn query_scm<T: Send + 'static>(
+    access: ServiceAccess,
+    query: impl FnOnce(&Service) -> Result<T> + Send + 'static,
+) -> Result<Option<T>> {
     use std::{
         sync::{Mutex, mpsc},
         thread,
@@ -73,56 +138,32 @@ pub(crate) fn status_json(out: &mut dyn Write) -> Result<()> {
             let result = (|| {
                 let _query = QUERY
                     .try_lock()
-                    .map_err(|_| anyhow!("Windows service status query is busy"))?;
-                ensure!(
-                    Instant::now() < deadline,
-                    "Windows service status query timed out"
-                );
-                query_scm_state()
+                    .map_err(|_| anyhow!("Windows service query is busy"))?;
+                ensure!(Instant::now() < deadline, "Windows service query timed out");
+                let manager =
+                    ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+                        .context("open the Windows Service Control Manager")?;
+                let service = match manager.open_service(NAME, access) {
+                    Err(windows_service::Error::Winapi(error))
+                        if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) =>
+                    {
+                        return Ok(None);
+                    }
+                    result => result.context("open FerrumGate service for query")?,
+                };
+                query(&service).map(Some)
             })();
             let _ = send.send(result);
         })
-        .context("start Windows service status query")?;
-    let state = receive
+        .context("start Windows service query")?;
+    receive
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(|error| match error {
-            mpsc::RecvTimeoutError::Timeout => anyhow!("Windows service status query timed out"),
+            mpsc::RecvTimeoutError::Timeout => anyhow!("Windows service query timed out"),
             mpsc::RecvTimeoutError::Disconnected => {
-                anyhow!("Windows service status query worker stopped")
+                anyhow!("Windows service query worker stopped")
             }
-        })??;
-    writeln!(out, "{}", serde_json::json!({ "state": state }))?;
-    Ok(())
-}
-
-#[cfg(windows)]
-fn query_scm_state() -> Result<&'static str> {
-    use windows_service::{
-        Error,
-        service::{ServiceAccess, ServiceState},
-        service_manager::{ServiceManager, ServiceManagerAccess},
-    };
-
-    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-        .context("open the Windows Service Control Manager")?;
-    let service = match manager.open_service(NAME, ServiceAccess::QUERY_STATUS) {
-        Err(Error::Winapi(error)) if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) => {
-            return Ok("not-installed");
-        }
-        result => result.context("open FerrumGate service status handle")?,
-    };
-    let status = service
-        .query_status()
-        .context("read FerrumGate service status")?;
-    Ok(match status.current_state {
-        ServiceState::Stopped => "stopped",
-        ServiceState::StartPending => "start-pending",
-        ServiceState::StopPending => "stop-pending",
-        ServiceState::Running => "running",
-        ServiceState::ContinuePending => "continue-pending",
-        ServiceState::PausePending => "pause-pending",
-        ServiceState::Paused => "paused",
-    })
+        })?
 }
 
 /// Execute a Windows SCM operation using `runner`.
@@ -387,6 +428,53 @@ fn needs_stop_poll(stdout: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_matches_exact_install_image_and_service_modes() {
+        use std::ffi::OsStr;
+
+        let spec = Spec {
+            exe: r"C:\Program Files\FerrumGate\fgate.exe".into(),
+            config_dir: r"C:\Program Data\FerrumGate".into(),
+            listen: Some("127.0.0.1:16680".into()),
+            user: false,
+            no_start: false,
+        };
+        let expected = windows_bin_path(&spec);
+        let image_path = OsStr::new(&expected);
+        assert_eq!(
+            registration_status(&expected, image_path, true, true),
+            "current"
+        );
+        assert_eq!(
+            registration_status(&expected, image_path, false, true),
+            "drifted"
+        );
+        assert_eq!(
+            registration_status(&expected, image_path, true, false),
+            "drifted"
+        );
+
+        let different_config = Spec {
+            config_dir: r"C:\Program Data\Other".into(),
+            ..spec.clone()
+        };
+        let different_listener = Spec {
+            listen: None,
+            ..spec
+        };
+        for changed in [
+            windows_bin_path(&different_config),
+            windows_bin_path(&different_listener),
+            format!("{expected} --extra-argument=sensitive-value"),
+            expected.trim_start_matches('"').to_owned(),
+        ] {
+            assert_eq!(
+                registration_status(&expected, OsStr::new(&changed), true, true),
+                "drifted"
+            );
+        }
+    }
 
     #[test]
     fn preview_reports_registration_settings_without_writing_configuration() -> Result<()> {

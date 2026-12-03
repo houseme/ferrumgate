@@ -30,15 +30,15 @@ enum ServiceAction {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Check a Linux, macOS or OpenWrt service registration file for drift.
+    /// Check the saved registration for drift (Linux, macOS, Windows or OpenWrt).
     CheckRegistration {
-        /// Configuration directory for Linux or macOS (defaults to the platform location).
+        /// Expected configuration directory (Linux, macOS or Windows).
         #[arg(short = 'c', long)]
         config_dir: Option<PathBuf>,
-        /// Override the expected Linux or macOS loopback management listener.
+        /// Expected loopback management listener override (Linux, macOS or Windows).
         #[arg(long = "listen", value_parser = fg_core::settings::management_bind_address)]
         listen: Option<SocketAddr>,
-        /// Check a specified descriptor instead of the installed file.
+        /// Check a specified descriptor instead of the installed file (Unix only).
         #[arg(long)]
         registration: Option<PathBuf>,
     },
