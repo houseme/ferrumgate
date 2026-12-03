@@ -6,6 +6,8 @@ use super::{format_metric, perf_notice};
 use crate::api;
 
 const MAX_RENDERED_PROCESSES: usize = 64;
+// Matches fg-perf's short ring.
+const MAX_HISTORY_POINTS: usize = 12;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +21,48 @@ struct ProcessRow {
     sample_status: Option<SampleStatus>,
     #[serde(default, deserialize_with = "api::read_utc_timestamp")]
     sampled_at: Option<String>,
+    #[serde(default, deserialize_with = "read_history")]
+    history: Vec<ProcessPoint>,
+}
+
+#[derive(Deserialize)]
+struct ProcessPoint {
+    #[serde(default, deserialize_with = "api::read_utc_timestamp")]
+    at: Option<String>,
+    cpu: Option<f64>,
+    rss: Option<f64>,
+}
+
+fn read_history<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<ProcessPoint>, D::Error> {
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    if !raw
+        .as_array()
+        .is_some_and(|points| points.len() <= MAX_HISTORY_POINTS)
+    {
+        return Ok(Vec::new());
+    }
+    // An unsupported history payload must not hide a usable current snapshot.
+    let Ok(mut points) = serde_json::from_value::<Vec<ProcessPoint>>(raw) else {
+        return Ok(Vec::new());
+    };
+    points.retain(|point| point.at.is_some());
+    points.sort_by(|left, right| {
+        timestamp_order(left.at.as_deref().unwrap_or_default())
+            .cmp(&timestamp_order(right.at.as_deref().unwrap_or_default()))
+    });
+    Ok(points)
+}
+
+fn timestamp_order(value: &str) -> (&str, &str) {
+    let utc = value
+        .strip_suffix('Z')
+        .or_else(|| value.strip_suffix("+00:00"))
+        .unwrap_or(value);
+    utc.split_once('.').map_or((utc, ""), |(second, fraction)| {
+        (second, fraction.trim_end_matches('0'))
+    })
 }
 
 #[derive(Deserialize)]
@@ -180,6 +224,51 @@ fn format_sample_age(milliseconds: u64) -> String {
     }
 }
 
+fn format_history_rss(value: Option<f64>) -> String {
+    value
+        .filter(|bytes| (0.0..=u64::MAX as f64).contains(bytes) && bytes.fract() == 0.0)
+        .map_or_else(|| "暂无数据".to_owned(), |bytes| format!("{bytes:.0} 字节"))
+}
+
+fn render_history(points: &[ProcessPoint], name: &str) -> AnyView {
+    if points.is_empty() {
+        return "暂无数据".into_any();
+    }
+    let label = format!("{name} 的近期采样");
+    let rows = points
+        .iter()
+        .filter_map(|point| {
+            let stamp = point.at.clone()?;
+            let cpu = format_metric(point.cpu, "%");
+            let rss = format_history_rss(point.rss);
+            Some(view! {
+                <tr>
+                    <th scope="row">{render_time(stamp)}</th>
+                    <td>{cpu}</td>
+                    <td>{rss}</td>
+                </tr>
+            })
+        })
+        .collect_view();
+    view! {
+        <details>
+            <summary>{label}</summary>
+            <p class="help">"样本按托管登记汇总，可能跨越程序重启。"</p>
+            <div class="table-scroll">
+                <table aria-label="近期托管进程采样">
+                    <thead><tr>
+                        <th scope="col">"UTC 时间"</th>
+                        <th scope="col">"CPU"</th>
+                        <th scope="col">"常驻内存（RSS）"</th>
+                    </tr></thead>
+                    <tbody>{rows}</tbody>
+                </table>
+            </div>
+        </details>
+    }
+    .into_any()
+}
+
 fn render_snapshot(snapshot: &Snapshot) -> impl IntoView + use<> {
     let sampled_at = snapshot.sampled_at.clone();
     let age = snapshot.sample_age_ms.map(format_sample_age);
@@ -200,6 +289,7 @@ fn render_snapshot(snapshot: &Snapshot) -> impl IntoView + use<> {
         .processes
         .iter()
         .any(|row| row.sampled_at.is_some());
+    let show_history = snapshot.processes.iter().any(|row| !row.history.is_empty());
     let rows = snapshot
         .processes
         .iter()
@@ -212,6 +302,7 @@ fn render_snapshot(snapshot: &Snapshot) -> impl IntoView + use<> {
                 .map_or_else(|| "暂无数据".to_owned(), |bytes| format!("{bytes} 字节"));
             let status = row.status();
             let sampled_at = row.sampled_at.clone();
+            let history = show_history.then(|| render_history(&row.history, &name));
             view! {
                 <tr>
                     <td>{module}</td><th scope="row">{name}</th>
@@ -222,6 +313,7 @@ fn render_snapshot(snapshot: &Snapshot) -> impl IntoView + use<> {
                             None => "—".into_any(),
                         }}</td>
                     })}
+                    {history.map(|history| view! { <td>{history}</td> })}
                 </tr>
             }
         })
@@ -247,6 +339,7 @@ fn render_snapshot(snapshot: &Snapshot) -> impl IntoView + use<> {
                             <th scope="col">"模块"</th><th scope="col">"名称"</th>
                             <th scope="col">"CPU"</th><th scope="col">"常驻内存（RSS）"</th><th scope="col">"状态"</th>
                             {show_row_times.then(|| view! { <th scope="col">"指标采样时间（UTC）"</th> })}
+                            {show_history.then(|| view! { <th scope="col">"近期采样"</th> })}
                         </tr></thead>
                         <tbody>{rows}</tbody>
                     </table>
@@ -341,5 +434,68 @@ mod tests {
             Some("不到 1 秒")
         );
         assert_eq!(format_sample_age(1000), "约 1 秒");
+    }
+
+    #[test]
+    fn history_keeps_ordered_utc_samples_and_separates_missing_from_zero() {
+        let response: Response = serde_json::from_value(serde_json::json!({
+            "processes":[{
+                "key":"frp:private-instance","name":"frpc","gone":false,
+                "history":[
+                    {"at":"2026-12-02T23:01:06Z","cpu":null,"rss":1024.0},
+                    {"at":"2026-12-02T23:01:05.10+00:00","cpu":-1.0,"rss":null,"pid":12},
+                    {"at":"2026-12-02T23:01:05Z","cpu":0.0,"rss":0.0},
+                    {"at":"2026-12-02T23:01:05.01Z","cpu":50.0,"rss":-1.0},
+                    {"at":"2026-12-02T23:01:05+01:00","cpu":1.0,"rss":1.0},
+                    {"at":"2026-02-29T23:01:05Z","cpu":1.0,"rss":1.0}
+                ]
+            }]
+        }))
+        .unwrap();
+        let snapshot = Snapshot::new(response);
+        let row = &snapshot.processes[0];
+        assert_eq!(row.module, "frp");
+        assert_eq!(
+            row.history
+                .iter()
+                .filter_map(|point| point.at.as_deref())
+                .collect::<Vec<_>>(),
+            [
+                "2026-12-02T23:01:05Z",
+                "2026-12-02T23:01:05.01Z",
+                "2026-12-02T23:01:05.10+00:00",
+                "2026-12-02T23:01:06Z",
+            ]
+        );
+        assert_eq!(format_metric(row.history[0].cpu, "%"), "0.00%");
+        assert_eq!(format_history_rss(row.history[0].rss), "0 字节");
+        assert_eq!(format_history_rss(row.history[1].rss), "暂无数据");
+        assert_eq!(format_metric(row.history[2].cpu, "%"), "暂无数据");
+        assert_eq!(format_history_rss(row.history[2].rss), "暂无数据");
+        assert_eq!(format_history_rss(row.history[3].rss), "1024 字节");
+    }
+
+    #[test]
+    fn missing_invalid_or_oversized_history_keeps_current_snapshots() {
+        for history in [
+            serde_json::Value::Null,
+            serde_json::json!({"future": []}),
+            serde_json::json!([{"at":"2026-12-02T23:01:05Z","cpu":"bad","rss":0}]),
+            serde_json::json!(vec![
+                serde_json::json!({"at":"2026-12-02T23:01:05Z","cpu":1.0});
+                MAX_HISTORY_POINTS + 1
+            ]),
+        ] {
+            let response = serde_json::from_value(serde_json::json!({
+                "processes":[{
+                    "key":"frp:main","name":"frpc","gone":false,"cpu":0.0,
+                    "history": history,
+                }]
+            }))
+            .unwrap();
+            let snapshot = Snapshot::new(response);
+            assert_eq!(snapshot.processes[0].cpu, Some(0.0));
+            assert!(snapshot.processes[0].history.is_empty());
+        }
     }
 }
