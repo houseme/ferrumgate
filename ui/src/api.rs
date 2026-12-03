@@ -223,6 +223,56 @@ pub(crate) async fn post<T: DeserializeOwned>(
     json(&checked("POST", path, Some(encode(data)?), None).await?).await
 }
 
+pub(crate) const MAX_WEBDAV_DOWNLOAD_BYTES: u64 = 1024 * 1024;
+
+pub(crate) async fn post_webdav_download(
+    path: &str,
+    data: &impl Serialize,
+    expected_size: Option<u64>,
+) -> Result<web_sys::Blob, Error> {
+    let response = checked("POST", path, Some(encode(data)?), None).await?;
+    let headers = response.headers();
+    let get = |name| headers.get(name).map_err(|_| Error::BadResponse);
+    let length = webdav_download_length(
+        response.status(),
+        get("Content-Type")?.as_deref(),
+        get("Content-Encoding")?.as_deref(),
+        get("Content-Length")?.as_deref(),
+        expected_size,
+    )?;
+    let blob = JsFuture::from(response.blob().map_err(|_| Error::BadResponse)?)
+        .await
+        .map_err(|_| Error::Connection)?
+        .dyn_into::<web_sys::Blob>()
+        .map_err(|_| Error::BadResponse)?;
+    if blob.size() != f64::from(length) {
+        return Err(Error::BadResponse);
+    }
+    Ok(blob)
+}
+
+fn webdav_download_length(
+    status: u16,
+    mime: Option<&str>,
+    encoding: Option<&str>,
+    length: Option<&str>,
+    expected_size: Option<u64>,
+) -> Result<u32, Error> {
+    let length = length
+        .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|value| value.parse::<u32>().ok())
+        .ok_or(Error::BadResponse)?;
+    if status != 200
+        || !mime.is_some_and(|mime| mime.eq_ignore_ascii_case("application/octet-stream"))
+        || encoding.is_some_and(|value| !value.eq_ignore_ascii_case("identity"))
+        || u64::from(length) > MAX_WEBDAV_DOWNLOAD_BYTES
+        || expected_size.is_some_and(|size| size != u64::from(length))
+    {
+        return Err(Error::BadResponse);
+    }
+    Ok(length)
+}
+
 const PROTOCOL_LISTENER_PREVIEW: &str = "x-ferrumgate-protoroute-preview";
 const WEB_LISTENER_PREVIEW: &str = "x-ferrumgate-web-listener-preview";
 
@@ -859,7 +909,23 @@ async fn json<T: DeserializeOwned>(response: &Response) -> Result<T, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::BackupPassword;
+    use super::{BackupPassword, webdav_download_length};
+
+    #[test]
+    fn webdav_download_requires_a_bounded_matching_octet_stream() {
+        let octets = Some("application/octet-stream");
+        let length =
+            |content, expected| webdav_download_length(200, octets, None, content, expected);
+        assert_eq!(length(Some("0"), Some(0)).unwrap(), 0);
+        assert_eq!(length(Some("1048576"), None).unwrap(), 1_048_576);
+        for bad_length in [None, Some("+1"), Some("1, 2"), Some("1048577")] {
+            assert!(length(bad_length, None).is_err());
+        }
+        assert!(length(Some("12"), Some(13)).is_err());
+        assert!(webdav_download_length(206, octets, None, Some("12"), None).is_err());
+        assert!(webdav_download_length(200, None, None, Some("12"), None).is_err());
+        assert!(webdav_download_length(200, octets, Some("gzip"), Some("12"), None).is_err());
+    }
 
     #[test]
     fn backup_password_preserves_utf8_header_bytes_without_trimming() {

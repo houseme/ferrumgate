@@ -1,8 +1,9 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use leptos::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use super::{Driver, MAX_BASENAME_BYTES, MOUNTS_PATH, Mount, valid_mount_key};
@@ -123,6 +124,7 @@ struct Browse {
     mount: String,
     root: Option<Result<Listing, Error>>,
     member: Option<MemberRead>,
+    download: Option<Download>,
 }
 
 struct MemberRead {
@@ -133,8 +135,14 @@ struct MemberRead {
 }
 
 struct ChildFileRead {
+    id: Arc<()>,
     name: String,
     outcome: Option<Result<FileEntry, Error>>,
+}
+
+enum Download {
+    Pending(Arc<()>),
+    Finished(Result<(), Error>),
 }
 
 enum MemberDetails {
@@ -145,6 +153,7 @@ enum MemberDetails {
 impl Browse {
     fn pending(&self) -> bool {
         self.root.is_none()
+            || matches!(self.download, Some(Download::Pending(_)))
             || self.member.as_ref().is_some_and(|member| {
                 member.outcome.is_none()
                     || member
@@ -165,6 +174,7 @@ impl Browse {
             return None;
         }
         let member_id = Arc::new(());
+        self.download = None;
         self.member = Some(MemberRead {
             id: member_id.clone(),
             name: name.to_owned(),
@@ -196,7 +206,7 @@ impl Browse {
         root_id: &Arc<()>,
         parent_id: &Arc<()>,
         name: &str,
-    ) -> Option<String> {
+    ) -> Option<(Arc<()>, String)> {
         if !Arc::ptr_eq(&self.id, root_id) || self.pending() {
             return None;
         }
@@ -210,17 +220,20 @@ impl Browse {
         if !listing.has_member(name, false) {
             return None;
         }
+        let file_id = Arc::new(());
+        self.download = None;
         parent.child_file = Some(ChildFileRead {
+            id: file_id.clone(),
             name: name.to_owned(),
             outcome: None,
         });
-        Some(parent.name.clone())
+        Some((file_id, parent.name.clone()))
     }
 
     fn finish_child_file(
         &mut self,
         parent_id: &Arc<()>,
-        name: &str,
+        file_id: &Arc<()>,
         outcome: Result<FileEntry, Error>,
     ) {
         let Some(file) = self
@@ -228,7 +241,7 @@ impl Browse {
             .as_mut()
             .filter(|parent| Arc::ptr_eq(&parent.id, parent_id))
             .and_then(|parent| parent.child_file.as_mut())
-            .filter(|file| file.name == name && file.outcome.is_none())
+            .filter(|file| Arc::ptr_eq(&file.id, file_id) && file.outcome.is_none())
         else {
             return;
         };
@@ -238,6 +251,54 @@ impl Browse {
                 self.member = None;
             }
             outcome => file.outcome = Some(outcome),
+        }
+    }
+
+    fn verified_file(
+        &self,
+        root_id: &Arc<()>,
+        member_id: &Arc<()>,
+        child_id: Option<&Arc<()>>,
+    ) -> Option<(&FileEntry, Option<&str>)> {
+        if !Arc::ptr_eq(&self.id, root_id) || !valid_mount_key(&self.key) {
+            return None;
+        }
+        let root = self.root.as_ref()?.as_ref().ok()?;
+        let member = self
+            .member
+            .as_ref()
+            .filter(|member| Arc::ptr_eq(&member.id, member_id))?;
+        match (member.outcome.as_ref()?.as_ref().ok()?, child_id) {
+            (MemberDetails::File(file), None) if root.has_member(&file.name, false) => {
+                Some((file, None))
+            }
+            (MemberDetails::Directory(listing), Some(child_id))
+                if root.has_member(&member.name, true) =>
+            {
+                let child = member
+                    .child_file
+                    .as_ref()
+                    .filter(|child| Arc::ptr_eq(&child.id, child_id))?;
+                let file = child.outcome.as_ref()?.as_ref().ok()?;
+                listing
+                    .has_member(&file.name, false)
+                    .then_some((file, Some(member.name.as_str())))
+            }
+            _ => None,
+        }
+    }
+
+    fn finish_download(&mut self, requested: &Arc<()>, save: impl FnOnce() -> Result<(), Error>) {
+        if !matches!(&self.download, Some(Download::Pending(id)) if Arc::ptr_eq(id, requested)) {
+            return;
+        }
+        match save() {
+            Err(error @ Error::Http(401 | 403)) => {
+                self.root = Some(Err(error));
+                self.member = None;
+                self.download = None;
+            }
+            outcome => self.download = Some(Download::Finished(outcome)),
         }
     }
 }
@@ -291,6 +352,7 @@ impl Panel {
                     mount: name.to_owned(),
                     root: None,
                     member: None,
+                    download: None,
                 });
             })
             .is_none()
@@ -348,12 +410,12 @@ impl Panel {
     }
 
     fn open_child_file(self, id: Arc<()>, parent_id: Arc<()>, name: &str) {
-        let Some((key, parent)) = self
+        let Some((key, file_id, parent)) = self
             .0
             .try_update(|slot| {
                 let browse = slot.as_mut()?;
-                let parent = browse.begin_child_file(&id, &parent_id, name)?;
-                Some((browse.key.clone(), parent))
+                let (file_id, parent) = browse.begin_child_file(&id, &parent_id, name)?;
+                Some((browse.key.clone(), file_id, parent))
             })
             .flatten()
         else {
@@ -369,10 +431,77 @@ impl Panel {
             .and_then(|metadata| metadata.validate(&name));
             self.0.try_update(|slot| {
                 if let Some(browse) = slot.as_mut().filter(|browse| Arc::ptr_eq(&browse.id, &id)) {
-                    browse.finish_child_file(&parent_id, &name, outcome);
+                    browse.finish_child_file(&parent_id, &file_id, outcome);
                 }
             });
         });
+    }
+
+    fn download(self, root_id: &Arc<()>, member_id: &Arc<()>, child_id: Option<&Arc<()>>) {
+        let Some((id, path, request, name, size)) = self
+            .0
+            .try_update(|slot| {
+                let browse = slot.as_mut()?;
+                if browse.pending() {
+                    return None;
+                }
+                let (file, parent) = browse.verified_file(root_id, member_id, child_id)?;
+                let size = file.size;
+                if size.is_some_and(|size| size > api::MAX_WEBDAV_DOWNLOAD_BYTES) {
+                    return None;
+                }
+                let name = file.name.clone();
+                let request = match parent {
+                    Some(parent) => json!({"name": &name, "parent": parent}),
+                    None => json!({"name": &name}),
+                };
+                let path = format!("{MOUNTS_PATH}/{}/webdav-file-download", browse.key);
+                let id = Arc::new(());
+                browse.download = Some(Download::Pending(id.clone()));
+                Some((id, path, request, name, size))
+            })
+            .flatten()
+        else {
+            return;
+        };
+        spawn_local(async move {
+            let result = api::post_webdav_download(&path, &request, size).await;
+            self.0.try_update(|slot| {
+                if let Some(browse) = slot.as_mut() {
+                    browse.finish_download(&id, || save_file(&result?, &name));
+                }
+            });
+        });
+    }
+
+    fn file_view(
+        self,
+        root_id: &Arc<()>,
+        member_id: &Arc<()>,
+        child_id: Option<&Arc<()>>,
+        file: &FileEntry,
+        pending: Memo<bool>,
+    ) -> impl IntoView + use<> {
+        let root_id = root_id.clone();
+        let member_id = member_id.clone();
+        let child_id = child_id.cloned();
+        let action = if file
+            .size
+            .is_some_and(|size| size > api::MAX_WEBDAV_DOWNLOAD_BYTES)
+        {
+            status("文件超过 1 MiB 下载上限。").into_any()
+        } else {
+            view! {
+                <button type="button" class="quiet" disabled=move || pending.get()
+                    on:click=move |_| {
+                        if !pending.get_untracked() {
+                            self.download(&root_id, &member_id, child_id.as_ref());
+                        }
+                    }>"下载此文件"</button>
+            }
+            .into_any()
+        };
+        view! { {file_details(file)}{action} }
     }
 
     pub(super) fn view(self, pending: Memo<bool>) -> impl IntoView {
@@ -388,12 +517,19 @@ impl Panel {
                     pending,
                 );
                 let member = browse.member.as_ref().map(|member| self.member_view(&browse.id, member, pending));
+                let download = browse.download.as_ref().map(|state| status(match state {
+                    Download::Pending(_) => "正在读取下载内容…",
+                    Download::Finished(Ok(())) => "已交给浏览器保存。",
+                    Download::Finished(Err(Error::Http(413))) => "文件超过 1 MiB 下载上限。",
+                    Download::Finished(Err(error)) => notice(error),
+                }));
                 Some(view! {
                     <section class="module-panel configuration-panel" aria-labelledby="webdav-directory-heading"
                         aria-busy=browse.pending().to_string()>
                         <h2 id="webdav-directory-heading">"WebDAV 根目录 · "<bdi>{title}</bdi></h2>
                         {root}
                         {member}
+                        {download}
                     </section>
                 })
             })
@@ -508,7 +644,9 @@ impl Panel {
                     let details = match file.outcome.as_ref() {
                         None => status("正在读取所选文件元数据…").into_any(),
                         Some(Err(error)) => status(notice(error)).into_any(),
-                        Some(Ok(file)) => file_details(file).into_any(),
+                        Some(Ok(entry)) => self
+                            .file_view(id, &member.id, Some(&file.id), entry, pending)
+                            .into_any(),
                     };
                     let name = file.name.clone();
                     view! { <h4>"文件元数据 · "<bdi>{name}</bdi></h4>{details} }
@@ -519,10 +657,52 @@ impl Panel {
                 }
                 .into_any()
             }
-            Some(Ok(MemberDetails::File(file))) => file_details(file).into_any(),
+            Some(Ok(MemberDetails::File(file))) => self
+                .file_view(id, &member.id, None, file, pending)
+                .into_any(),
         };
         view! { <h3>{heading}" · "<bdi>{name}</bdi></h3>{details} }
     }
+}
+
+fn save_file(blob: &web_sys::Blob, name: &str) -> Result<(), Error> {
+    let document = web_sys::window()
+        .and_then(|window| window.document())
+        .ok_or(Error::Connection)?;
+    let anchor = document
+        .create_element("a")
+        .map_err(|_| Error::Connection)?
+        .dyn_into::<web_sys::HtmlElement>()
+        .map_err(|_| Error::Connection)?;
+    let url = web_sys::Url::create_object_url_with_blob(blob).map_err(|_| Error::Connection)?;
+    let save = || {
+        let revoke = url.clone();
+        set_timeout_with_handle(
+            move || {
+                let _ = web_sys::Url::revoke_object_url(&revoke);
+            },
+            Duration::from_secs(1),
+        )
+        .map_err(|_| Error::Connection)?;
+        anchor
+            .set_attribute("href", &url)
+            .and_then(|_| anchor.set_attribute("download", name))
+            .map_err(|_| Error::Connection)?;
+        anchor.set_hidden(true);
+        document
+            .body()
+            .ok_or(Error::Connection)?
+            .append_child(&anchor)
+            .map_err(|_| Error::Connection)?;
+        anchor.click();
+        anchor.remove();
+        Ok(())
+    };
+    let result = save();
+    if result.is_err() {
+        let _ = web_sys::Url::revoke_object_url(&url);
+    }
+    result
 }
 
 fn file_details(file: &FileEntry) -> impl IntoView + use<> {
@@ -593,6 +773,7 @@ mod tests {
             mount: "Trusted storage".into(),
             root: Some(Ok(listing)),
             member: None,
+            download: None,
         };
         assert!(
             browse
@@ -634,6 +815,7 @@ mod tests {
             mount: "Trusted storage".into(),
             root: Some(parse(json!([{"name": "团队 资料", "isDir": true}]))),
             member: None,
+            download: None,
         };
         let parent = browse.begin_member(&id, "团队 资料", true).unwrap();
         assert!(browse.begin_child_file(&id, &parent, "报告.txt").is_none());
@@ -646,17 +828,15 @@ mod tests {
                 .begin_child_file(&Arc::new(()), &parent, "报告.txt")
                 .is_none()
         );
-        assert_eq!(
-            browse.begin_child_file(&id, &parent, "报告.txt").as_deref(),
-            Some("团队 资料")
-        );
+        let (file, parent_name) = browse.begin_child_file(&id, &parent, "报告.txt").unwrap();
+        assert_eq!(parent_name, "团队 资料");
         assert!(browse.pending());
         assert!(browse.begin_member(&id, "团队 资料", true).is_none());
-        browse.finish_child_file(&parent, "other.txt", Err(Error::Http(403)));
+        browse.finish_child_file(&parent, &Arc::new(()), Err(Error::Http(403)));
         assert!(browse.pending());
         browse.finish_child_file(
             &parent,
-            "报告.txt",
+            &file,
             Ok(FileEntry {
                 name: "报告.txt".into(),
                 is_dir: false,
@@ -673,21 +853,71 @@ mod tests {
                 .and_then(|file| file.outcome.as_ref()),
             Some(Ok(file)) if file.size == Some(12)
         ));
+        let (verified, directory) = browse.verified_file(&id, &parent, Some(&file)).unwrap();
+        assert_eq!(verified.name, "报告.txt");
+        assert_eq!(directory, Some("团队 资料"));
+        assert!(browse.verified_file(&id, &parent, None).is_none());
+        assert!(
+            browse
+                .verified_file(&Arc::new(()), &parent, Some(&file))
+                .is_none()
+        );
 
         let reopened = browse.begin_member(&id, "团队 资料", true).unwrap();
         browse.finish_member(&reopened, Ok(MemberDetails::Directory(child_listing())));
         assert!(browse.begin_child_file(&id, &parent, "报告.txt").is_none());
-        assert!(
-            browse
-                .begin_child_file(&id, &reopened, "报告.txt")
-                .is_some()
-        );
-        browse.finish_child_file(&parent, "报告.txt", Err(Error::Http(403)));
+        let (new_file, _) = browse.begin_child_file(&id, &reopened, "报告.txt").unwrap();
+        assert!(browse.verified_file(&id, &reopened, Some(&file)).is_none());
+        browse.finish_child_file(&parent, &file, Err(Error::Http(403)));
         assert!(browse.pending());
         assert!(matches!(browse.root, Some(Ok(_))));
-        browse.finish_child_file(&reopened, "报告.txt", Err(Error::Http(403)));
+        browse.finish_child_file(&reopened, &new_file, Err(Error::Http(403)));
         assert!(matches!(browse.root, Some(Err(Error::Http(403)))));
         assert!(browse.member.is_none());
+    }
+
+    #[test]
+    fn downloads_require_current_file_metadata_and_ignore_stale_completions() {
+        let id = Arc::new(());
+        let mut browse = Browse {
+            id: id.clone(),
+            key: "mount".into(),
+            mount: "Trusted storage".into(),
+            root: Some(parse(json!([{"name": "a.txt", "isDir": false}]))),
+            member: None,
+            download: None,
+        };
+        let member = browse.begin_member(&id, "a.txt", false).unwrap();
+        assert!(browse.verified_file(&id, &member, None).is_none());
+        browse.finish_member(
+            &member,
+            Ok(MemberDetails::File(FileEntry {
+                name: "a.txt".into(),
+                is_dir: false,
+                size: Some(12),
+                modified: None,
+            })),
+        );
+        assert!(matches!(
+            browse.verified_file(&id, &member, None),
+            Some((file, None)) if file.size == Some(12)
+        ));
+        assert!(
+            browse
+                .verified_file(&id, &member, Some(&Arc::new(())))
+                .is_none()
+        );
+
+        let download_id = Arc::new(());
+        browse.download = Some(Download::Pending(download_id.clone()));
+        assert!(browse.pending());
+        assert!(browse.begin_member(&id, "a.txt", false).is_none());
+        browse.finish_download(&Arc::new(()), || panic!("stale download must not save"));
+        assert!(browse.pending());
+        browse.finish_download(&download_id, || Err(Error::Http(403)));
+        assert!(matches!(browse.root, Some(Err(Error::Http(403)))));
+        assert!(browse.member.is_none());
+        assert!(browse.download.is_none());
     }
 
     #[test]
