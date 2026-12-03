@@ -58,5 +58,8 @@ multiple-versions = "warn"
 [advisories]
 version = 2
 # Vulnerabilities and unmaintained warnings fail via `cargo deny check`'s
-# default severity handling; yanked crates are denied outright.
+# default severity handling except for the recorded advisory exception.
 yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "Accepted for the rsa 0.9 dependency of openidconnect 4.1.0. FerrumGate uses this client path for public-key ID token verification. Revisit when the upstream client can use rsa 0.10 or newer." },
+]

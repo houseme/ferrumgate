@@ -1,0 +1,3 @@
+[advisories]
+# cargo-audit reads its own configuration. Mirror the single exception documented in deny.toml.
+ignore = ["RUSTSEC-2023-0071"]
