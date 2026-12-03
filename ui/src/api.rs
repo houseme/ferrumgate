@@ -420,13 +420,21 @@ pub(crate) async fn recheck_restore_candidate(
 }
 
 pub(crate) async fn preview_backup_policy<T: DeserializeOwned>(
+    field: BackupRestoreField,
     data: &impl Serialize,
     password: Option<&BackupPassword>,
 ) -> Result<T, Error> {
+    let path = match field {
+        BackupRestoreField::Retention => "api/system/restore/candidate/preview-backup-retention",
+        BackupRestoreField::Schedule => "api/system/restore/candidate/preview-backup-schedule",
+        BackupRestoreField::ScheduleAndRetention => {
+            "api/system/restore/candidate/preview-backup-schedule-and-retention"
+        }
+    };
     let json_body = serde_json::to_string(data).map_err(|_| Error::BadResponse)?;
     let response = checked(
         "POST",
-        "api/system/restore/candidate/preview-backup-schedule-and-retention",
+        path,
         Some(RequestBody::Json(
             json_body,
             None,

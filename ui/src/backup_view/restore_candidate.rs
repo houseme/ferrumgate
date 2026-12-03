@@ -115,7 +115,7 @@ enum CandidateApply {
 #[derive(Clone, PartialEq, Eq)]
 struct PolicyReview {
     current: SavedPolicy,
-    archived: Option<SavedPolicy>,
+    archived: SavedPolicy,
 }
 
 #[derive(Deserialize)]
@@ -126,54 +126,95 @@ struct PolicyPreview {
 }
 
 impl PolicyPreview {
-    fn validate(self) -> Result<PolicyReview, Error> {
+    fn validate(self, field: BackupRestoreField) -> Result<PolicyReview, Error> {
         Ok(PolicyReview {
-            current: self.current.validate()?,
-            archived: Some(self.archived.validate()?),
+            current: self.current.validate(field)?,
+            archived: self.archived.validate(field)?,
         })
     }
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PreviewFields {
-    schedule: String,
-    keep_count: u32,
-    keep_days: u32,
+#[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+enum PreviewFields {
+    ScheduleAndRetention {
+        schedule: String,
+        keep_count: u32,
+        keep_days: u32,
+    },
+    Retention {
+        keep_count: u32,
+        keep_days: u32,
+    },
+    Schedule {
+        schedule: String,
+    },
 }
 
 impl PreviewFields {
-    fn validate(self) -> Result<SavedPolicy, Error> {
-        if self.schedule.is_empty()
-            || self.schedule.len() > MAX_SCHEDULE_BYTES
-            || self.schedule.trim() != self.schedule
-            || !self.schedule.chars().all(|character| {
-                character.is_whitespace()
-                    || character.is_ascii_alphanumeric()
-                    || matches!(character, '@' | '*' | '-' | ',' | '/' | '+')
-            })
-            || !(1..=MAX_RETENTION_COUNT).contains(&self.keep_count)
-            || self.keep_days > MAX_RETENTION_DAYS
-        {
-            return Err(Error::BadResponse);
+    fn validate(self, field: BackupRestoreField) -> Result<SavedPolicy, Error> {
+        match (self, field) {
+            (
+                Self::Retention {
+                    keep_count,
+                    keep_days,
+                },
+                BackupRestoreField::Retention,
+            ) => Ok(SavedPolicy::Retention(preview_retention(
+                keep_count, keep_days,
+            )?)),
+            (Self::Schedule { schedule }, BackupRestoreField::Schedule) => {
+                Ok(SavedPolicy::Schedule(preview_schedule(schedule)?))
+            }
+            (
+                Self::ScheduleAndRetention {
+                    schedule,
+                    keep_count,
+                    keep_days,
+                },
+                BackupRestoreField::ScheduleAndRetention,
+            ) => Ok(SavedPolicy::ScheduleAndRetention {
+                schedule: preview_schedule(schedule)?,
+                retention: preview_retention(keep_count, keep_days)?,
+            }),
+            _ => Err(Error::BadResponse),
         }
-        Ok(SavedPolicy::ScheduleAndRetention {
-            schedule: self.schedule,
-            retention: RetentionPolicy {
-                keep_count: self.keep_count,
-                keep_days: self.keep_days,
-            },
-        })
     }
 }
 
+fn preview_schedule(schedule: String) -> Result<String, Error> {
+    if schedule.is_empty()
+        || schedule.len() > MAX_SCHEDULE_BYTES
+        || schedule.trim() != schedule
+        || !schedule.chars().all(|character| {
+            character.is_whitespace()
+                || character.is_ascii_alphanumeric()
+                || matches!(character, '@' | '*' | '-' | ',' | '/' | '+')
+        })
+    {
+        return Err(Error::BadResponse);
+    }
+    Ok(schedule)
+}
+
+fn preview_retention(keep_count: u32, keep_days: u32) -> Result<RetentionPolicy, Error> {
+    if !(1..=MAX_RETENTION_COUNT).contains(&keep_count) || keep_days > MAX_RETENTION_DAYS {
+        return Err(Error::BadResponse);
+    }
+    Ok(RetentionPolicy {
+        keep_count,
+        keep_days,
+    })
+}
+
 async fn preview_policy(
+    field: BackupRestoreField,
     binding: &ApplyBinding,
     password: Option<&api::BackupPassword>,
 ) -> Result<PolicyReview, Error> {
-    api::preview_backup_policy::<PolicyPreview>(binding, password)
+    api::preview_backup_policy::<PolicyPreview>(field, binding, password)
         .await?
-        .validate()
+        .validate(field)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -405,24 +446,19 @@ fn candidate_notice(error: &Error, operation: Operation) -> &'static str {
 fn apply_result(
     outcome: Result<bool, Error>,
     previous: &SavedPolicy,
-    archived: Option<&SavedPolicy>,
+    archived: &SavedPolicy,
     actual: Option<&SavedPolicy>,
 ) -> &'static str {
-    let actual = actual.filter(|policy| policy.field() == previous.field());
-    let matches_preview = archived.is_none_or(|archived| actual == Some(archived));
+    let matches_preview = actual == Some(archived);
     match outcome {
-        Ok(true) if matches_preview && actual.is_some_and(|policy| policy != previous) => {
-            match previous {
-                SavedPolicy::Retention(_) => {
-                    "备份保留设置已恢复并回读。重启后生效，可从配置历史回滚。"
-                }
-                SavedPolicy::Schedule(_) => "备份调度已恢复并回读。重启后生效，可从配置历史回滚。",
-                SavedPolicy::ScheduleAndRetention { .. } => {
-                    "备份调度和保留设置已恢复并回读。重启后生效，可从配置历史回滚。"
-                }
+        Ok(true) if matches_preview && archived != previous => match previous {
+            SavedPolicy::Retention(_) => "备份保留设置已恢复并回读。重启后生效，可从配置历史回滚。",
+            SavedPolicy::Schedule(_) => "备份调度已恢复并回读。重启后生效，可从配置历史回滚。",
+            SavedPolicy::ScheduleAndRetention { .. } => {
+                "备份调度和保留设置已恢复并回读。重启后生效，可从配置历史回滚。"
             }
-        }
-        Ok(false) if matches_preview && actual == Some(previous) => match previous {
+        },
+        Ok(false) if matches_preview && archived == previous => match previous {
             SavedPolicy::Retention(_) => "归档保留设置与已保存值一致，候选已消费。",
             SavedPolicy::Schedule(_) => "归档调度与已保存值一致，候选已消费。",
             SavedPolicy::ScheduleAndRetention { .. } => {
@@ -442,44 +478,56 @@ fn apply_result(
 fn preview_notice(error: &Error, provided_password: bool) -> &'static str {
     match error {
         Error::Http(404 | 405) => {
-            "联合恢复预览不可用，或候选已过期。可重新读取候选或选择单项恢复。"
+            "本次恢复预览不可用，或候选已过期。请重新读取候选并检查服务版本。"
         }
         Error::Http(409 | 412) => "候选、配置或事务状态已变化。请重新读取并复验候选。",
         Error::Http(422) => "此恢复候选需要解密。请输入口令后重新预览。",
         Error::Http(400) if provided_password => "无法核对加密归档或备份设置。请检查口令和候选。",
-        Error::Http(400) => "归档或当前备份设置缺少可联合恢复的调度和保留字段。",
-        Error::BadResponse => "无法核对联合恢复预览。请重新读取候选。",
+        Error::Http(400) => "归档或当前备份设置缺少本次恢复所需的有效字段。",
+        Error::BadResponse => "无法核对恢复预览。请重新读取候选。",
         error => error.notice(),
     }
 }
 
-fn policy_comparison(current: &SavedPolicy, archived: Option<&SavedPolicy>) -> AnyView {
-    let (
-        SavedPolicy::ScheduleAndRetention {
-            schedule: current_schedule,
-            retention: current,
-        },
-        Some(SavedPolicy::ScheduleAndRetention {
-            schedule: archived_schedule,
-            retention: archived,
-        }),
-    ) = (current, archived)
-    else {
-        return view! { <p>"当前已保存的"{current.label()}"为 "{current.display()}"。"</p> }
-            .into_any();
+fn policy_comparison(current: &SavedPolicy, archived: &SavedPolicy) -> AnyView {
+    let (label, schedule, retention) = match (current, archived) {
+        (SavedPolicy::Retention(current), SavedPolicy::Retention(archived)) => {
+            ("备份保留设置对照", None, Some((*current, *archived)))
+        }
+        (SavedPolicy::Schedule(current), SavedPolicy::Schedule(archived)) => (
+            "备份调度对照",
+            Some((current.clone(), archived.clone())),
+            None,
+        ),
+        (
+            SavedPolicy::ScheduleAndRetention {
+                schedule: current_schedule,
+                retention: current,
+            },
+            SavedPolicy::ScheduleAndRetention {
+                schedule: archived_schedule,
+                retention: archived,
+            },
+        ) => (
+            "备份调度和保留设置对照",
+            Some((current_schedule.clone(), archived_schedule.clone())),
+            Some((*current, *archived)),
+        ),
+        _ => return ().into_any(),
     };
-    let current_schedule = current_schedule.clone();
-    let archived_schedule = archived_schedule.clone();
     view! {
-        <table aria-label="备份调度和保留设置对照">
+        <table aria-label=label>
             <thead>
                 <tr><th scope="col">"设置"</th><th scope="col">"当前保存值"</th><th scope="col">"归档目标值"</th></tr>
             </thead>
             <tbody>
+                {schedule.map(|(current_schedule, archived_schedule)| view! {
                 <tr><th scope="row">"UTC 调度"</th>
                     <td><code style="white-space: pre-wrap">{current_schedule}</code></td>
                     <td><code style="white-space: pre-wrap">{archived_schedule}</code></td>
                 </tr>
+                })}
+                {retention.map(|(current, archived)| view! {
                 <tr><th scope="row">"保留份数"</th>
                     <td>{retention_value(current.keep_count, "份")}</td>
                     <td>{retention_value(archived.keep_count, "份")}</td>
@@ -488,6 +536,7 @@ fn policy_comparison(current: &SavedPolicy, archived: Option<&SavedPolicy>) -> A
                     <td>{retention_value(current.keep_days, "天")}</td>
                     <td>{retention_value(archived.keep_days, "天")}</td>
                 </tr>
+                })}
             </tbody>
         </table>
     }.into_any()
@@ -605,18 +654,12 @@ pub(super) fn CandidatePanel(
         let Some((binding, required)) = state.apply_selection() else {
             return;
         };
-        let combined = field == BackupRestoreField::ScheduleAndRetention;
-        let password = if combined {
-            match take_password(password_input, required) {
-                Ok(password) => password,
-                Err(error) => {
-                    state.notice.set(Some(error));
-                    return;
-                }
+        let password = match take_password(password_input, required) {
+            Ok(password) => password,
+            Err(error) => {
+                state.notice.set(Some(error));
+                return;
             }
-        } else {
-            clear_password(password_input);
-            None
         };
         let provided_password = password.is_some();
         let current_generation = generation.get_untracked();
@@ -624,14 +667,7 @@ pub(super) fn CandidatePanel(
         state.apply.set(CandidateApply::Idle);
         state.notice.set(None);
         spawn_local(async move {
-            let policy = if combined {
-                preview_policy(&binding, password.as_ref()).await
-            } else {
-                saved_policy(field).await.map(|current| PolicyReview {
-                    current,
-                    archived: None,
-                })
-            };
+            let policy = preview_policy(field, &binding, password.as_ref()).await;
             if generation.try_get_untracked() == Some(current_generation)
                 && state.matches_apply(&binding)
             {
@@ -640,16 +676,12 @@ pub(super) fn CandidatePanel(
                         let _ = state.apply.try_set(CandidateApply::Review(binding, policy));
                     }
                     Err(error) => {
-                        if combined && matches!(error, Error::Http(422)) {
+                        if matches!(error, Error::Http(422)) {
                             state.require_password();
                         }
-                        let _ = state.notice.try_set(Some(match field {
-                            BackupRestoreField::Retention => "无法读取已保存的本地备份保留设置。",
-                            BackupRestoreField::Schedule => "无法读取已保存的本地备份调度。",
-                            BackupRestoreField::ScheduleAndRetention => {
-                                preview_notice(&error, provided_password)
-                            }
-                        }));
+                        let _ = state
+                            .notice
+                            .try_set(Some(preview_notice(&error, provided_password)));
                     }
                 }
             }
@@ -709,29 +741,27 @@ pub(super) fn CandidatePanel(
                 return;
             }
             let field = review.current.field();
-            if field == BackupRestoreField::ScheduleAndRetention {
-                let fresh_preview = preview_policy(&binding, password.as_ref()).await;
-                if generation.try_get_untracked() != Some(current_generation)
-                    || !state.matches_apply(&binding)
-                {
-                    let _ = busy.try_set(false);
-                    return;
-                }
-                let notice = match fresh_preview {
-                    Ok(fresh) if fresh == review => None,
-                    Ok(_) => Some("当前或归档设置已变化。请重新预览并确认。"),
-                    Err(error) => {
-                        if matches!(error, Error::Http(422)) {
-                            state.require_password();
-                        }
-                        Some(preview_notice(&error, provided_password))
+            let fresh_preview = preview_policy(field, &binding, password.as_ref()).await;
+            if generation.try_get_untracked() != Some(current_generation)
+                || !state.matches_apply(&binding)
+            {
+                let _ = busy.try_set(false);
+                return;
+            }
+            let notice = match fresh_preview {
+                Ok(fresh) if fresh == review => None,
+                Ok(_) => Some("当前或归档设置已变化。请重新预览并确认。"),
+                Err(error) => {
+                    if matches!(error, Error::Http(422)) {
+                        state.require_password();
                     }
-                };
-                if let Some(notice) = notice {
-                    let _ = state.notice.try_set(Some(notice));
-                    let _ = busy.try_set(false);
-                    return;
+                    Some(preview_notice(&error, provided_password))
                 }
+            };
+            if let Some(notice) = notice {
+                let _ = state.notice.try_set(Some(notice));
+                let _ = busy.try_set(false);
+                return;
             }
             let outcome = api::apply_restore_candidate(field, &binding, password).await;
             let actual = saved_policy(field).await.ok();
@@ -752,7 +782,7 @@ pub(super) fn CandidatePanel(
                         state.clear(Some(apply_result(
                             outcome,
                             &review.current,
-                            review.archived.as_ref(),
+                            &review.archived,
                             actual.as_ref(),
                         )));
                         if let Some(policy) = actual {
@@ -804,9 +834,9 @@ pub(super) fn CandidatePanel(
                     let (confirm, description) = review.current.confirmation();
                     Some(view! {
                     <div class="configuration-panel" role="group" aria-label=confirm>
-                        {policy_comparison(&review.current, review.archived.as_ref())}
+                        {policy_comparison(&review.current, &review.archived)}
                         <p>{description}</p>
-                        {(review.archived.is_some() && state.candidate.with(|candidate| candidate.as_ref().is_some_and(|item| item.requires_password))).then(|| view! {
+                        {state.candidate.with(|candidate| candidate.as_ref().is_some_and(|item| item.requires_password)).then(|| view! {
                             <p class="help">"请重新输入本次恢复的归档解密口令。"</p>
                         })}
                         <button type="button" disabled=move || busy.get()
@@ -925,11 +955,12 @@ mod tests {
             keep_count: 4,
             keep_days: 10,
         });
-        assert!(apply_result(Ok(true), &old, None, Some(&new)).contains("已恢复并回读"));
-        assert!(apply_result(Ok(false), &old, None, Some(&old)).contains("候选已消费"));
-        assert!(!apply_result(Ok(true), &old, None, None).contains("已恢复并回读"));
-        assert!(!apply_result(Ok(false), &old, None, Some(&new)).contains("一致"));
-        assert!(apply_result(Err(Error::Http(409)), &old, None, Some(&new)).contains("重新读取"));
+        assert!(apply_result(Ok(true), &old, &new, Some(&new)).contains("已恢复并回读"));
+        assert!(apply_result(Ok(false), &old, &old, Some(&old)).contains("候选已消费"));
+        assert!(!apply_result(Ok(true), &old, &new, None).contains("已恢复并回读"));
+        assert!(!apply_result(Ok(true), &old, &new, Some(&old)).contains("已恢复并回读"));
+        assert!(!apply_result(Ok(false), &old, &new, Some(&new)).contains("一致"));
+        assert!(apply_result(Err(Error::Http(409)), &old, &new, Some(&new)).contains("重新读取"));
     }
 
     #[test]
@@ -958,10 +989,11 @@ mod tests {
             keep_count: 3,
             keep_days: 0,
         });
-        assert!(apply_result(Ok(true), &old, None, Some(&new)).contains("调度已恢复并回读"));
-        assert!(apply_result(Ok(false), &old, None, Some(&old)).contains("候选已消费"));
-        assert!(!apply_result(Ok(true), &old, None, Some(&old)).contains("已恢复"));
-        assert!(!apply_result(Ok(true), &old, None, Some(&retention)).contains("已恢复"));
+        let unexpected = SavedPolicy::Schedule("0 7 * * *".into());
+        assert!(apply_result(Ok(true), &old, &new, Some(&new)).contains("调度已恢复并回读"));
+        assert!(apply_result(Ok(false), &old, &old, Some(&old)).contains("候选已消费"));
+        assert!(!apply_result(Ok(true), &old, &new, Some(&unexpected)).contains("已恢复"));
+        assert!(!apply_result(Ok(true), &old, &new, Some(&retention)).contains("已恢复"));
     }
 
     #[test]
@@ -1000,37 +1032,28 @@ mod tests {
         };
         let old = policy("0 3 * * *", 3, 0);
         let archived = policy("0 4 * * *", 4, 7);
-        assert!(apply_result(Ok(false), &old, Some(&old), Some(&old)).contains("候选已消费"));
-        assert!(
-            apply_result(Ok(true), &old, Some(&archived), Some(&archived)).contains("已恢复并回读")
-        );
-        assert!(
-            !apply_result(Ok(true), &old, Some(&archived), Some(&old)).contains("已恢复并回读")
-        );
-        assert!(!apply_result(Ok(false), &old, Some(&archived), Some(&old)).contains("候选已消费"));
+        assert!(apply_result(Ok(false), &old, &old, Some(&old)).contains("候选已消费"));
+        assert!(apply_result(Ok(true), &old, &archived, Some(&archived)).contains("已恢复并回读"));
+        assert!(!apply_result(Ok(true), &old, &archived, Some(&old)).contains("已恢复并回读"));
+        assert!(!apply_result(Ok(false), &old, &archived, Some(&old)).contains("候选已消费"));
         for changed in [
             policy("0 4 * * *", 3, 0),
             policy("0 3 * * *", 4, 0),
             policy("0 3 * * *", 3, 7),
         ] {
             assert!(
-                apply_result(Ok(true), &old, Some(&changed), Some(&changed))
-                    .contains("已恢复并回读")
+                apply_result(Ok(true), &old, &changed, Some(&changed)).contains("已恢复并回读")
             );
             assert!(
-                !apply_result(Ok(true), &old, Some(&archived), Some(&changed))
-                    .contains("已恢复并回读")
+                !apply_result(Ok(true), &old, &archived, Some(&changed)).contains("已恢复并回读")
             );
             assert!(
-                !apply_result(Ok(false), &old, Some(&changed), Some(&changed))
-                    .contains("候选已消费")
+                !apply_result(Ok(false), &old, &changed, Some(&changed)).contains("候选已消费")
             );
         }
         let partial = SavedPolicy::Schedule("0 4 * * *".into());
-        assert!(
-            !apply_result(Ok(true), &old, Some(&archived), Some(&partial)).contains("已恢复并回读")
-        );
-        assert!(!apply_result(Ok(true), &old, Some(&archived), None).contains("已恢复并回读"));
+        assert!(!apply_result(Ok(true), &old, &archived, Some(&partial)).contains("已恢复并回读"));
+        assert!(!apply_result(Ok(true), &old, &archived, None).contains("已恢复并回读"));
     }
 
     #[test]
@@ -1038,7 +1061,7 @@ mod tests {
         let parse = |value| {
             serde_json::from_value::<PolicyPreview>(value)
                 .map_err(|_| Error::BadResponse)?
-                .validate()
+                .validate(BackupRestoreField::ScheduleAndRetention)
         };
         let fixture = json!({
             "current": {"schedule": "0 3 * * *", "keepCount": 3, "keepDays": 0},
@@ -1046,10 +1069,7 @@ mod tests {
         });
         let reviewed = parse(fixture.clone()).unwrap();
         assert_eq!(reviewed.current.display(), "0 3 * * *，保留 3 份、不限");
-        assert_eq!(
-            reviewed.archived.as_ref().unwrap().display(),
-            "@every 2h，保留 4 份、3650 天"
-        );
+        assert_eq!(reviewed.archived.display(), "@every 2h，保留 4 份、3650 天");
         assert!(parse(fixture.clone()).unwrap() == reviewed);
         for side in ["current", "archived"] {
             let mut drifted = fixture.clone();
@@ -1072,6 +1092,54 @@ mod tests {
             let mut incomplete = fixture.clone();
             incomplete.as_object_mut().unwrap().remove(side);
             assert!(parse(incomplete).is_err(), "{side}");
+        }
+    }
+
+    #[test]
+    fn single_previews_require_exactly_the_selected_fields_on_both_sides() {
+        let parse = |field, value| {
+            serde_json::from_value::<PolicyPreview>(value)
+                .map_err(|_| Error::BadResponse)?
+                .validate(field)
+        };
+        let retention = BackupRestoreField::Retention;
+        let schedule = BackupRestoreField::Schedule;
+        let retention_reply = json!({
+            "current": {"keepCount": 2, "keepDays": 0},
+            "archived": {"keepCount": 5, "keepDays": 10},
+        });
+        let schedule_reply = json!({
+            "current": {"schedule": "0 3 * * *"},
+            "archived": {"schedule": "@every 1h"},
+        });
+        let retained = parse(retention, retention_reply.clone()).unwrap();
+        let scheduled = parse(schedule, schedule_reply.clone()).unwrap();
+        assert!(retained.current.field() == retention);
+        assert_eq!(retained.archived.display(), "5 份、10 天");
+        assert!(scheduled.current.field() == schedule);
+        assert_eq!(scheduled.archived.display(), "@every 1h");
+        assert!(parse(schedule, retention_reply.clone()).is_err());
+        assert!(parse(retention, schedule_reply.clone()).is_err());
+        for side in ["current", "archived"] {
+            let mut mixed = retention_reply.clone();
+            mixed[side] = schedule_reply[side].clone();
+            assert!(parse(retention, mixed).is_err());
+
+            for (field, value) in [
+                ("keepCount", json!(0)),
+                ("keepDays", json!(3651)),
+                ("schedule", json!("0 3 * * *")),
+                ("unexpected", json!("not part of this preview")),
+            ] {
+                let mut reply = retention_reply.clone();
+                reply[side][field] = value;
+                assert!(parse(retention, reply).is_err(), "{side}.{field}");
+            }
+            for (field, value) in [("schedule", json!(" ")), ("keepCount", json!(1))] {
+                let mut reply = schedule_reply.clone();
+                reply[side][field] = value;
+                assert!(parse(schedule, reply).is_err(), "{side}.{field}");
+            }
         }
     }
 }
