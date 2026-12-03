@@ -547,11 +547,14 @@ impl Provider {
                 keys,
             )
             .set_allowed_algs(oidc.signing_algorithms.iter().cloned());
-            return Ok(token
-                .claims(&verifier, &flow.nonce)?
-                .subject()
-                .as_str()
-                .into());
+            let claims = token.claims(&verifier, &flow.nonce)?;
+            ensure!(
+                claims
+                    .authorized_party()
+                    .is_none_or(|party| party.as_str() == config.client_id),
+                "OIDC authorized party mismatch"
+            );
+            return Ok(claims.subject().as_str().to_owned());
         }
         let token = tokens
             .access_token

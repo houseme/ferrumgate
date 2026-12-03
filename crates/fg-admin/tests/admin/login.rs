@@ -63,9 +63,36 @@ async fn login_oidc_uses_single_use_browser_state_pkce_and_signed_allowed_subjec
             assert_eq!(BASE64URL_NOPAD.encode(digest::digest(&digest::SHA256, verifier.as_bytes()).as_ref()), challenge);
             assert_eq!(form.get("redirect_uri").unwrap(), "https://admin.test/panel/api/login/oauth/callback");
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-            let sub = if form.get("code").unwrap() == "allowed" { "approved-subject" } else { "unlisted-subject" };
-            let claims = json!({"iss":endpoint,"aud":"fixture-client","sub":sub,"iat":now,"exp":now+60,"nonce":nonce});
-            let mut jwt = format!("{}.{}", BASE64URL_NOPAD.encode(br#"{"alg":"EdDSA","kid":"fixture"}"#), BASE64URL_NOPAD.encode(&serde_json::to_vec(&claims).unwrap()));
+            let code = form["code"].as_ref();
+            let mut claims = json!({
+                "iss":endpoint,"aud":"fixture-client","sub":"approved-subject",
+                "iat":now,"exp":now+60,"nonce":nonce,
+            });
+            match code {
+                "allowed" | "wrong-algorithm" | "duplicate-authorized-party" => (),
+                "allowed-authorized-party" => claims["azp"] = json!("fixture-client"),
+                "wrong-authorized-party" => claims["azp"] = json!("another-client"),
+                "malformed-authorized-party" => claims["azp"] = json!(42),
+                "unlisted" => claims["sub"] = json!("unlisted-subject"),
+                "wrong-issuer" => claims["iss"] = json!("https://different-issuer.test"),
+                "wrong-audience" => claims["aud"] = json!("another-client"),
+                "extra-audience" => claims["aud"] = json!(["fixture-client", "another-client"]),
+                "expired" => claims["exp"] = json!(now - 1),
+                "wrong-nonce" => claims["nonce"] = json!("another-nonce"),
+                _ => panic!("unexpected provider test case"),
+            }
+            let mut payload = claims.to_string();
+            if code == "duplicate-authorized-party" {
+                assert_eq!(payload.pop(), Some('}'));
+                payload.push_str(r#","azp":"fixture-client","azp":"another-client"}"#);
+            }
+            let algorithm = if code == "wrong-algorithm" { "HS256" } else { "EdDSA" };
+            let header = json!({"alg":algorithm,"kid":"fixture"}).to_string();
+            let mut jwt = format!(
+                "{}.{}",
+                BASE64URL_NOPAD.encode(header.as_bytes()),
+                BASE64URL_NOPAD.encode(payload.as_bytes()),
+            );
             let signature = key.sign(jwt.as_bytes());
             jwt.push('.');
             jwt.push_str(&BASE64URL_NOPAD.encode(signature.as_ref()));
@@ -82,6 +109,11 @@ async fn login_oidc_uses_single_use_browser_state_pkce_and_signed_allowed_subjec
         "sessionSecret":"fixture-session-secret-for-tests-only"}),
     )?;
     let (accounts, _) = AccountManager::open(store.clone(), None)?;
+    accounts.configure_login_limits(LoginLimits {
+        max_failures: 50,
+        unknown_failures: None,
+        ..LoginLimits::default()
+    })?;
     let accounts = Arc::new(accounts);
     let config = serde_json::from_value(json!({
         "providers":[{"key":"fixture","name":"Fixture","type":"oidc","issuer":issuer,
@@ -116,8 +148,18 @@ async fn login_oidc_uses_single_use_browser_state_pkce_and_signed_allowed_subjec
     )
     .await?;
     for (code, expected) in [
-        ("unlisted", StatusCode::UNAUTHORIZED),
         ("allowed", StatusCode::SEE_OTHER),
+        ("wrong-authorized-party", StatusCode::UNAUTHORIZED),
+        ("allowed-authorized-party", StatusCode::SEE_OTHER),
+        ("malformed-authorized-party", StatusCode::UNAUTHORIZED),
+        ("duplicate-authorized-party", StatusCode::UNAUTHORIZED),
+        ("wrong-issuer", StatusCode::UNAUTHORIZED),
+        ("wrong-audience", StatusCode::UNAUTHORIZED),
+        ("extra-audience", StatusCode::UNAUTHORIZED),
+        ("expired", StatusCode::UNAUTHORIZED),
+        ("wrong-nonce", StatusCode::UNAUTHORIZED),
+        ("wrong-algorithm", StatusCode::UNAUTHORIZED),
+        ("unlisted", StatusCode::UNAUTHORIZED),
     ] {
         let (status, headers, _) = server
             .call_raw(
@@ -153,7 +195,7 @@ async fn login_oidc_uses_single_use_browser_state_pkce_and_signed_allowed_subjec
         let (status, headers, _) = server
             .call_raw("GET", &callback, &[("cookie", browser)], Body::empty())
             .await?;
-        assert_eq!(status, expected);
+        assert_eq!(status, expected, "{code}");
         if status == StatusCode::SEE_OTHER {
             assert_eq!(headers["location"], "/panel/");
             let auth = [("cookie", cookie_pair(cookie_header(&headers)?))];
