@@ -423,6 +423,8 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
     let telemetry: Value = serde_json::from_slice(&body)?;
     assert_eq!(telemetry["activeDataTransfers"], 0);
     assert_eq!(telemetry["dataIdleTimeouts"], 0);
+    assert_eq!(telemetry["dataBytesReceived"], 0);
+    assert_eq!(telemetry["dataBytesSent"], 0);
     assert_eq!(telemetry["controlTlsHandshakeFailures"], 2);
     assert_eq!(telemetry["controlTlsHandshakeTimeouts"], 1);
 
@@ -437,6 +439,22 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
     let mut contents = Vec::new();
     timeout(DEADLINE, encrypted.read_to_end(&mut contents)).await??;
     assert_eq!(contents, b"FTPS fixture body");
+    reply(&mut control, "226").await?;
+
+    let listing_address = passive(send(&mut control, "EPSV\r\n", "229").await?)?;
+    let raw = timeout(DEADLINE, TcpStream::connect(listing_address)).await??;
+    send(&mut control, "NLST\r\n", "150").await?;
+    let mut encrypted = timeout(
+        DEADLINE,
+        connector.connect(ServerName::try_from(NAME)?, raw),
+    )
+    .await??;
+    let mut listing = String::new();
+    timeout(DEADLINE, encrypted.read_to_string(&mut listing)).await??;
+    assert!(
+        listing.lines().any(|name| name == "fixture.txt"),
+        "{listing:?}"
+    );
     reply(&mut control, "226").await?;
 
     let upload = passive(send(&mut control, "EPSV\r\n", "229").await?)?;
@@ -459,6 +477,8 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
     let telemetry: Value = serde_json::from_slice(&body)?;
     assert_eq!(telemetry["activeDataTransfers"], 0);
     assert_eq!(telemetry["dataIdleTimeouts"], 1);
+    assert_eq!(telemetry["dataBytesReceived"], b"tls-partial".len());
+    assert_eq!(telemetry["dataBytesSent"], contents.len() + listing.len());
     assert_eq!(telemetry["controlTlsHandshakeFailures"], 2);
     assert_eq!(telemetry["controlTlsHandshakeTimeouts"], 1);
     drop(stalled);
@@ -1123,6 +1143,8 @@ async fn directory_ftp_stages_control_limits_and_timeouts_until_restart() -> Res
     let after_passive_timeout = wait_for_connections(admin, 1).await?;
     assert_eq!(after_passive_timeout["activeDataTransfers"], 0);
     assert_eq!(after_passive_timeout["dataIdleTimeouts"], 0);
+    assert_eq!(after_passive_timeout["dataBytesReceived"], 0);
+    assert_eq!(after_passive_timeout["dataBytesSent"], 0);
     let passive = send(&mut replacement, "EPSV\r\n", "229 ").await?;
     let port = passive.split('|').nth(3).context("EPSV port")?.parse()?;
     let mut stalled = timeout(DEADLINE, TcpStream::connect((ftp.ip(), port))).await??;
@@ -1150,6 +1172,8 @@ async fn directory_ftp_stages_control_limits_and_timeouts_until_restart() -> Res
     let after_data_timeout = wait_for_connections(admin, 1).await?;
     assert_eq!(after_data_timeout["activeDataTransfers"], 0);
     assert_eq!(after_data_timeout["dataIdleTimeouts"], 1);
+    assert_eq!(after_data_timeout["dataBytesReceived"], b"partial".len());
+    assert_eq!(after_data_timeout["dataBytesSent"], 0);
     send(&mut replacement, "NOOP\r\n", "200 ").await?;
     timeout(
         Duration::from_secs(5),

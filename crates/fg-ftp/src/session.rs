@@ -51,6 +51,8 @@ pub struct SessionRegistry {
     sessions: Mutex<HashMap<u64, (String, CancellationToken)>>,
     active_data_transfers: AtomicUsize,
     data_idle_timeouts: AtomicU64,
+    data_bytes_received: AtomicU64,
+    data_bytes_sent: AtomicU64,
     control_tls_handshake_failures: AtomicU64,
     control_tls_handshake_timeouts: AtomicU64,
 }
@@ -115,6 +117,13 @@ impl SessionRegistry {
         (
             self.active_data_transfers.load(Ordering::Relaxed),
             self.data_idle_timeouts.load(Ordering::Relaxed),
+        )
+    }
+
+    pub(crate) fn data_bytes(&self) -> (u64, u64) {
+        (
+            self.data_bytes_received.load(Ordering::Relaxed),
+            self.data_bytes_sent.load(Ordering::Relaxed),
         )
     }
 
@@ -1735,6 +1744,12 @@ impl Drop for DataTransfer<'_> {
     }
 }
 
+fn count_data_bytes(counter: &AtomicU64, bytes: usize) {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        Some(current.saturating_add(bytes as u64))
+    });
+}
+
 async fn write_data<W: AsyncWrite + Unpin>(
     data: &mut W,
     mut bytes: &[u8],
@@ -1746,6 +1761,7 @@ async fn write_data<W: AsyncWrite + Unpin>(
         if written == 0 {
             return Err(io::Error::from(io::ErrorKind::WriteZero));
         }
+        count_data_bytes(&transfer.sessions.data_bytes_sent, written);
         bytes = &bytes[written..];
     }
     Ok(())
@@ -1837,6 +1853,7 @@ async fn stream_data_to_file<R: AsyncRead + Unpin>(
         match read_res {
             Ok(0) => break,
             Ok(n) => {
+                count_data_bytes(&transfer.sessions.data_bytes_received, n);
                 if tx.send(buf[..n].to_vec()).await.is_err() {
                     break;
                 }
