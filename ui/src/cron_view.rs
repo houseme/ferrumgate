@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use leptos::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use wasm_bindgen_futures::spawn_local;
 
 use crate::{
@@ -36,7 +36,8 @@ struct Task {
     #[serde(rename = "type", default)]
     kind: TaskKind,
     enable: bool,
-    next_run: Option<String>,
+    #[serde(default)]
+    next_run: Timer,
     history: Vec<HistoryRecord>,
 }
 
@@ -64,15 +65,20 @@ impl Task {
         }
     }
 
-    fn timer(&self) -> Timer<'_> {
-        if !self.enable {
-            return Timer::Disabled;
+    fn timer(&self) -> &Timer {
+        if self.enable {
+            &self.next_run
+        } else {
+            &Timer::Disabled
         }
-        match self.next_run.as_deref() {
-            Some(at) if utc_timestamp_key(at).is_some() => Timer::Armed(at),
-            Some(_) => Timer::InvalidTime,
-            None => Timer::Unarmed,
-        }
+    }
+
+    fn deadline_order(&self) -> (bool, Option<(&str, u32)>) {
+        let deadline = match self.timer() {
+            Timer::Armed(at) => utc_timestamp_key(at),
+            _ => None,
+        };
+        (deadline.is_none(), deadline)
     }
 }
 
@@ -96,24 +102,46 @@ impl TaskKind {
     }
 }
 
-enum Timer<'a> {
-    Armed(&'a str),
+#[derive(Default)]
+enum Timer {
+    Armed(String),
     Disabled,
     Unarmed,
-    InvalidTime,
+    #[default]
+    Unavailable,
 }
 
-impl Timer<'_> {
-    fn view(self) -> AnyView {
+impl<'de> Deserialize<'de> for Timer {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if value.is_null() {
+            return Ok(Self::Unarmed);
+        }
+        let timestamp = api::read_utc_timestamp(value).map_err(serde::de::Error::custom)?;
+        match timestamp {
+            Some(mut at) => {
+                if let Some(utc) = at.strip_suffix("+00:00") {
+                    at.truncate(utc.len());
+                    at.push('Z');
+                }
+                Ok(Self::Armed(at))
+            }
+            None => Ok(Self::Unavailable),
+        }
+    }
+}
+
+impl Timer {
+    fn view(&self) -> AnyView {
         match self {
             Self::Armed(at) => {
-                let text = at.to_owned();
+                let text = at.clone();
                 let attribute = text.clone();
                 view! { <time datetime=attribute>{text}</time> }.into_any()
             }
             Self::Disabled => "任务已停用".into_any(),
             Self::Unarmed => "尚未安排".into_any(),
-            Self::InvalidTime => "时间不可用".into_any(),
+            Self::Unavailable => "时间不可用".into_any(),
         }
     }
 }
@@ -344,6 +372,7 @@ fn load_tasks(tasks: TaskList) {
 pub fn CronView(administrator: bool) -> impl IntoView {
     let tasks = TaskList::new(None);
     let query = RwSignal::new(String::new());
+    let order_by_deadline = RwSignal::new(false);
     let requested = RwSignal::new(1_usize);
     let expanded = RwSignal::new(None::<String>);
     let editing = RwSignal::new(None::<TaskEdit>);
@@ -351,6 +380,7 @@ pub fn CronView(administrator: bool) -> impl IntoView {
     let notice = RwSignal::new(None::<&'static str>);
     let matching = Memo::new(move |_| {
         let query = query.get();
+        let order_by_deadline = order_by_deadline.get();
         tasks.with(|value| {
             let Some(Ok(rows)) = value else {
                 return Vec::new();
@@ -360,7 +390,13 @@ pub fn CronView(administrator: bool) -> impl IntoView {
                 &indexed,
                 &query,
                 |(_, task)| [&task.name, &task.remark, &task.spec, task.enabled_label()],
-                |_, _| Ordering::Equal,
+                |(_, left), (_, right)| {
+                    if order_by_deadline {
+                        left.deadline_order().cmp(&right.deadline_order())
+                    } else {
+                        Ordering::Equal
+                    }
+                },
             )
             .into_iter()
             .map(|(index, _)| *index)
@@ -395,6 +431,20 @@ pub fn CronView(administrator: bool) -> impl IntoView {
                             expanded.set(None);
                             close_cleanup(editing, notice);
                         }/>
+                    <label for="cron-task-order">"排序"</label>
+                    <select id="cron-task-order" disabled=move || saving.get()
+                        prop:value=move || if order_by_deadline.get() { "deadline" } else { "saved" }
+                        on:change=move |event| {
+                            if !saving.get_untracked() {
+                                order_by_deadline.set(event_target_value(&event) == "deadline");
+                                requested.set(1);
+                                expanded.set(None);
+                                close_cleanup(editing, notice);
+                            }
+                        }>
+                        <option value="saved">"保存顺序"</option>
+                        <option value="deadline">"下次运行时间（升序）"</option>
+                    </select>
                 </div>
                 {move || matching.with(|matched| tasks.with(|result| match result {
                     None => view! { <p class="list-empty" role="status">"正在读取计划任务…"</p> }.into_any(),
@@ -415,7 +465,7 @@ pub fn CronView(administrator: bool) -> impl IntoView {
                                     <thead><tr>
                                         <th scope="col">"名称"</th><th scope="col">"备注"</th>
                                         <th scope="col">"排程"</th><th scope="col">"状态"</th>
-                                        <th scope="col">"下次运行 (UTC)"</th><th scope="col">"详情"</th>
+                                        <th scope="col">"下次运行（UTC，读取时）"</th><th scope="col">"详情"</th>
                                     </tr></thead>
                                     <tbody>{body}</tbody>
                                 </table>
@@ -818,28 +868,77 @@ mod tests {
         .unwrap();
         assert_eq!(task.kind.label(), "HTTP");
         assert_eq!(task.group_label(), "Operations");
-        assert!(matches!(task.timer(), Timer::Armed("2026-12-01T00:00:00Z")));
+        assert!(matches!(task.timer(), Timer::Armed(at) if at == "2026-12-01T00:00:00Z"));
         task.enable = false;
         assert!(matches!(task.timer(), Timer::Disabled));
         task.enable = true;
-        task.next_run = None;
+        task.next_run = serde_json::from_str("null").unwrap();
         assert!(matches!(task.timer(), Timer::Unarmed));
-        task.next_run = Some("2026-12-01T00:00:00+00:00".into());
-        assert!(matches!(task.timer(), Timer::InvalidTime));
+        task.next_run = serde_json::from_str("\"2026-12-01T00:00:00+00:00\"").unwrap();
+        assert!(matches!(task.timer(), Timer::Armed(at) if at == "2026-12-01T00:00:00Z"));
+        for invalid in [
+            "\"2026-02-30T00:00:00Z\"",
+            "\"2026-12-01T00:00:00+01:00\"",
+            "1",
+        ] {
+            task.next_run = serde_json::from_str(invalid).unwrap();
+            assert!(matches!(task.timer(), Timer::Unavailable));
+        }
         task.group = "/private/fixture".into();
         assert_eq!(task.group_label(), "分组不可显示");
     }
 
     #[test]
     fn old_task_snapshot_without_kind_or_group_uses_safe_defaults() {
-        let task: Task = serde_json::from_str(
+        let mut task: Task = serde_json::from_str(
             r#"{"key":"fixture","name":"Old Job","remark":"","spec":"@daily",
-                "enable":false,"nextRun":null,"history":[]}"#,
+                "enable":false,"history":[]}"#,
         )
         .unwrap();
         assert_eq!(task.kind.label(), "未提供");
         assert_eq!(task.group_label(), "未分组");
         assert!(matches!(task.timer(), Timer::Disabled));
+        task.enable = true;
+        assert!(matches!(task.timer(), Timer::Unavailable));
+    }
+
+    #[test]
+    fn orders_known_deadlines_by_utc_time_and_keeps_ties_in_saved_order() {
+        let make = |name: &str, enable: bool, next: Option<&str>| {
+            serde_json::from_value::<Task>(serde_json::json!({
+                "key":name,"name":name,"remark":"","spec":"@daily",
+                "enable":enable,"nextRun":next,"history":[]
+            }))
+            .unwrap()
+        };
+        let tasks = [
+            make("unarmed", true, None),
+            make("late", true, Some("2026-12-01T00:00:00.110Z")),
+            make("disabled", false, Some("2025-12-01T00:00:00Z")),
+            make("first tie", true, Some("2026-12-01T00:00:00.10Z")),
+            make("invalid", true, Some("2026-02-30T00:00:00Z")),
+            make("second tie", true, Some("2026-12-01T00:00:00.1+00:00")),
+        ];
+        let names = filter_sorted(
+            &tasks,
+            "",
+            |task| [task.name.as_str()],
+            |left, right| left.deadline_order().cmp(&right.deadline_order()),
+        )
+        .into_iter()
+        .map(|task| task.name.as_str())
+        .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "first tie",
+                "second tie",
+                "late",
+                "unarmed",
+                "disabled",
+                "invalid"
+            ]
+        );
     }
 
     #[test]
