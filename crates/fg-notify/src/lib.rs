@@ -643,6 +643,30 @@ impl Dispatcher {
         serde_json::json!({ "channels": channels, "total": state.pending.total() })
     }
 
+    /// Pending delivery counts and retry times for configured channels.
+    fn pending_summary(&self, configured: &[Channel]) -> serde_json::Value {
+        let state = self.lock();
+        let mut total = 0;
+        let channels: Vec<serde_json::Value> = configured
+            .iter()
+            .filter_map(|channel| {
+                let backlog = state.pending.channels.get(&channel.key)?;
+                let count = backlog.messages.len();
+                if count == 0 {
+                    return None;
+                }
+                total += count;
+                Some(serde_json::json!({
+                    "key": channel.key,
+                    "name": channel.name,
+                    "count": count,
+                    "nextAttempt": backlog.next_attempt.map(rfc3339),
+                }))
+            })
+            .collect();
+        serde_json::json!({ "channels": channels, "total": total })
+    }
+
     /// The number of queued messages.
     pub fn pending_total(&self) -> usize {
         self.lock().pending.total()

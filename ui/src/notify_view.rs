@@ -9,6 +9,7 @@ use crate::{
 };
 
 mod channels;
+mod pending;
 mod rule_preview;
 mod webhook_bearer;
 mod webhook_draft;
@@ -334,7 +335,7 @@ pub fn NotifyView(administrator: bool) -> impl IntoView {
             </section>
             <NotifyRules administrator preview_events/>
             <NotifyChannels administrator/>
-            {administrator.then(|| view! { <WebhookDraftView/> })}
+            {administrator.then(|| view! { <pending::PendingDeliveries/> <WebhookDraftView/> })}
         </section>
     }
 }

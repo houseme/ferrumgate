@@ -66,7 +66,7 @@ impl ChannelKind {
     }
 }
 
-fn display_label(value: String, maximum: usize, empty: &'static str) -> String {
+pub(super) fn display_label(value: String, maximum: usize, empty: &'static str) -> String {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         empty.into()

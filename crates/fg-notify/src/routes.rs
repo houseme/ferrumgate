@@ -46,6 +46,7 @@
 //! | GET | `/api/notify/event-types` | — | `[{"name","defaultLevel","titleKey"}]` (fg-core kinds) |
 //! | GET | `/api/notify/history` | optional `event`, `outcome`, `limit` (1–200) | `[{"at","event","channel","outcome","attempts","error"}]` with fixed failure text |
 //! | GET | `/api/notify/pending` | — | `{"channels":[{key,count,waitSeconds,nextAttempt,messages}],"total":N}` (read identities may view) |
+//! | GET | `/api/notify/pending?summary=true` | — | `{"channels":[{key,name,count,nextAttempt}],"total":N}` for configured channels |
 //! | DELETE | `/api/notify/pending` | — | `{"ok":true,"cleared":N}` |
 //! | GET | `/api/notify/settings` | — | normalized `Settings` (custom proxy masked) |
 //! | PUT | `/api/notify/settings` | `Settings` (masked custom proxy keeps the stored URL) | normalized `Settings` (custom proxy masked) |
@@ -70,7 +71,7 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, Query, rejection::PathRejection},
-    http::{Method, StatusCode, Uri},
+    http::{Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
@@ -267,7 +268,7 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
         )
         .route(
             "/api/notify/pending",
-            get(move || async move { pending_view(pending).await })
+            get(move |uri: Uri| pending_view(pending, uri))
                 .delete(move || async move { pending_clear_view(pending_clear).await }),
         )
         .route(
@@ -550,7 +551,7 @@ pub(crate) fn mount_admin(
             Method::GET,
             "/api/notify/pending",
             "List pending notification deliveries",
-            move || pending_view(pending),
+            move |uri: Uri| pending_view(pending, uri),
         )
         .route(
             Method::DELETE,
@@ -1864,9 +1865,37 @@ async fn history_view(state: Arc<RoutesState>, uri: Uri) -> Response {
     Json(records).into_response()
 }
 
-/// The pending queue view (titles only).
-async fn pending_view(state: Arc<RoutesState>) -> Response {
-    Json(state.dispatcher.pending_view()).into_response()
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingQuery {
+    #[serde(default)]
+    summary: bool,
+}
+
+/// The pending queue view, with an optional metadata-only projection.
+async fn pending_view(state: Arc<RoutesState>, uri: Uri) -> Response {
+    let invalid = || {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid pending notification query",
+        )
+        .into_response()
+    };
+    if uri.query().is_some_and(|query| query.len() > 64) {
+        return invalid();
+    }
+    let Ok(Query(query)) = Query::<PendingQuery>::try_from_uri(&uri) else {
+        return invalid();
+    };
+    if !query.summary {
+        return Json(state.dispatcher.pending_view()).into_response();
+    }
+    let config = state.config.read().await;
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(state.dispatcher.pending_summary(&config.channels)),
+    )
+        .into_response()
 }
 
 /// Drops every backlog entry.
@@ -2394,6 +2423,127 @@ mod tests {
         }
         assert_eq!(module.dispatcher.history(), before);
         assert!(store.load_raw(crate::CONFIG_NAME)?.is_none());
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_pending_summary_omits_messages_and_unconfigured_channels() -> anyhow::Result<()>
+    {
+        use std::time::{Duration, SystemTime};
+
+        use fg_admin::Principal;
+
+        const PATH: &str = "/api/notify/pending";
+        const SUMMARY: &str = "/api/notify/pending?summary=true";
+        let directory = tempfile::tempdir()?;
+        let store = fg_config::ConfigStore::open(directory.path())?;
+        let config = serde_json::from_value::<FileConfig>(json!({
+            "channels": [
+                {"key":"ops","name":"Operations","kind":"webhook",
+                 "config":{"url":"https://example.invalid/fixture","token":"private-credential"}},
+                {"key":"quiet","name":"Quiet","kind":"webhook",
+                 "config":{"url":"https://example.invalid/quiet"}}
+            ]
+        }))?;
+        store.save("notify", &config)?;
+        let module = crate::Module::configured(
+            store.clone(),
+            fg_core::events::EventBus::default(),
+            crate::Deps::default(),
+        )?
+        .expect("configured notify");
+        let before = {
+            let mut state = module.dispatcher.lock();
+            for key in ["ops", "unconfigured"] {
+                state.pending.push(
+                    key,
+                    crate::PendingMessage {
+                        event: "private-event".into(),
+                        title: "private-title".into(),
+                        body: "private-body".into(),
+                        ..crate::PendingMessage::default()
+                    },
+                );
+            }
+            state.pending.on_failure("ops", SystemTime::UNIX_EPOCH);
+            state.pending.clone()
+        };
+        let router = module
+            .mount_admin(ApiRouter::new(|headers| {
+                let scope = match headers.get("x-notify-test-id")?.to_str().ok()? {
+                    "reader" => "notify:read",
+                    "other" => "status:read",
+                    _ => return None,
+                };
+                Some(Principal::Token {
+                    scopes: vec![scope.into()],
+                })
+            }))
+            .finish()
+            .router;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+        for (identity, expected) in [
+            ("", StatusCode::UNAUTHORIZED),
+            ("other", StatusCode::FORBIDDEN),
+        ] {
+            assert_eq!(
+                send_request(addr, "GET", SUMMARY, identity, None).await.0,
+                expected
+            );
+        }
+        let (status, summary) = send_request(addr, "GET", SUMMARY, "reader", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            summary,
+            json!({
+                "channels": [{
+                    "key": "ops",
+                    "name": "Operations",
+                    "count": 1,
+                    "nextAttempt": rfc3339(SystemTime::UNIX_EPOCH + Duration::from_secs(60)),
+                }],
+                "total": 1
+            })
+        );
+
+        let (status, existing) = send_request(addr, "GET", PATH, "reader", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(existing["total"], 2);
+        assert_eq!(
+            existing["channels"][0]["messages"][0]["title"],
+            "private-title"
+        );
+        assert_eq!(
+            send_request(
+                addr,
+                "GET",
+                &format!("{PATH}?summary=false"),
+                "reader",
+                None
+            )
+            .await,
+            (StatusCode::OK, existing)
+        );
+        for query in [
+            "summary=invalid",
+            "summary=true&summary=false",
+            "other=true",
+            &format!("summary={}", "x".repeat(64)),
+        ] {
+            let path = format!("{PATH}?{query}");
+            assert_eq!(
+                send_request(addr, "GET", &path, "reader", None).await,
+                (
+                    StatusCode::BAD_REQUEST,
+                    json!({"error":"invalid pending notification query"})
+                )
+            );
+        }
+        assert_eq!(module.dispatcher.lock().pending, before);
         server.abort();
         Ok(())
     }
