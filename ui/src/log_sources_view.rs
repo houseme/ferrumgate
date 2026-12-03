@@ -18,6 +18,7 @@ const SOURCE_LABELS: [(&str, &str); 7] = [
     ("fg_core::settings", "全局设置"),
 ];
 const SOURCE_RECORD_LIMIT: usize = 25;
+const LOGS_HAS_MORE: &str = "x-ferrumgate-logs-has-more";
 
 struct ObservedSources {
     known: [bool; SOURCE_LABELS.len()],
@@ -56,6 +57,38 @@ struct SourceRecord {
     seq: Option<NonZeroU64>,
     time: String,
     level: SourceLevel,
+}
+
+struct SourcePage {
+    records: Vec<SourceRecord>,
+    has_more: Option<bool>,
+}
+
+impl SourcePage {
+    fn from_response(
+        records: Vec<SourceRecord>,
+        has_more: Option<&str>,
+        level: Option<SourceLevel>,
+        before: Option<NonZeroU64>,
+    ) -> Result<Self, Error> {
+        let has_more = match has_more {
+            Some("true") => Some(true),
+            Some("false") => Some(false),
+            None => None,
+            _ => return Err(Error::BadResponse),
+        };
+        Ok(Self {
+            records: validate_source_records(records, level, before)?,
+            has_more,
+        })
+    }
+
+    fn older_cursor(&self) -> Option<NonZeroU64> {
+        if self.has_more == Some(false) {
+            return None;
+        }
+        older_cursor(&self.records)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -308,8 +341,8 @@ fn validate_source_records(
 }
 
 fn finish_source_read(
-    snapshot: RwSignal<Option<Vec<SourceRecord>>>,
-    result: Result<Vec<SourceRecord>, Error>,
+    snapshot: RwSignal<Option<SourcePage>>,
+    result: Result<SourcePage, Error>,
 ) -> Result<(), Error> {
     match result {
         Ok(records) => {
@@ -346,16 +379,18 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
     let filter = RwSignal::new(SourceFilter::default());
     let applied = RwSignal::new(SourceFilter::default());
     let validation = RwSignal::new(None::<&'static str>);
-    let snapshot = RwSignal::new(None::<Vec<SourceRecord>>);
+    let snapshot = RwSignal::new(None::<SourcePage>);
     let records = Action::new_local(move |query: &SourceQuery| {
         let path = source_records_path(query.index, &query.filter, query.before);
         let before = query.before;
         let level = query.filter.level;
         async move {
             let result = match path {
-                Some(path) => api::get(&path)
-                    .await
-                    .and_then(|records| validate_source_records(records, level, before)),
+                Some(path) => api::get_with_header(&path, LOGS_HAS_MORE).await.and_then(
+                    |(records, has_more)| {
+                        SourcePage::from_response(records, has_more.as_deref(), level, before)
+                    },
+                ),
                 None => Err(Error::BadResponse),
             };
             batch(|| {
@@ -379,7 +414,8 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                 .with(|result| matches!(result, Some(Err(_))))
     });
     let current_filter = Memo::new(move |_| filter.with(|value| applied.with(|old| value == old)));
-    let before = Memo::new(move |_| snapshot.with(|page| page.as_deref().and_then(older_cursor)));
+    let before =
+        Memo::new(move |_| snapshot.with(|page| page.as_ref().and_then(SourcePage::older_cursor)));
     let open = move |index: usize| {
         if !administrator || busy.get_untracked() || !sources.value().with_untracked(|result| {
             matches!(result, Some(Ok(sources)) if sources.known.get(index) == Some(&true))
@@ -544,8 +580,8 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                             })
                         }}
                         {move || {
-                            snapshot.with(|records| records.as_ref().map(|records| {
-                                applied.with(|filter| source_record_table(records, filter, stale))
+                            snapshot.with(|page| page.as_ref().map(|page| {
+                                applied.with(|filter| source_record_table(page, filter, stale))
                             }))
                         }}
                         {move || {
@@ -607,25 +643,27 @@ fn source_table(
     .into_any()
 }
 
-fn source_record_table(
-    records: &[SourceRecord],
-    filter: &SourceFilter,
-    stale: Memo<bool>,
-) -> AnyView {
-    let rows = records.iter().rev().map(|record| {
+fn source_record_table(page: &SourcePage, filter: &SourceFilter, stale: Memo<bool>) -> AnyView {
+    let rows = page.records.iter().rev().map(|record| {
         let time = record.time.clone();
         let datetime = time.clone();
         view! { <tr><td><time datetime=datetime>{time}</time></td><td>{record.level.label()}</td></tr> }
     }).collect_view();
     let count = rows.len();
     let label = filter.label();
+    let at_end = page.has_more == Some(false);
     let summary = move || {
         let read = if stale.get() {
             "上次读取"
         } else {
             "本次读取"
         };
-        format!("{read}（{label}）{count} 条。")
+        let end = if at_end && !stale.get() {
+            "已到此条件下的保留记录边界。"
+        } else {
+            ""
+        };
+        format!("{read}（{label}）{count} 条，单次最多 {SOURCE_RECORD_LIMIT} 条。{end}")
     };
     view! {
         <p class="help" role="status">
@@ -806,28 +844,33 @@ mod tests {
 
     #[test]
     fn repeated_reads_keep_a_valid_snapshot_only_on_transient_errors() {
-        let sample = |time: &str| {
-            vec![SourceRecord {
-                seq: None,
+        let sample = |time: &str, has_more| SourcePage {
+            records: vec![SourceRecord {
+                seq: NonZeroU64::new(12),
                 time: time.into(),
                 level: SourceLevel::Warn,
-            }]
+            }],
+            has_more,
         };
         Owner::new().with(|| {
-            let snapshot = RwSignal::new(Some(sample("2026-12-01T12:34:51Z")));
+            let snapshot = RwSignal::new(Some(sample("2026-12-01T12:34:51Z", Some(true))));
             for error in [Error::Connection, Error::Http(429), Error::Http(503)] {
                 assert!(finish_source_read(snapshot, Err(error)).is_err());
-                assert!(snapshot.with_untracked(|records| {
-                    records
-                        .as_ref()
-                        .is_some_and(|records| records[0].time == "2026-12-01T12:34:51Z")
+                assert!(snapshot.with_untracked(|page| {
+                    page.as_ref().is_some_and(|page| {
+                        page.records[0].time == "2026-12-01T12:34:51Z"
+                            && page.has_more == Some(true)
+                    })
                 }));
             }
-            assert!(finish_source_read(snapshot, Ok(sample("2026-12-01T12:34:52Z"))).is_ok());
-            assert!(snapshot.with_untracked(|records| {
-                records
-                    .as_ref()
-                    .is_some_and(|records| records[0].time == "2026-12-01T12:34:52Z")
+            assert!(
+                finish_source_read(snapshot, Ok(sample("2026-12-01T12:34:52Z", Some(false))))
+                    .is_ok()
+            );
+            assert!(snapshot.with_untracked(|page| {
+                page.as_ref().is_some_and(|page| {
+                    page.records[0].time == "2026-12-01T12:34:52Z" && page.has_more == Some(false)
+                })
             }));
             for error in [
                 Error::Http(401),
@@ -835,11 +878,29 @@ mod tests {
                 Error::Http(404),
                 Error::BadResponse,
             ] {
-                snapshot.set(Some(sample("2026-12-01T12:34:51Z")));
+                snapshot.set(Some(sample("2026-12-01T12:34:51Z", Some(true))));
                 assert!(finish_source_read(snapshot, Err(error)).is_err());
                 assert!(snapshot.with_untracked(Option::is_none));
             }
         });
+    }
+
+    #[test]
+    fn confirmed_retention_boundary_stops_paging_and_missing_header_keeps_legacy_cursor() {
+        let records = || {
+            serde_json::from_str(r#"[{"seq":4,"time":"2026-12-01T00:00:00Z","level":"warn"}]"#)
+                .unwrap()
+        };
+        for flag in [Some("true"), None] {
+            let page = SourcePage::from_response(records(), flag, None, None).unwrap();
+            assert_eq!(page.older_cursor(), NonZeroU64::new(4));
+        }
+        let last = SourcePage::from_response(records(), Some("false"), None, None).unwrap();
+        assert!(last.older_cursor().is_none());
+        assert_eq!(last.records.len(), 1);
+        for invalid in ["", "unknown", "FALSE", "true, false"] {
+            assert!(SourcePage::from_response(records(), Some(invalid), None, None).is_err());
+        }
     }
 
     #[test]

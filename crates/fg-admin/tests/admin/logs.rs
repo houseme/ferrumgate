@@ -19,6 +19,7 @@ fn log_principal(headers: &HeaderMap) -> Option<Principal> {
 #[tokio::test]
 async fn exact_log_level_selects_the_retained_source_before_the_limit() -> Result<()> {
     const PATH: &str = "/api/logs";
+    const HAS_MORE: &str = "x-ferrumgate-logs-has-more";
     const VIEWER: [(&str, &str); 1] = [("x-test-id", "viewer")];
     let dir = tempfile::tempdir()?;
     let persisted = [
@@ -49,9 +50,10 @@ async fn exact_log_level_selects_the_retained_source_before_the_limit() -> Resul
     let admin = ApiRouter::new(log_principal)
         .with_logs(logs.handle())
         .finish();
-    let parameters = admin.document()["paths"][PATH]["get"]["parameters"]
-        .as_array()
-        .unwrap();
+    let document = admin.document();
+    let operation = &document["paths"][PATH]["get"];
+    assert!(operation["responses"]["200"]["headers"][HAS_MORE].is_object());
+    let parameters = operation["parameters"].as_array().unwrap();
     assert!(parameters.iter().any(|param| param["name"] == "exactLevel"
         && param["in"] == "query"
         && param["required"] == false));
@@ -66,23 +68,37 @@ async fn exact_log_level_selects_the_retained_source_before_the_limit() -> Resul
             expected
         );
     }
-    let (status, _, rows) = server.call("GET", &query, &VIEWER, Body::empty()).await?;
+    let (status, headers, rows) = server.call("GET", &query, &VIEWER, Body::empty()).await?;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[HAS_MORE], "false");
     assert_eq!(rows.as_array().unwrap().len(), 1);
     assert_eq!(rows[0]["seq"], 1);
     assert_eq!(rows[0]["level"], "warn");
     assert_eq!(rows[0]["fields"]["token"], SECRET_MASK);
 
-    let (status, _, minimum) = server
+    let query_minimum = format!("{PATH}?source=auth-fixture&level=warn&limit=1");
+    let (status, headers, minimum) = server
+        .call("GET", &query_minimum, &VIEWER, Body::empty())
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[HAS_MORE], "true");
+    assert_eq!(minimum[0]["seq"], 4);
+    let (status, headers, previous) = server
         .call(
             "GET",
-            &format!("{PATH}?source=auth-fixture&level=warn&limit=1"),
+            &format!("{query_minimum}&before=4"),
             &VIEWER,
             Body::empty(),
         )
         .await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(minimum[0]["seq"], 4);
+    assert_eq!(headers[HAS_MORE], "false");
+    assert_eq!(previous, rows);
+    let (status, headers, _) = server
+        .call("GET", &format!("{PATH}?limit=0"), &ROOT, Body::empty())
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key(HAS_MORE));
     let (status, _, intersection) = server
         .call(
             "GET",
@@ -108,7 +124,7 @@ async fn exact_log_level_selects_the_retained_source_before_the_limit() -> Resul
             StatusCode::BAD_REQUEST,
         );
     }
-    let (status, _, exported) = server
+    let (status, headers, exported) = server
         .call_raw(
             "GET",
             &format!("{PATH}/export?source=auth-fixture&exactLevel=warn"),
@@ -117,6 +133,7 @@ async fn exact_log_level_selects_the_retained_source_before_the_limit() -> Resul
         )
         .await?;
     assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key(HAS_MORE));
     let exported: Value = serde_json::from_slice(&exported)?;
     assert_eq!(exported, rows[0]);
     logs.shutdown(Duration::from_secs(3))?;

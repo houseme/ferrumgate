@@ -8,7 +8,7 @@ use axum::{
     Json,
     body::{Body, Bytes},
     extract::{Extension, Query, rejection::QueryRejection},
-    http::{Method, StatusCode, header},
+    http::{HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use fg_logging::{Entry, Export, Filter, Format, Level, LogHandle, Module};
@@ -28,6 +28,7 @@ use crate::{
 
 const NDJSON: &str = "application/x-ndjson";
 const CSV: &str = "text/csv";
+const LOGS_HAS_MORE: &str = "x-ferrumgate-logs-has-more";
 const BUSY: ApiError = ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "log workers are busy");
 const INVALID: ApiError = ApiError::new(StatusCode::BAD_REQUEST, "invalid log query");
 const FAILED: ApiError = ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "log operation failed");
@@ -59,7 +60,11 @@ impl ApiRouter {
                     "List retained log entries",
                     RouteModels::default()
                         .query::<LogQuery>()
-                        .response::<Vec<Entry>>(),
+                        .response::<Vec<Entry>>()
+                        .response_header(
+                            LOGS_HAS_MORE,
+                            "Whether more retained records match before the returned page (true or false, for positive limits)",
+                        ),
                     move |Extension(ReadOnly(restricted)),
                           query: Result<Query<LogQuery>, QueryRejection>| async move {
                         let Query(query) = query.map_err(|_| INVALID)?;
@@ -80,7 +85,18 @@ impl ApiRouter {
                                 },
                                 || worker.is_closed(),
                             )?;
-                            Ok(Json(page.entries).into_response())
+                            let mut response = Json(page.entries).into_response();
+                            if query.limit > 0 {
+                                response.headers_mut().insert(
+                                    LOGS_HAS_MORE,
+                                    HeaderValue::from_static(if page.has_more {
+                                        "true"
+                                    } else {
+                                        "false"
+                                    }),
+                                );
+                            }
+                            Ok(response)
                         })
                         .await
                     },
