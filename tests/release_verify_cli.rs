@@ -3,6 +3,87 @@ use std::{fs, io::Cursor, path::Path, process::Command};
 use anyhow::Result;
 use fg_release_sig::{KeyId, SecretKey, sha256_reader};
 
+#[cfg(unix)]
+#[test]
+#[ignore = "requires the Linux and Windows outputs of the native release packaging job"]
+fn packaged_linux_and_windows_releases_support_signed_layout_inspection() -> Result<()> {
+    use std::{env, fmt::Write as _, path::PathBuf};
+
+    use anyhow::Context as _;
+
+    let dist = PathBuf::from(
+        env::var_os("FGATE_TEST_RELEASE_DIST").context("FGATE_TEST_RELEASE_DIST must be set")?,
+    );
+    let version = env::var("RELEASE_VERSION").context("RELEASE_VERSION must be set")?;
+    let scratch = tempfile::tempdir()?;
+    let checksums = scratch.path().join("checksums.txt");
+    let signature = scratch.path().join(fg_release_sig::SIGNATURE_FILE);
+    let public = scratch.path().join("trusted.pub");
+    let key = SecretKey::from_seed(KeyId([76; 8]), [21; 32]);
+    fs::write(&public, key.public_key().to_pub_file("release fixture"))?;
+
+    let mut manifest = String::new();
+    let mut cases = Vec::new();
+    for (os, executable, format) in [("linux", "fgate", "elf"), ("windows", "fgate.exe", "pe")] {
+        let name = format!("fgate_{version}_{os}_amd64.tar.gz");
+        fg_release_sig::artifact_name_key(&name)?;
+        let archive = dist.join("artifacts").join(&name);
+        let digest = sha256_reader(
+            fs::File::open(&archive).with_context(|| format!("open packaged {name}"))?,
+        )?;
+        let binary_bytes = fs::metadata(
+            dist.join("bin")
+                .join(format!("{os}-amd64"))
+                .join(executable),
+        )?
+        .len();
+        writeln!(manifest, "{digest}  {name}")?;
+        cases.push((name, archive, format, binary_bytes));
+    }
+    fs::write(&checksums, &manifest)?;
+    fs::write(
+        &signature,
+        key.sign(
+            manifest.as_bytes(),
+            "fixture signature",
+            "native package layout",
+        )?,
+    )?;
+
+    for (name, archive, format, binary_bytes) in cases {
+        let output = Command::new(env!("CARGO_BIN_EXE_fgate"))
+            .arg("verify-release")
+            .arg(archive)
+            .arg("--inspect-layout")
+            .arg("--checksums")
+            .arg(&checksums)
+            .arg("--signature")
+            .arg(&signature)
+            .arg("--public-key")
+            .arg(&public)
+            .output()?;
+        assert!(output.status.success(), "{name}: {output:?}");
+        let stdout = std::str::from_utf8(&output.stdout)?;
+        let report = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("Layout "))
+            .with_context(|| format!("missing layout report for {name}"))?;
+        let report: serde_json::Value = serde_json::from_str(report)?;
+        assert_eq!(report["binaryBytes"], binary_bytes, "{name}");
+        assert_eq!(report["binaryFormat"], format, "{name}");
+        assert_eq!(report["binaryArchitecture"], "amd64", "{name}");
+        // Both archives have the executable, LICENSE and README. The Linux
+        // archive may also carry the validated management UI.
+        assert!(
+            report["memberCount"]
+                .as_u64()
+                .is_some_and(|count| count >= 3),
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn inspects_only_a_digest_verified_release_archive() -> Result<()> {
     // Gzipped USTAR fixtures containing README.md and a root executable header.
