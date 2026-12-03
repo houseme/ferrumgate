@@ -8,6 +8,16 @@ use crate::api;
 const MAX_RENDERED_PROCESSES: usize = 64;
 // Matches fg-perf's short ring.
 const MAX_HISTORY_POINTS: usize = 12;
+const PROCESS_SCOPES: [(&str, &str); 8] = [
+    ("", "全部模块"),
+    ("cloudflared", "Cloudflare Tunnel"),
+    ("easytier", "EasyTier"),
+    ("filebrowser", "File Browser"),
+    ("frp", "FRP"),
+    ("netbird", "NetBird"),
+    ("smb", "SMB"),
+    ("tailscale", "Tailscale"),
+];
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -114,6 +124,19 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    fn for_scope(response: Response, scope: &str) -> Result<Self, api::Error> {
+        if !scope.is_empty()
+            && response.processes.iter().any(|row| {
+                !row.module
+                    .split_once(':')
+                    .is_some_and(|(module, instance)| module == scope && !instance.is_empty())
+            })
+        {
+            return Err(api::Error::BadResponse);
+        }
+        Ok(Self::new(response))
+    }
+
     fn new(mut response: Response) -> Self {
         response.processes.retain_mut(|row| {
             let Some((module, _instance)) = row.module.split_once(':') else {
@@ -140,14 +163,29 @@ impl Snapshot {
 enum LoadState {
     Closed,
     Loading(u64),
-    Loaded(Snapshot),
+    Loaded(Snapshot, &'static str),
     Failed(&'static str),
 }
 
-fn fetch_snapshot(state: RwSignal<LoadState>, request: u64) {
+fn select_scope(value: &str) -> Option<&'static str> {
+    PROCESS_SCOPES
+        .iter()
+        .find_map(|(scope, _)| (*scope == value).then_some(*scope))
+}
+
+fn process_path(scope: &str) -> String {
+    if scope.is_empty() {
+        "api/perf/processes".to_owned()
+    } else {
+        format!("api/perf/processes?scope={scope}")
+    }
+}
+
+fn fetch_snapshot(state: RwSignal<LoadState>, request: u64, scope: &'static str) {
     spawn_local(async move {
-        let next = match api::get::<Response>("api/perf/processes").await {
-            Ok(response) => LoadState::Loaded(Snapshot::new(response)),
+        let response = api::get::<Response>(&process_path(scope)).await;
+        let next = match response.and_then(|response| Snapshot::for_scope(response, scope)) {
+            Ok(snapshot) => LoadState::Loaded(snapshot, scope),
             Err(error) => LoadState::Failed(perf_notice(error)),
         };
         // Closing, reopening or navigating away can supersede this request.
@@ -164,11 +202,12 @@ fn fetch_snapshot(state: RwSignal<LoadState>, request: u64) {
 pub(super) fn ProcView() -> impl IntoView {
     let state = RwSignal::new(LoadState::Closed);
     let sequence = StoredValue::new(0_u64);
+    let scope = RwSignal::new("");
     let start = move || {
         let request = sequence.get_value().wrapping_add(1);
         sequence.set_value(request);
         state.set(LoadState::Loading(request));
-        fetch_snapshot(state, request);
+        fetch_snapshot(state, request, scope.get_untracked());
     };
     let open = move || state.with(|value| !matches!(value, LoadState::Closed));
     let busy = move || state.with(|value| matches!(value, LoadState::Loading(_)));
@@ -182,15 +221,33 @@ pub(super) fn ProcView() -> impl IntoView {
                         start();
                     } else {
                         state.set(LoadState::Closed);
+                        scope.set("");
                     }
                 }>{move || if open() { "收起托管进程" } else { "查看托管进程" }}</button>
             <div id="performance-processes" class="configuration-panel" hidden=move || !open()>
                 <section class="module-panel" aria-labelledby="perf-processes-heading">
                     <h2 id="perf-processes-heading">"托管进程"</h2>
                     <div class="list-toolbar">
+                        <label for="perf-process-scope">"模块"</label>
+                        <select id="perf-process-scope" disabled=busy prop:value=move || scope.get()
+                            on:change=move |event| {
+                                if !open() || busy() {
+                                    return;
+                                }
+                                if let Some(next) = select_scope(&event_target_value(&event))
+                                    && next != scope.get_untracked()
+                                {
+                                    scope.set(next);
+                                    start();
+                                }
+                            }>
+                            {PROCESS_SCOPES.into_iter().map(|(value, label)| view! {
+                                <option value=value>{label}</option>
+                            }).collect_view()}
+                        </select>
                         <button type="button" class="quiet" disabled=busy
                             on:click=move |_| {
-                                if state.with_untracked(|value| matches!(value, LoadState::Loaded(_) | LoadState::Failed(_))) {
+                                if state.with_untracked(|value| matches!(value, LoadState::Loaded(..) | LoadState::Failed(_))) {
                                     start();
                                 }
                             }>"刷新进程"</button>
@@ -203,7 +260,7 @@ pub(super) fn ProcView() -> impl IntoView {
                         LoadState::Failed(notice) => view! {
                             <p class="list-empty" role="status">{*notice}</p>
                         }.into_any(),
-                        LoadState::Loaded(snapshot) => render_snapshot(snapshot).into_any(),
+                        LoadState::Loaded(snapshot, scope) => render_snapshot(snapshot, scope).into_any(),
                     })}
                 </section>
             </div>
@@ -269,7 +326,7 @@ fn render_history(points: &[ProcessPoint], name: &str) -> AnyView {
     .into_any()
 }
 
-fn render_snapshot(snapshot: &Snapshot) -> impl IntoView + use<> {
+fn render_snapshot(snapshot: &Snapshot, scope: &str) -> impl IntoView + use<> {
     let sampled_at = snapshot.sampled_at.clone();
     let age = snapshot.sample_age_ms.map(format_sample_age);
     let metadata = (sampled_at.is_some() || age.is_some()).then(|| {
@@ -328,7 +385,11 @@ fn render_snapshot(snapshot: &Snapshot) -> impl IntoView + use<> {
         {if empty {
             view! {
                 <p class="list-empty" role="status">
-                    "暂无托管进程记录。若已启动托管程序，请等待下一次采样后刷新。"
+                    {if scope.is_empty() {
+                        "暂无托管进程记录。若已启动托管程序，请等待下一次采样后刷新。"
+                    } else {
+                        "该模块暂无托管进程记录。若已启动托管程序，请等待下一次采样后刷新。"
+                    }}
                 </p>
             }.into_any()
         } else {
@@ -352,6 +413,62 @@ fn render_snapshot(snapshot: &Snapshot) -> impl IntoView + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scope_selector_only_builds_the_supported_queries() {
+        for (value, _) in PROCESS_SCOPES {
+            let selected = select_scope(value).unwrap();
+            let expected = if value.is_empty() {
+                "api/perf/processes".to_owned()
+            } else {
+                format!("api/perf/processes?scope={value}")
+            };
+            assert_eq!(process_path(selected), expected);
+        }
+        for invalid in [
+            "frp:private",
+            "frp&scope=smb",
+            "%66rp",
+            " frp",
+            "FRP",
+            "new-module",
+        ] {
+            assert!(select_scope(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn scoped_snapshots_fail_closed_on_foreign_or_unverifiable_rows() {
+        let response = |keys: &[&str]| {
+            let rows: Vec<_> = keys
+                .iter()
+                .map(|key| {
+                    serde_json::json!({
+                        "key": key, "name": "frpc", "gone": false,
+                        "history": [{"at": "2026-12-02T23:01:05Z", "cpu": 0.0, "rss": 1024}]
+                    })
+                })
+                .collect();
+            serde_json::from_value(serde_json::json!({ "processes": rows })).unwrap()
+        };
+        let snapshot = Snapshot::for_scope(response(&["frp:client:private"]), "frp").unwrap();
+        assert_eq!(snapshot.processes[0].module, "frp");
+        assert_eq!(snapshot.processes[0].history.len(), 1);
+        assert!(
+            Snapshot::for_scope(response(&[]), "frp")
+                .unwrap()
+                .processes
+                .is_empty()
+        );
+        for foreign in ["netbird:private", "frp-other:private", "frp", "frp:"] {
+            assert!(matches!(
+                Snapshot::for_scope(response(&["frp:client", foreign]), "frp"),
+                Err(api::Error::BadResponse)
+            ));
+        }
+        let snapshot = Snapshot::for_scope(response(&["frp:client", "netbird:node"]), "").unwrap();
+        assert_eq!(snapshot.processes.len(), 2);
+    }
 
     #[test]
     fn snapshot_keeps_only_safe_labels_and_bounds_rows() {
