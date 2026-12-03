@@ -202,6 +202,19 @@ struct Stats {
     pids: u64,
 }
 
+impl Stats {
+    fn checked(self) -> Result<Self, Error> {
+        if [self.cpu_percent, self.mem_percent]
+            .into_iter()
+            .all(|value| value.is_finite() && value >= 0.0)
+        {
+            Ok(self)
+        } else {
+            Err(Error::BadResponse)
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ContainerProcess {
@@ -643,7 +656,10 @@ fn load_container_selection(
                         }
                     })
             }
-            ContainerRead::Stats => api::get(&path).await.map(ContainerSnapshot::Stats),
+            ContainerRead::Stats => api::get::<Stats>(&path)
+                .await
+                .and_then(Stats::checked)
+                .map(ContainerSnapshot::Stats),
             ContainerRead::Processes => api::get(&path).await.and_then(process_snapshot),
         };
         batch(|| {

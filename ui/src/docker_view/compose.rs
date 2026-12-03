@@ -5,8 +5,8 @@ use serde::Deserialize;
 use wasm_bindgen_futures::spawn_local;
 
 use super::{
-    InventoryRead, Load, container_state_label, finish_inventory_read, inventory_status, notice,
-    read_image_digest, valid_container_id,
+    ContainerRead, InventoryRead, Load, Stats, container_state_label, finish_inventory_read,
+    inventory_status, notice, read_image_digest, stats_view, valid_container_id,
 };
 use crate::{
     api::{self, Error},
@@ -16,6 +16,7 @@ use crate::{
 const PROJECTS_PATH: &str = "api/docker/compose/projects";
 const PROJECTS_NOT_FOUND: &str = "此实例未提供 Compose 项目清单接口。";
 const SERVICES_NOT_FOUND: &str = "Compose 项目不存在，或服务快照接口不可用。";
+const STATS_NOT_FOUND: &str = "容器或统计接口不存在。";
 // The Engine inventory endpoints accept at most this many input containers.
 const MAX_CONTAINERS: usize = 1_000;
 
@@ -88,6 +89,36 @@ struct Container {
 struct Selection {
     name: String,
     snapshot: Load<Vec<Service>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ReplicaTarget {
+    project: String,
+    service: String,
+    id: String,
+}
+
+struct ReplicaStats {
+    target: ReplicaTarget,
+    snapshot: Load<Stats>,
+}
+
+impl Selection {
+    fn stats_path(&self, target: &ReplicaTarget) -> Option<String> {
+        let Load::Ready(services) = &self.snapshot else {
+            return None;
+        };
+        if self.name != target.project
+            || target.id.len() != 64
+            || !services.iter().any(|service| {
+                service.name == target.service
+                    && service.containers.iter().any(|row| row.id == target.id)
+            })
+        {
+            return None;
+        }
+        ContainerRead::Stats.path(&target.id)
+    }
 }
 
 fn valid_project_name(name: &str) -> bool {
@@ -190,6 +221,7 @@ pub(super) fn ComposeInventory() -> impl IntoView {
     let projects = RwSignal::new(None::<Vec<Project>>);
     let read = RwSignal::new(InventoryRead::Idle);
     let selected = RwSignal::new(None::<Selection>);
+    let replica = RwSignal::new(None::<ReplicaStats>);
     let busy = RwSignal::new(false);
     let project_page = Pager::new("gately.pageSize.composeProjects");
     let service_page = Pager::new("gately.pageSize.composeServices");
@@ -209,6 +241,7 @@ pub(super) fn ComposeInventory() -> impl IntoView {
         batch(|| {
             busy.set(true);
             service_page.reset();
+            replica.set(None);
             selected.set(Some(Selection {
                 name: name.clone(),
                 snapshot: Load::Pending,
@@ -239,6 +272,48 @@ pub(super) fn ComposeInventory() -> impl IntoView {
             });
         });
     });
+    let load_replica = Callback::new(move |target: ReplicaTarget| {
+        if !can_select.get_untracked() {
+            return;
+        }
+        let Some(path) =
+            selected.with_untracked(|selection| selection.as_ref()?.stats_path(&target))
+        else {
+            return;
+        };
+        batch(|| {
+            busy.set(true);
+            replica.set(Some(ReplicaStats {
+                target: target.clone(),
+                snapshot: Load::Pending,
+            }));
+        });
+        spawn_local(async move {
+            let result = api::get::<Stats>(&path).await.and_then(Stats::checked);
+            batch(|| {
+                match result {
+                    Err(error @ Error::Http(401 | 403)) => {
+                        let _ = selected.try_set(None);
+                        let _ = replica.try_set(None);
+                        finish_inventory_read(projects, read, Err(error), PROJECTS_NOT_FOUND);
+                    }
+                    result => {
+                        let _ = replica.try_update(|reading| {
+                            if let Some(reading) = reading
+                                && reading.target == target
+                            {
+                                reading.snapshot = match result {
+                                    Ok(stats) => Load::Ready(stats),
+                                    Err(error) => Load::Failed(notice(error, STATS_NOT_FOUND)),
+                                };
+                            }
+                        });
+                    }
+                }
+                let _ = busy.try_set(false);
+            });
+        });
+    });
 
     view! {
         <section class="module-panel configuration-panel" aria-labelledby="docker-compose-heading">
@@ -253,6 +328,7 @@ pub(super) fn ComposeInventory() -> impl IntoView {
                         batch(|| {
                             read.set(InventoryRead::Pending);
                             selected.set(None);
+                            replica.set(None);
                             project_page.reset();
                         });
                         spawn_local(async move {
@@ -275,7 +351,7 @@ pub(super) fn ComposeInventory() -> impl IntoView {
                 let content = match &item.snapshot {
                     Load::Pending => view! { <p role="status">"正在读取 Compose 服务…"</p> }.into_any(),
                     Load::Failed(reason) => view! { <p role="status">{*reason}</p> }.into_any(),
-                    Load::Ready(rows) => service_table(rows, service_page),
+                    Load::Ready(rows) => service_table(rows, service_page, &name, load_replica, can_select),
                 };
                 view! {
                     <section class="perf-card-body" aria-labelledby="docker-compose-services-heading">
@@ -284,7 +360,33 @@ pub(super) fn ComposeInventory() -> impl IntoView {
                             <button type="button" class="quiet" disabled=move || !can_select.get()
                                 on:click=move |_| select.run(name.clone())>"刷新服务"</button>
                             <button type="button" class="quiet"
-                                on:click=move |_| selected.set(None)>"关闭服务清单"</button>
+                                on:click=move |_| batch(|| {
+                                    selected.set(None);
+                                    replica.set(None);
+                                })>"关闭服务清单"</button>
+                        </div>
+                        {content}
+                    </section>
+                }
+            }))}
+            {move || replica.with(|reading| reading.as_ref().map(|reading| {
+                let target = reading.target.clone();
+                let heading = format!("Compose 副本统计 · {} / {}", target.project, target.service);
+                let id = target.id.clone();
+                let content = match &reading.snapshot {
+                    Load::Pending => view! { <p role="status">"正在读取副本统计…"</p> }.into_any(),
+                    Load::Failed(reason) => view! { <p role="status">{*reason}</p> }.into_any(),
+                    Load::Ready(stats) => stats_view(stats).into_any(),
+                };
+                view! {
+                    <section class="perf-card-body" aria-labelledby="docker-compose-replica-heading">
+                        <h3 id="docker-compose-replica-heading">{heading}</h3>
+                        <p><code style="overflow-wrap:anywhere">{id}</code></p>
+                        <div class="list-toolbar">
+                            <button type="button" class="quiet" disabled=move || !can_select.get()
+                                on:click=move |_| load_replica.run(target.clone())>"刷新副本统计"</button>
+                            <button type="button" class="quiet"
+                                on:click=move |_| replica.set(None)>"关闭副本统计"</button>
                         </div>
                         {content}
                     </section>
@@ -340,7 +442,13 @@ fn project_table(
     .into_any()
 }
 
-fn service_table(rows: &[Service], pager: Pager) -> AnyView {
+fn service_table(
+    rows: &[Service],
+    pager: Pager,
+    project: &str,
+    load_replica: Callback<ReplicaTarget>,
+    can_select: Memo<bool>,
+) -> AnyView {
     if rows.is_empty() {
         return view! { <p class="list-empty" role="status">"该项目暂无可显示的服务。"</p> }
             .into_any();
@@ -369,6 +477,12 @@ fn service_table(rows: &[Service], pager: Pager) -> AnyView {
                 .iter()
                 .map(|container| {
                     let id = container.id.clone();
+                    let label = format!("读取副本统计 · {id}");
+                    let target = ReplicaTarget {
+                        project: project.to_owned(),
+                        service: service.name.clone(),
+                        id: id.clone(),
+                    };
                     let state = container_state_label(&container.state);
                     let image = container.image_id.clone();
                     view! {
@@ -380,6 +494,9 @@ fn service_table(rows: &[Service], pager: Pager) -> AnyView {
                                 }.into_any(),
                                 None => "镜像 ID 未报告".into_any(),
                             }}</div>
+                            <button type="button" class="quiet" aria-label=label
+                                disabled=move || !can_select.get()
+                                on:click=move |_| load_replica.run(target.clone())>"读取统计"</button>
                         </li>
                     }
                 })
@@ -472,6 +589,67 @@ mod tests {
         repeated["name"] = json!("db");
         repeated["containers"][0]["id"] = json!(id.to_ascii_uppercase());
         assert!(read(json!([service, repeated])).is_err());
+    }
+
+    #[test]
+    fn replica_stats_require_a_full_id_from_the_current_project_and_service() {
+        let id = "abcdef0123456789".repeat(4);
+        let rows = serde_json::from_value(json!([{
+            "name":"web","status":"running","containerCount":1,"runningContainers":1,
+            "containers":[{"id":id,"state":"running"}]
+        }]))
+        .unwrap();
+        let mut selection = Selection {
+            name: "alpha".into(),
+            snapshot: Load::Ready(service_snapshot(rows).unwrap()),
+        };
+        let target = ReplicaTarget {
+            project: "alpha".into(),
+            service: "web".into(),
+            id: id.clone(),
+        };
+        assert_eq!(
+            selection.stats_path(&target),
+            Some(format!("api/docker/containers/{id}/stats"))
+        );
+        for target in [
+            ReplicaTarget {
+                project: "other".into(),
+                ..target.clone()
+            },
+            ReplicaTarget {
+                service: "db".into(),
+                ..target.clone()
+            },
+            ReplicaTarget {
+                id: id[..12].into(),
+                ..target.clone()
+            },
+            ReplicaTarget {
+                id: "1".repeat(64),
+                ..target.clone()
+            },
+        ] {
+            assert!(selection.stats_path(&target).is_none());
+        }
+        selection.snapshot = Load::Pending;
+        assert!(selection.stats_path(&target).is_none());
+    }
+
+    #[test]
+    fn replica_stats_accept_normalized_counters_but_not_negative_percentages() {
+        let mut response = json!({
+            "cpuPercent":300.0,"memUsage":100,"memLimit":50,"memPercent":200.0,
+            "netRxBytes":1,"netTxBytes":2,"blkReadBytes":3,"blkWriteBytes":4,"pids":0
+        });
+        let read = |value| {
+            serde_json::from_value::<Stats>(value)
+                .map_err(|_| Error::BadResponse)
+                .and_then(Stats::checked)
+        };
+        assert!(read(response.clone()).is_ok());
+        response["memPercent"] = json!(-1.0);
+        assert!(read(response).is_err());
     }
 
     #[test]
