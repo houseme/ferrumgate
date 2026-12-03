@@ -331,6 +331,10 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         assert_eq!(operation["x-required-scope"], "!denied", "{path}");
         assert_eq!(operation["x-upload-max-bytes"], 1024, "{path}");
     }
+    let file_stat = &spec["paths"]["/api/storage/mounts/{key}/webdav-file-stat"]["post"]["requestBody"]
+        ["content"]["application/json"]["schema"];
+    assert_eq!(file_stat["required"], serde_json::json!(["name"]));
+    assert!(file_stat["properties"]["parent"].is_object());
     for path in [
         "/api/docker/security/container-start/{id}",
         "/api/docker/security/container-stop/{id}",

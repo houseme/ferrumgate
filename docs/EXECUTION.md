@@ -5999,3 +5999,26 @@ Chrome 的审计回环在 2xx 和 5xx 混合数据中筛出 20 条 5xx，按 15 
 Web 拓扑的 Chrome 回环将两个实际回环请求的 HTTP 200 和 404 分别归到对应站点。管理台同时显示四组计数，监听器和实例合计均为 1 / 0 / 1 / 0。
 
 macOS arm64、Rust stable 1.100.1 的锁定离线全量通过 3,379 项，35 项默认忽略。工作区全目标严格 Clippy、20 项 Pebble 回环、Actionlint、格式和差异检查通过。依赖许可、来源和禁用项检查通过。
+
+### 2026-12-03 第十八轮并行模块实现与验收
+
+本轮从远程 `main` 的 `a4595e4` 推进。第十七轮最终 CI 的 Windows SCM、Linux 全量、管理台、隔离特性、静态检查和七个构建变体均通过。供应链仅因 `RUSTSEC-2023-0071` 失败。[第十七轮最终 CI](https://github.com/houseme/ferrumgate/actions/runs/47031672504)
+
+按用户授权在 `deny.toml` 添加单条 `RUSTSEC-2023-0071` 例外，`.cargo/audit.toml` 同步该项供独立的 `cargo-audit` 作业读取。两种本机扫描均通过，锁定的 `openidconnect 4.1.0` 与其 `rsa 0.9` 依赖仍需上游升级。该客户端在 FerrumGate 中用于校验提供方签发的 ID 令牌。[RustSec 公告](https://rustsec.org/advisories/RUSTSEC-2023-0071.html) · [上游依赖](https://raw.githubusercontent.com/ramosbugs/openidconnect-rs/4.1.0/Cargo.toml)
+
+- WP-45 EasyTier 托管启动可选用 `settings.programSha256`。监督器复用现有可信路径和私有校验副本，恢复时继续使用该副本。状态只提供两项校验布尔值，正常退出会清理副本。32 项模块与 2 项实际最小 CLI 回环通过，包含错误摘要、源文件替换与旧配置。
+- WP-45 与 WP-84 组网站点对 NetBird、Tailscale 和 EasyTier 使用统一的程序校验视图。运行状态、非零 PID 和两项标记一致时才显示校验成功，缺失或矛盾状态显示未知。4 项宿主测试和 Wasm 严格检查通过。
+- WP-60 与 WP-84 Compose 服务读取可显示每个副本已报告的镜像 SHA-256 ID，以及已识别种数和缺失副本数。缺失和非法摘要从回执省略。2 项真实 CLI 和 4 项宿主测试通过。
+- WP-67 可信 WebDAV 元数据入口增加可选 `parent`，在固定 HTTPS 根下一层目录内读取普通文件的大小和 UTC 修改时间。根请求和响应保持兼容，编码后的两段路径均须与回执匹配。22 项模块及 2 项真实 HTTPS CLI 回环通过。
+- WP-67 与 WP-84 管理台仅对已读取的子目录普通文件开放元数据入口，绑定当前根和子目录快照。权限拒绝时清空已展示的清单。5 项宿主测试和 Wasm 严格检查通过。
+- WP-68 与 WP-84 `GET /api/notify/pending?summary=true` 返回已配置渠道的待补推数量及下次尝试时间，摘要省略消息内容。管理台显式读取并核对合计。99 项通知模块及 22 项宿主测试通过。
+- WP-69 与 WP-83 管理台按支持的模块请求托管进程快照，校验响应归属，同时保留既有近期采样明细。刷新保持筛选，关闭后恢复全部。7 项宿主测试和 Wasm 严格检查通过。
+- WP-70 生产备份状态的 `nextRunAt` 取自调度器已排定的 UTC 时间。变更、执行或退出时收回旧值。44 项模块及 2 项真实最小 CLI 测试通过，包含连续读取同一 `@every` 时间。
+- WP-94 与 WP-91 Release 工作流上传前对实际 Linux 和 Windows AMD64 归档运行离线布局验证，使用私有临时目录中的测试签名，核对 ELF、PE、架构和程序字节数。本地以交叉链接样本和正式打包命令完成验证，5 项真实最小 CLI、严格 Clippy 和 Actionlint 通过。
+- WP-95 `fgate service check-registration --json` 覆盖 systemd、launchd 和 OpenWrt。Unix 状态与文本检查一致，漂移字段为 `descriptor`。42 项模块、6 项真实最小 CLI 和跨目标检查通过，macOS 临时描述文件实测三种状态及逐字节不变。
+
+最终组合管理台重新编译，390 项宿主测试及 Wasm 严格 Clippy 通过。15 项管理 API 契约通过，验证 WebDAV 文件元数据接口仍仅接受管理员会话及 1 KiB 请求，`parent` 作为可选字段公开。
+
+Chrome 使用实际 FerrumGate 和本地 Compose 夹具验证，两次管理请求均为 GET 200，三个副本显示两种镜像摘要及一个未报告项。可信 WebDAV 的浏览器回环分别读取根目录、根文件、直接子目录及其文件，管理请求均返回 200。HTTPS 夹具核对了实际编码路径和 1 / 0 / 1 / 0 的 Depth，界面正确展示大小及转换后的 UTC 修改时间。
+
+macOS arm64、Rust stable 1.100.1 的锁定离线全量通过 3,381 项，36 项默认忽略。发布归档测试属于新增的按需用例，已单独执行。20 项 Pebble 回环、全目标严格 Clippy、格式、Actionlint 和差异检查通过。与 CI 同版本的 cargo-deny 0.22.2 和 cargo-audit 0.23.0 本机检查均通过，cargo-audit 仍显示既有的 chrono 维护状态提示。
