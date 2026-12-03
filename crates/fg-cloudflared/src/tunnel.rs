@@ -148,6 +148,11 @@ impl TunnelRuntime {
         &self,
         settings: &Settings,
     ) -> std::result::Result<(fg_proc::ResolvedFrom, std::path::PathBuf), String> {
+        if settings.program_sha256.is_some() {
+            return Err(
+                "managed cloudflared programSha256 is only supported by startup supervision".into(),
+            );
+        }
         let program_path = settings.program_path.trim().to_owned();
         let configured = (!program_path.is_empty()).then(|| std::path::PathBuf::from(program_path));
         self.proc

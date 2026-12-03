@@ -921,6 +921,13 @@ async fn settings_save(state: Arc<RoutesState>, body: Bytes) -> Response {
     let Ok(settings) = serde_json::from_slice::<Settings>(&body) else {
         return decode_error();
     };
+    if settings.program_sha256.is_some() {
+        return Failure::Api(
+            StatusCode::BAD_REQUEST,
+            "managed cloudflared programSha256 is only supported by startup supervision".into(),
+        )
+        .into_response();
+    }
     match mutate(&state, move |config| {
         let mut settings = settings;
         validate::normalize_settings(&mut settings);

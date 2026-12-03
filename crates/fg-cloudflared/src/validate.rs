@@ -368,6 +368,7 @@ mod tests {
             manage_tunnel: false,
             settings: Settings {
                 program_path: "x".repeat(limits::PROGRAM_PATH_MAX_CHARS + 1),
+                program_sha256: None,
             },
             install: InstallConfig {
                 proxy: "x".repeat(limits::PROXY_MAX_CHARS + 1),

@@ -240,6 +240,10 @@ async fn managed_cloudflared_reports_quick_url_after_edge_registration() -> Resu
 
 #[cfg(unix)]
 async fn managed_cloudflared(quick: bool) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use sha2::{Digest as _, Sha256};
+
     const STATUS: &str = "/api/cloudflared/status";
     const TUNNEL_TOKEN: &str = "eyJhIjoiZml4dHVyZS1hY2NvdW50IiwidCI6IjAxMjM0NTY3LTg5YWItY2RlZi0wMTIzLTQ1Njc4OWFiY2RlZiIsInMiOiJabUZyWlMxelpXTnlaWFF0Wm05eUxYUmxjM1J6TFc5dWJIaz0ifQ==";
 
@@ -258,6 +262,7 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
             .await?
             .success()
     );
+    let digest = hex::encode(Sha256::digest(std::fs::read(&executable)?));
     let (accounts, _) = AccountManager::open(store.clone(), Some("Fixture-cloudflared$321"))?;
     accounts.change_credentials(
         "Fixture-cloudflared$321",
@@ -277,7 +282,10 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
     let read = token(&tokens, "cloudflared-reader", "cloudflared:read")?;
     let write = token(&tokens, "cloudflared-writer", "cloudflared:write")?;
     drop(tokens);
-    store.save("ferrumgate", &json!({"restrictOutbound": true}))?;
+    store.save(
+        "ferrumgate",
+        &json!({"restrictOutbound": true, "disableUpdateCheck": true}),
+    )?;
     let tunnel = if quick {
         json!({
             "key": "012345abcdef", "name": "fixture quick", "enable": true, "mode": "quick",
@@ -292,7 +300,8 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
     store.save(
         "cloudflared",
         &json!({
-            "manageTunnel": quick, "settings": {"binPath": executable}, "tunnels": [tunnel],
+            "manageTunnel": quick, "settings": {"binPath": executable, "programSha256": digest},
+            "tunnels": [tunnel],
         }),
     )?;
 
@@ -305,6 +314,28 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
     assert_eq!(code, StatusCode::OK);
     assert_eq!(blocked["runtimeActive"], false);
     assert!(blocked["connector"]["pid"].is_null());
+    assert_eq!(blocked["connector"]["programPinConfigured"], true);
+    assert_eq!(blocked["connector"]["runningProgramVerified"], false);
+    let private_dir = pinned_paths(store.dir())?;
+    let [private_dir] = private_dir.as_slice() else {
+        anyhow::bail!("expected only one private cloudflared program directory");
+    };
+    let snapshot = private_dir.join("cloudflared");
+    assert_eq!(
+        std::fs::metadata(private_dir)?.permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&snapshot)?.permissions().mode() & 0o777,
+        0o500
+    );
+    assert_eq!(
+        hex::encode(Sha256::digest(std::fs::read(&snapshot)?)),
+        digest
+    );
+    // The running generation still owns the verified copy when outbound
+    // policy subsequently opens, even if the configured file is replaced.
+    std::fs::write(&executable, b"replaced after startup verification")?;
     let ingress = "/api/cloudflared/tunnels/012345abcdef/ingress-summary";
     assert_eq!(
         request(admin, Method::GET, ingress, None).await?.0,
@@ -402,6 +433,12 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
             let (_, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
             assert!(!status.to_string().contains(TUNNEL_TOKEN));
             assert!(!status.to_string().contains("fixture-api-token"));
+            assert!(!status.to_string().contains(&digest));
+            assert!(
+                !status
+                    .to_string()
+                    .contains(snapshot.to_str().context("fixture path")?)
+            );
             if status["connector"]["edgeRegistered"] == true
                 && let Some(pid) = status["connector"]["pid"].as_u64()
             {
@@ -424,6 +461,8 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
                     });
                 if let Some(record) = record {
                     assert_eq!(status["runtimeActive"], true);
+                    assert_eq!(status["connector"]["programPinConfigured"], true);
+                    assert_eq!(status["connector"]["runningProgramVerified"], true);
                     let observation: Value =
                         serde_json::from_slice(&std::fs::read(record.path())?)?;
                     return Ok::<_, anyhow::Error>((pid, observation));
@@ -474,6 +513,7 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
             .success()
     );
     assert!(timeout(DEADLINE, child.wait()).await??.success());
+    assert!(pinned_paths(store.dir())?.is_empty());
     assert!(
         !Command::new("kill")
             .args(["-0", &pid.to_string()])
@@ -493,6 +533,22 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
         restarted.kill().await?;
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn pinned_paths(dir: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".cloudflared-program-")
+        {
+            paths.push(entry.path());
+        }
+    }
+    Ok(paths)
 }
 
 #[cfg(unix)]
@@ -562,6 +618,22 @@ async fn stage_connector_activation(
     assert_eq!(saved, candidate);
 
     candidate["tunnels"][0]["extraArgs"] = json!([]);
+    let configured_digest = std::mem::replace(
+        &mut candidate["settings"]["programSha256"],
+        json!("0".repeat(64)),
+    );
+    store.save("cloudflared", &candidate)?;
+    let (code, invalid_pin) = request(admin, Method::GET, ACTIVATION, Some(read)).await?;
+    assert_eq!(code, StatusCode::OK);
+    let (code, _, error) = set_activation(admin, session.clone(), &invalid_pin, true).await?;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(!error.to_string().contains(&"0".repeat(64)));
+    let saved: Value =
+        serde_json::from_slice(&store.load_raw("cloudflared")?.context("configuration")?)?;
+    assert_eq!(saved, candidate);
+    assert!(pinned_paths(store.dir())?.is_empty());
+
+    candidate["settings"]["programSha256"] = configured_digest;
     store.save("cloudflared", &candidate)?;
     let previous = store
         .load_raw("cloudflared")?
@@ -577,6 +649,7 @@ async fn stage_connector_activation(
     );
     let (_, status) = request(admin, Method::GET, "/api/cloudflared/status", Some(read)).await?;
     assert!(status["connector"].is_null());
+    assert!(pinned_paths(store.dir())?.is_empty());
     let updated: Value =
         serde_json::from_slice(&store.load_raw("cloudflared")?.context("configuration")?)?;
     candidate["manageTunnel"] = true.into();

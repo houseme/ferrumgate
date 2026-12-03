@@ -74,6 +74,9 @@ pub struct Settings {
     /// (upstream `binPath`).
     #[serde(rename = "binPath")]
     pub program_path: String,
+    /// Optional SHA-256 pin for the explicit startup-managed executable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program_sha256: Option<String>,
 }
 
 /// Per-program online install settings (upstream `binstall.Config`): only
@@ -139,6 +142,7 @@ mod tests {
             manage_tunnel: false,
             settings: Settings {
                 program_path: "/usr/local/bin/cloudflared".into(),
+                program_sha256: None,
             },
             install: InstallConfig {
                 proxy: "http://127.0.0.1:7890".into(),

@@ -9,11 +9,15 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 use fg_config::ConfigStore;
 use fg_core::settings::Settings;
-use fg_proc::{LogHandle, ManagedProcess, Owner, ProcessStatus, Spec, resolve::trusted_executable};
+use fg_proc::{
+    LogHandle, ManagedProcess, Owner, PinnedExecutable, ProcessStatus, Spec,
+    resolve::trusted_executable,
+};
 use tokio::sync::watch;
 
 use crate::{
     FileConfig, MODULE_ID, Rule, Service, TunnelKind, model::limits, token::connector_token,
+    tunnel::PROGRAM,
 };
 
 /// A startup-configured Cloudflare connector with an isolated child environment.
@@ -22,6 +26,7 @@ pub struct ManagedConnector {
     _config: tempfile::NamedTempFile,
     observation: Arc<Mutex<Observation>>,
     ingress: Option<IngressTarget>,
+    program_snapshot: Option<PinnedExecutable>,
 }
 
 struct IngressTarget {
@@ -183,11 +188,13 @@ pub struct ConnectorStatus {
     pub edge_registered: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quick_url: Option<String>,
+    pub program_pin_configured: bool,
+    pub running_program_verified: bool,
 }
 
 impl ManagedConnector {
     pub(crate) fn new(store: &ConfigStore, config: FileConfig) -> Result<Self> {
-        let (mut spec, ingress, quick) = Self::startup_spec(store, config)?;
+        let (mut spec, ingress, quick, program_snapshot) = Self::startup_spec(store, config)?;
 
         // Explicit empty YAML suppresses the executable's default configuration
         // discovery. The token stays outside the argument vector and this file.
@@ -221,10 +228,11 @@ impl ManagedConnector {
             _config: empty_config,
             observation,
             ingress,
+            program_snapshot,
         })
     }
 
-    /// Checks the exact supervised connector options without creating runtime files.
+    /// Checks the supervised connector options and discards any verification snapshot.
     pub fn validate_startup(store: &ConfigStore, config: FileConfig) -> Result<()> {
         if config.manage_tunnel {
             Self::startup_spec(store, config)?;
@@ -235,7 +243,7 @@ impl ManagedConnector {
     fn startup_spec(
         store: &ConfigStore,
         config: FileConfig,
-    ) -> Result<(Spec, Option<IngressTarget>, bool)> {
+    ) -> Result<(Spec, Option<IngressTarget>, bool, Option<PinnedExecutable>)> {
         let mut enabled = config.tunnels.into_iter().filter(|tunnel| tunnel.enable);
         let tunnel = enabled
             .next()
@@ -257,11 +265,8 @@ impl ManagedConnector {
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
             "invalid managed cloudflared tunnel key",
         );
-        let executable =
-            trusted_executable(Path::new(config.settings.program_path.trim()), store.dir())
-                .context("validate managed cloudflared binPath")?;
-
-        let mut spec = Spec::new(Owner::new(MODULE_ID, &tunnel.key), executable);
+        let configured = Path::new(config.settings.program_path.trim());
+        let mut spec = Spec::new(Owner::new(MODULE_ID, &tunnel.key), configured);
         spec.clear_env = true;
         spec.args = vec![
             "tunnel".into(),
@@ -328,7 +333,19 @@ impl ManagedConnector {
             }
         }
 
-        Ok((spec, ingress, quick))
+        let program_snapshot = config
+            .settings
+            .program_sha256
+            .as_deref()
+            .map(|digest| PinnedExecutable::prepare(configured, store.dir(), PROGRAM, digest))
+            .transpose()?;
+        spec.exe = match &program_snapshot {
+            Some(snapshot) => snapshot.path().to_owned(),
+            None => trusted_executable(configured, store.dir())
+                .context("validate managed cloudflared binPath")?,
+        };
+
+        Ok((spec, ingress, quick, program_snapshot))
     }
 
     pub fn status(&self) -> ConnectorStatus {
@@ -339,6 +356,8 @@ impl ManagedConnector {
             process,
             quick_url: current.then(|| observation.quick_url.clone()).flatten(),
             edge_registered: current && observation.edge_registered,
+            program_pin_configured: self.program_snapshot.is_some(),
+            running_program_verified: current && self.program_snapshot.is_some(),
         }
     }
 
@@ -419,6 +438,7 @@ mod tests {
                 tunnel: "fixture-private-tunnel".into(),
                 api_token: "fixture-private-api-token".into(),
             }),
+            program_snapshot: None,
         };
         let fetch: crate::FetchFn = Arc::new(|request| {
             Box::pin(async move {
