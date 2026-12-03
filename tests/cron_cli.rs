@@ -862,6 +862,23 @@ async fn cron_cancels_only_the_observed_local_http_execution() -> Result<()> {
     assert_eq!(latest["total"], 2);
     assert!(latest["history"][0].get("cancelled").is_none());
     assert_eq!(latest["history"][0]["success"], true);
+    for (outcome, index) in [("cancelled", 1), ("succeeded", 0)] {
+        let filtered = format!("{history}?limit=1&outcome={outcome}");
+        assert_eq!(
+            request(admin, Method::GET, &filtered, Some(&reader)).await?,
+            (
+                StatusCode::OK,
+                json!({"total": 1, "history": [&latest["history"][index]]})
+            )
+        );
+    }
+    for outcome in ["skipped", "failed"] {
+        let filtered = format!("{history}?outcome={outcome}");
+        assert_eq!(
+            request(admin, Method::GET, &filtered, Some(&reader)).await?,
+            (StatusCode::OK, json!({"total": 0, "history": []}))
+        );
+    }
     let (_, tasks) = request(admin, Method::GET, list, Some(&reader)).await?;
     assert_eq!(
         [tasks[0]["nextRun"].clone(), tasks[1]["nextRun"].clone()],
@@ -1563,7 +1580,28 @@ async fn cron_is_opt_in_and_only_writers_can_run_a_task() -> Result<()> {
             json!({"total": 2, "history": [&history[0]]})
         )
     );
-    for query in ["limit=0", "limit=21", "limit=1&limit=2", "output=true"] {
+    assert_eq!(
+        request(
+            admin,
+            Method::GET,
+            &format!("{history_path}?outcome=failed"),
+            Some(&read),
+        )
+        .await?,
+        (
+            StatusCode::OK,
+            json!({"total": 1, "history": [&history[0]]})
+        )
+    );
+    for query in [
+        "limit=0",
+        "limit=21",
+        "limit=1&limit=2",
+        "output=true",
+        "outcome=FAILED",
+        "outcome=",
+        "outcome=failed&outcome=succeeded",
+    ] {
         let (status, _) = request(
             admin,
             Method::GET,

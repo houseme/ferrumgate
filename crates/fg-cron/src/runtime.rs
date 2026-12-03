@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     exec,
-    history::{History, RunRecord, RunSummary},
+    history::{History, HistoryOutcome, RunRecord, RunSummary},
     model::{FileConfig, Task, TaskKind, limits},
     schedule,
 };
@@ -289,7 +289,12 @@ impl Scheduler {
     }
 
     /// Reads the latest retained metadata without copying execution output.
-    pub(crate) fn history_summary(&self, key: &str, limit: usize) -> (usize, Vec<RunSummary>) {
+    pub(crate) fn history_summary(
+        &self,
+        key: &str,
+        limit: usize,
+        outcome: Option<HistoryOutcome>,
+    ) -> (usize, Vec<RunSummary>) {
         self.inner
             .history
             .read()
@@ -298,8 +303,12 @@ impl Scheduler {
             .map_or_else(
                 || (0, Vec::new()),
                 |history| {
-                    let summaries = history.records().rev().take(limit).map(RunSummary::from);
-                    (history.len(), summaries.collect())
+                    let mut matched = history.records().rev().filter(|record| {
+                        outcome.is_none_or(|value| value == HistoryOutcome::from(*record))
+                    });
+                    let summaries: Vec<_> =
+                        matched.by_ref().take(limit).map(RunSummary::from).collect();
+                    (summaries.len() + matched.count(), summaries)
                 },
             )
     }

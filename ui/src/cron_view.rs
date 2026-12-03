@@ -10,6 +10,7 @@ use crate::{
 };
 
 mod cleanup;
+mod history_filter;
 mod http_execution;
 mod http_timeout_editor;
 mod schedule_editor;
@@ -117,7 +118,7 @@ impl Timer<'_> {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HistoryRecord {
     started: String,
@@ -131,15 +132,7 @@ struct HistoryRecord {
 
 impl HistoryRecord {
     fn outcome(&self) -> &'static str {
-        if self.cancelled {
-            "已取消"
-        } else if self.skipped {
-            "已跳过"
-        } else if self.success {
-            "成功"
-        } else {
-            "失败"
-        }
+        history_filter::Outcome::from(self).label()
     }
 }
 
@@ -619,29 +612,7 @@ fn history_view(
     let group = task.group_label().to_owned();
     let timer = task.timer().view();
     let execution = http_execution::panel(task, administrator, expanded, saving);
-    let body = if task.history.is_empty() {
-        view! { <p class="list-empty">"暂无执行记录。"</p> }.into_any()
-    } else {
-        let rows = task.history.iter().rev().take(TASK_HISTORY_LIMIT).map(|entry| {
-            let started = entry.started.clone();
-            let elapsed = format!("{} ms", entry.duration_ms);
-            let trigger = if entry.manual { "手动" } else { "定时" };
-            let outcome = entry.outcome();
-            view! { <tr><td>{started}</td><td>{elapsed}</td><td>{trigger}</td><td>{outcome}</td></tr> }
-        }).collect_view();
-        view! {
-            <div class="table-scroll">
-                <table>
-                    <thead><tr>
-                        <th scope="col">"启动时间 (UTC)"</th><th scope="col">"耗时"</th>
-                        <th scope="col">"触发方式"</th><th scope="col">"结果"</th>
-                    </tr></thead>
-                    <tbody>{rows}</tbody>
-                </table>
-            </div>
-        }
-        .into_any()
-    };
+    let body = history_filter::panel(task, expanded);
     view! {
         <section class="module-panel configuration-panel" aria-labelledby="cron-history-heading">
             <h2 id="cron-history-heading">{title}</h2>

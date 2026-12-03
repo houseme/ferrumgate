@@ -10,7 +10,7 @@
 //! | Method | Path | Request | Response |
 //! |---|---|---|---|
 //! | GET | `/api/cron/tasks` | — | `[TaskView]` (normalized with `nextRun` and `history`) |
-//! | GET | `/api/cron/tasks/{key}/history` | `?limit=1..=20` (default 5) | `{total,history}` with newest retained run metadata first |
+//! | GET | `/api/cron/tasks/{key}/history` | `?limit=1..=20` (default 5), optional `outcome=cancelled|skipped|succeeded|failed` | `{total,history}` with newest matching retained run metadata first |
 //! | POST | `/api/cron/tasks` | `Task` | created `TaskView` |
 //! | POST | `/api/cron/tasks/{key}/copy` | `Task` | created `TaskView` (fresh key, inserted after the source) |
 //! | PUT | `/api/cron/tasks/{key}` | `Task` | replaced `TaskView` |
@@ -68,7 +68,7 @@ use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use tokio::sync::RwLock;
 
 use crate::{
-    history::{RunRecord, RunSummary},
+    history::{HistoryOutcome, RunRecord, RunSummary},
     model::{FileConfig, Task, TaskKind, limits},
     runtime::{HttpExecution, RunNow, Scheduler, embedded_time_zone},
     schedule,
@@ -150,6 +150,10 @@ struct HistoryQuery {
     #[serde(default = "default_history_limit")]
     #[schemars(range(min = 1, max = 20))]
     limit: usize,
+    /// Restricts results to the selected execution outcome.
+    #[serde(default)]
+    #[schemars(with = "HistoryOutcome")]
+    outcome: Option<HistoryOutcome>,
 }
 
 fn default_history_limit() -> usize {
@@ -158,7 +162,7 @@ fn default_history_limit() -> usize {
 
 #[derive(serde::Serialize, JsonSchema)]
 struct HistoryView {
-    /// Number of records currently retained for the task.
+    /// Number of matching records currently retained for the task, before applying the limit.
     total: usize,
     /// Latest retained records, newest insertion first.
     history: Vec<RunSummary>,
@@ -684,7 +688,7 @@ async fn tasks_history(
         Ok(key) => key,
         Err(error) => return error.into_response(),
     };
-    let Ok(Query(HistoryQuery { limit })) = query else {
+    let Ok(Query(HistoryQuery { limit, outcome })) = query else {
         return Failure::Api(StatusCode::BAD_REQUEST, "invalid history query".into())
             .into_response();
     };
@@ -699,7 +703,7 @@ async fn tasks_history(
     if let Err(error) = locate(&config.tasks, &key) {
         return error.into_response();
     }
-    let (total, history) = state.scheduler.history_summary(&key, limit);
+    let (total, history) = state.scheduler.history_summary(&key, limit, outcome);
     drop(config);
     Json(HistoryView { total, history }).into_response()
 }

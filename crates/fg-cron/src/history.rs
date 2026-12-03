@@ -28,6 +28,27 @@ pub struct RunRecord {
     pub output: String,
 }
 
+/// Distinct execution outcomes, including records that never completed a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum HistoryOutcome {
+    Cancelled,
+    Skipped,
+    Succeeded,
+    Failed,
+}
+
+impl From<&RunRecord> for HistoryOutcome {
+    fn from(record: &RunRecord) -> Self {
+        match (record.cancelled, record.skipped, record.success) {
+            (true, _, _) => Self::Cancelled,
+            (false, true, _) => Self::Skipped,
+            (false, false, true) => Self::Succeeded,
+            (false, false, false) => Self::Failed,
+        }
+    }
+}
+
 /// The fixed metadata exposed by the read-only history endpoint.
 #[derive(Debug, serde::Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
