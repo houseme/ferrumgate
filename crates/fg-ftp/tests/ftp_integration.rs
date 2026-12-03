@@ -79,7 +79,11 @@ impl DuplexDataTransport {
 
     /// Client-side helper to connect to a passive data port advertised by `PASV`/`EPSV`.
     fn connect_passive(&self, port: u16) -> DuplexStream {
-        let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+        self.connect_passive_with_capacity(port, 64 * 1024)
+    }
+
+    fn connect_passive_with_capacity(&self, port: u16, capacity: usize) -> DuplexStream {
+        let (client_side, server_side) = tokio::io::duplex(capacity);
         let tx = self
             .passive_slots
             .lock()
@@ -1711,6 +1715,79 @@ async fn ftp_data_connection_timeout_30s() {
 
     assert_eq!(cli.cmd("QUIT").await.0, 221);
     handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn ftp_established_data_idle_timeout_releases_the_channel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ConfigStore::open(&tmp.path().join("cfg")).unwrap();
+    let share = tmp.path().join("share");
+    std::fs::create_dir(&share).unwrap();
+    std::fs::write(share.join("source.txt"), b"test data").unwrap();
+    let transport = DuplexDataTransport::new();
+    let rt = FtpRuntime::with_transport(
+        Settings {
+            enable: true,
+            users: vec![LocalUser {
+                name: "u".into(),
+                password: hash_password("p", 4).unwrap(),
+                root: share.to_string_lossy().into_owned(),
+                ..LocalUser::default()
+            }],
+            ..Settings::default()
+        },
+        make_shared_store(store, None),
+        None,
+        None,
+        RuntimeTimeouts {
+            idle_override: Some(Duration::from_millis(300)),
+            connection_override: None,
+        },
+        transport.clone(),
+    );
+    let cancel = CancellationToken::new();
+    let (stream, session) =
+        spawn_duplex_session(&rt, IpAddr::V4(Ipv4Addr::LOCALHOST), cancel.clone());
+    let mut cli = TestFtpClient::new(stream);
+    assert_eq!(cli.read_reply().await.0, 220);
+    assert_eq!(cli.login("u", "p").await.0, 230);
+
+    // One byte fits in the pipe, then a non-reading peer stalls the server.
+    for command in ["LIST", "RETR source.txt", "STOR stalled.txt"] {
+        let (code, passive) = cli.cmd("EPSV").await;
+        assert_eq!(code, 229);
+        let mut data = transport.connect_passive_with_capacity(parse_epsv_reply(&passive), 1);
+        assert_eq!(cli.cmd(command).await.0, 150);
+        let (code, message) = tokio::time::timeout(Duration::from_secs(3), cli.read_reply())
+            .await
+            .expect("established data channel was not released");
+        assert_eq!(code, 426, "{command}: {message}");
+        let mut tail = Vec::new();
+        data.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail.len(), usize::from(!command.starts_with("STOR")));
+        assert_eq!(cli.cmd("NOOP").await.0, 200);
+    }
+
+    let (code, passive) = cli.cmd("EPSV").await;
+    assert_eq!(code, 229);
+    let mut data = transport.connect_passive_with_capacity(parse_epsv_reply(&passive), 1);
+    assert_eq!(cli.cmd("RETR source.txt").await.0, 150);
+    let mut downloaded = Vec::new();
+    data.read_to_end(&mut downloaded).await.unwrap();
+    assert_eq!(downloaded, b"test data");
+    assert_eq!(cli.read_reply().await.0, 226);
+
+    let (code, passive) = cli.cmd("EPSV").await;
+    assert_eq!(code, 229);
+    let mut data = transport.connect_passive_with_capacity(parse_epsv_reply(&passive), 1);
+    assert_eq!(cli.cmd("RETR source.txt").await.0, 150);
+    assert_eq!(data.read_u8().await.unwrap(), b't');
+    cancel.cancel();
+    let (code, _) = tokio::time::timeout(Duration::from_secs(3), cli.read_reply())
+        .await
+        .expect("session cancellation did not interrupt the stalled transfer");
+    assert_eq!(code, 421);
+    session.await.unwrap();
 }
 
 // ---------------------------------------------------------------------------

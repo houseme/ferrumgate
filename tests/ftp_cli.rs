@@ -854,7 +854,7 @@ async fn directory_ftp_stages_control_limits_and_timeouts_until_restart() -> Res
     let ftp = reserved.local_addr()?;
     let users = json!([{
         "name": "local", "password": bcrypt::hash("Fixture-local-FTP", 4)?,
-        "root": share, "readOnly": true
+        "root": share, "readOnly": false
     }]);
     store.save(
         "ftp",
@@ -1081,6 +1081,15 @@ async fn directory_ftp_stages_control_limits_and_timeouts_until_restart() -> Res
         ),
     )
     .await??;
+    let passive = send(&mut replacement, "EPSV\r\n", "229 ").await?;
+    let port = passive.split('|').nth(3).context("EPSV port")?.parse()?;
+    let mut stalled = timeout(DEADLINE, TcpStream::connect((ftp.ip(), port))).await??;
+    send(&mut replacement, "STOR stalled.txt\r\n", "150 ").await?;
+    timeout(DEADLINE, stalled.write_all(b"partial")).await??;
+    timeout(Duration::from_secs(5), reply(&mut replacement, "426 ")).await??;
+    assert_eq!(timeout(DEADLINE, stalled.read(&mut [0])).await??, 0);
+    assert_eq!(std::fs::read(share.join("stalled.txt"))?, b"partial");
+    send(&mut replacement, "NOOP\r\n", "200 ").await?;
     timeout(
         Duration::from_secs(5),
         reply(&mut replacement, "421 Idle timeout"),

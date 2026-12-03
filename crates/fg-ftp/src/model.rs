@@ -14,7 +14,7 @@ pub mod limits {
 
     /// Default FTP control port (upstream default).
     pub const DEFAULT_PORT: u16 = 2121;
-    /// Default idle timeout in seconds (15 minutes, upstream default).
+    /// Default idle timeout on control and established data connections (15 minutes).
     pub const DEFAULT_IDLE_TIMEOUT_SECS: u32 = 900;
     /// Default data / auth connection timeout in seconds (upstream default).
     pub const DEFAULT_CONNECTION_TIMEOUT_SECS: u32 = 30;
@@ -106,7 +106,7 @@ pub struct RuntimeTimeouts {
 }
 
 impl RuntimeTimeouts {
-    /// Effective idle timeout for a session.
+    /// Effective control and established data idle timeout for a session.
     pub fn idle(&self, settings: &Settings) -> Duration {
         self.idle_override
             .unwrap_or_else(|| settings.effective_idle_timeout())

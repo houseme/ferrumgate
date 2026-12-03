@@ -7,6 +7,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     io::{self, Read as _, Seek as _, SeekFrom, Write as _},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
@@ -1085,14 +1086,13 @@ pub async fn serve_session<S>(
                             }
                         }
 
-                        let write_res = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "session cancelled")),
-                            res = async {
-                                data_stream.write_all(payload.as_bytes()).await?;
-                                data_stream.shutdown().await
-                            } => res,
-                        };
+                        let write_res = async {
+                            write_data(&mut data_stream, payload.as_bytes(), idle_timeout, &cancel)
+                                .await?;
+                            wait_for_data(idle_timeout, &cancel, data_stream.shutdown()).await
+                        }
+                        .await;
+                        drop(data_stream);
                         match write_res {
                             Ok(()) => write_reply(&mut reader, 226, "Transfer complete.").await,
                             Err(_) if cancel.is_cancelled() => {
@@ -1181,9 +1181,15 @@ pub async fn serve_session<S>(
                                 continue;
                             }
                         };
-                        let xfer =
-                            stream_file_to_data(file, &mut data_stream, transfer_type, &cancel)
-                                .await;
+                        let xfer = stream_file_to_data(
+                            file,
+                            &mut data_stream,
+                            transfer_type,
+                            idle_timeout,
+                            &cancel,
+                        )
+                        .await;
+                        drop(data_stream);
                         match xfer {
                             Ok(()) => write_reply(&mut reader, 226, "Transfer complete.").await,
                             Err(_) if cancel.is_cancelled() => {
@@ -1262,7 +1268,10 @@ pub async fn serve_session<S>(
                         } else {
                             protected.expect("protected upload data stream is established")
                         };
-                        let xfer = stream_data_to_file(&mut data_stream, file, &cancel).await;
+                        let xfer =
+                            stream_data_to_file(&mut data_stream, file, idle_timeout, &cancel)
+                                .await;
+                        drop(data_stream);
                         match xfer {
                             Ok(()) => write_reply(&mut reader, 226, "Transfer complete.").await,
                             Err(_) if cancel.is_cancelled() => {
@@ -1653,10 +1662,41 @@ fn is_path_writable(root: &MultiRoot, vpath: &str) -> bool {
 // Bounded streaming helpers (constant memory, non-blocking Tokio executor)
 // ---------------------------------------------------------------------------
 
+async fn wait_for_data<T>(
+    idle_timeout: Duration,
+    cancel: &CancellationToken,
+    operation: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "session cancelled")),
+        result = tokio::time::timeout(idle_timeout, operation) => result
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "data transfer idle timeout"))?,
+    }
+}
+
+async fn write_data<W: AsyncWrite + Unpin>(
+    data: &mut W,
+    mut bytes: &[u8],
+    idle_timeout: Duration,
+    cancel: &CancellationToken,
+) -> io::Result<()> {
+    while !bytes.is_empty() {
+        // A successful partial write grants the peer another idle interval.
+        let written = wait_for_data(idle_timeout, cancel, data.write(bytes)).await?;
+        if written == 0 {
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        bytes = &bytes[written..];
+    }
+    Ok(())
+}
+
 async fn stream_file_to_data<W: AsyncWrite + Unpin>(
     mut file: cap_std::fs::File,
     data: &mut W,
     transfer_type: TransferType,
+    idle_timeout: Duration,
     cancel: &CancellationToken,
 ) -> io::Result<()> {
     let (tx, mut rx) = mpsc::channel::<io::Result<Vec<u8>>>(4);
@@ -1698,7 +1738,7 @@ async fn stream_file_to_data<W: AsyncWrite + Unpin>(
                 } else {
                     chunk
                 };
-                if let Err(err) = data.write_all(&to_write).await {
+                if let Err(err) = write_data(data, &to_write, idle_timeout, cancel).await {
                     write_err = Some(err);
                     break;
                 }
@@ -1715,12 +1755,13 @@ async fn stream_file_to_data<W: AsyncWrite + Unpin>(
     if let Some(err) = write_err {
         return Err(err);
     }
-    data.shutdown().await
+    wait_for_data(idle_timeout, cancel, data.shutdown()).await
 }
 
 async fn stream_data_to_file<R: AsyncRead + Unpin>(
     data: &mut R,
     mut file: cap_std::fs::File,
+    idle_timeout: Duration,
     cancel: &CancellationToken,
 ) -> io::Result<()> {
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4);
@@ -1735,14 +1776,7 @@ async fn stream_data_to_file<R: AsyncRead + Unpin>(
     let mut buf = vec![0u8; limits::TRANSFER_CHUNK_BYTES];
     let mut read_err: Option<io::Error> = None;
     loop {
-        let read_res = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                read_err = Some(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-                break;
-            }
-            res = data.read(&mut buf) => res,
-        };
+        let read_res = wait_for_data(idle_timeout, cancel, data.read(&mut buf)).await;
         match read_res {
             Ok(0) => break,
             Ok(n) => {
