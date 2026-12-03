@@ -1,6 +1,6 @@
-# Continuous integration for WP-91. The workflow provisions Ubuntu runners
-# and invokes reproducible checks through `cargo run --locked -p xtask -- ci <job>`.
-# The workspace test job covers default features. xtask supplies the other variants.
+# Continuous integration for WP-91. The Ubuntu jobs run reproducible checks
+# through `cargo run --locked -p xtask -- ci <job>`. The Windows job validates
+# read-only service status against the native service control manager.
 
 name: CI
 
@@ -148,6 +148,26 @@ jobs:
             "$fixture_dir" "$fixture_dir" >> "$GITHUB_ENV"
       - name: ACME loopback tests with Pebble
         run: cargo run --locked -p xtask -- ci pebble
+
+  # Exercise the Windows SCM through the minimal CLI without installing a service.
+  windows-service:
+    name: Windows service status
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust stable
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: stable
+          build-warnings: warn
+          cache: false
+      - name: Test service controller
+        run: cargo test --locked -p fg-service
+      - name: Test the minimal service CLI
+        run: cargo test --locked --no-default-features --test service_cli
 
   ui:
     name: Management UI
