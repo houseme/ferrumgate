@@ -126,8 +126,15 @@ struct Browse {
 }
 
 struct MemberRead {
+    id: Arc<()>,
     name: String,
     outcome: Option<Result<MemberDetails, Error>>,
+    child_file: Option<ChildFileRead>,
+}
+
+struct ChildFileRead {
+    name: String,
+    outcome: Option<Result<FileEntry, Error>>,
 }
 
 enum MemberDetails {
@@ -138,13 +145,16 @@ enum MemberDetails {
 impl Browse {
     fn pending(&self) -> bool {
         self.root.is_none()
-            || self
-                .member
-                .as_ref()
-                .is_some_and(|member| member.outcome.is_none())
+            || self.member.as_ref().is_some_and(|member| {
+                member.outcome.is_none()
+                    || member
+                        .child_file
+                        .as_ref()
+                        .is_some_and(|file| file.outcome.is_none())
+            })
     }
 
-    fn begin_member(&mut self, id: &Arc<()>, name: &str, is_dir: bool) -> bool {
+    fn begin_member(&mut self, id: &Arc<()>, name: &str, is_dir: bool) -> Option<Arc<()>> {
         if !Arc::ptr_eq(&self.id, id)
             || self.pending()
             || !self.root.as_ref().is_some_and(|root| {
@@ -152,20 +162,23 @@ impl Browse {
                     .is_ok_and(|root| root.has_member(name, is_dir))
             })
         {
-            return false;
+            return None;
         }
+        let member_id = Arc::new(());
         self.member = Some(MemberRead {
+            id: member_id.clone(),
             name: name.to_owned(),
             outcome: None,
+            child_file: None,
         });
-        true
+        Some(member_id)
     }
 
-    fn finish_member(&mut self, name: &str, outcome: Result<MemberDetails, Error>) {
+    fn finish_member(&mut self, member_id: &Arc<()>, outcome: Result<MemberDetails, Error>) {
         let Some(member) = self
             .member
             .as_mut()
-            .filter(|member| member.name == name && member.outcome.is_none())
+            .filter(|member| Arc::ptr_eq(&member.id, member_id) && member.outcome.is_none())
         else {
             return;
         };
@@ -175,6 +188,56 @@ impl Browse {
                 self.member = None;
             }
             outcome => member.outcome = Some(outcome),
+        }
+    }
+
+    fn begin_child_file(
+        &mut self,
+        root_id: &Arc<()>,
+        parent_id: &Arc<()>,
+        name: &str,
+    ) -> Option<String> {
+        if !Arc::ptr_eq(&self.id, root_id) || self.pending() {
+            return None;
+        }
+        let parent = self
+            .member
+            .as_mut()
+            .filter(|parent| Arc::ptr_eq(&parent.id, parent_id))?;
+        let Some(Ok(MemberDetails::Directory(listing))) = parent.outcome.as_ref() else {
+            return None;
+        };
+        if !listing.has_member(name, false) {
+            return None;
+        }
+        parent.child_file = Some(ChildFileRead {
+            name: name.to_owned(),
+            outcome: None,
+        });
+        Some(parent.name.clone())
+    }
+
+    fn finish_child_file(
+        &mut self,
+        parent_id: &Arc<()>,
+        name: &str,
+        outcome: Result<FileEntry, Error>,
+    ) {
+        let Some(file) = self
+            .member
+            .as_mut()
+            .filter(|parent| Arc::ptr_eq(&parent.id, parent_id))
+            .and_then(|parent| parent.child_file.as_mut())
+            .filter(|file| file.name == name && file.outcome.is_none())
+        else {
+            return;
+        };
+        match outcome {
+            Err(error @ Error::Http(401 | 403)) => {
+                self.root = Some(Err(error));
+                self.member = None;
+            }
+            outcome => file.outcome = Some(outcome),
         }
     }
 }
@@ -248,13 +311,12 @@ impl Panel {
     }
 
     fn open_member(self, id: Arc<()>, name: &str, is_dir: bool) {
-        let Some(key) = self
+        let Some((key, member_id)) = self
             .0
             .try_update(|slot| {
                 let browse = slot.as_mut()?;
-                browse
-                    .begin_member(&id, name, is_dir)
-                    .then(|| browse.key.clone())
+                let member_id = browse.begin_member(&id, name, is_dir)?;
+                Some((browse.key.clone(), member_id))
             })
             .flatten()
         else {
@@ -279,7 +341,35 @@ impl Panel {
             };
             self.0.try_update(|slot| {
                 if let Some(browse) = slot.as_mut().filter(|browse| Arc::ptr_eq(&browse.id, &id)) {
-                    browse.finish_member(&name, outcome);
+                    browse.finish_member(&member_id, outcome);
+                }
+            });
+        });
+    }
+
+    fn open_child_file(self, id: Arc<()>, parent_id: Arc<()>, name: &str) {
+        let Some((key, parent)) = self
+            .0
+            .try_update(|slot| {
+                let browse = slot.as_mut()?;
+                let parent = browse.begin_child_file(&id, &parent_id, name)?;
+                Some((browse.key.clone(), parent))
+            })
+            .flatten()
+        else {
+            return;
+        };
+        let name = name.to_owned();
+        spawn_local(async move {
+            let outcome = api::post::<FileMetadata>(
+                &format!("{MOUNTS_PATH}/{key}/webdav-file-stat"),
+                &json!({"name": &name, "parent": &parent}),
+            )
+            .await
+            .and_then(|metadata| metadata.validate(&name));
+            self.0.try_update(|slot| {
+                if let Some(browse) = slot.as_mut().filter(|browse| Arc::ptr_eq(&browse.id, &id)) {
+                    browse.finish_child_file(&parent_id, &name, outcome);
                 }
             });
         });
@@ -293,9 +383,11 @@ impl Panel {
                 let root = self.contents(
                     browse.root.as_ref().map(Result::as_ref),
                     "WebDAV 根目录清单",
-                    Some((&browse.id, pending)),
+                    &browse.id,
+                    None,
+                    pending,
                 );
-                let member = browse.member.as_ref().map(|member| self.member_view(member));
+                let member = browse.member.as_ref().map(|member| self.member_view(&browse.id, member, pending));
                 Some(view! {
                     <section class="module-panel configuration-panel" aria-labelledby="webdav-directory-heading"
                         aria-busy=browse.pending().to_string()>
@@ -308,11 +400,18 @@ impl Panel {
         }
     }
 
-    fn member_button(self, id: &Arc<()>, member: &Member, pending: Memo<bool>) -> Option<AnyView> {
-        if !requestable_name(&member.name) {
+    fn member_button(
+        self,
+        id: &Arc<()>,
+        parent: Option<&MemberRead>,
+        member: &Member,
+        pending: Memo<bool>,
+    ) -> Option<AnyView> {
+        if !requestable_name(&member.name) || (parent.is_some() && member.is_dir) {
             return None;
         }
         let id = id.clone();
+        let parent_id = parent.map(|parent| parent.id.clone());
         let name = member.name.clone();
         let is_dir = member.is_dir;
         let action = if is_dir {
@@ -320,7 +419,9 @@ impl Panel {
         } else {
             "读取文件元数据"
         };
-        let label = if is_dir {
+        let label = if let Some(parent) = parent {
+            format!("读取 WebDAV 子目录文件元数据 · {}/{}", parent.name, name)
+        } else if is_dir {
             format!("读取 WebDAV 子目录 · {name}")
         } else {
             format!("读取 WebDAV 文件元数据 · {name}")
@@ -329,7 +430,12 @@ impl Panel {
             view! {
                 <button type="button" class="quiet" aria-label=label disabled=move || pending.get()
                     on:click=move |_| {
-                        if !pending.get_untracked() {
+                        if pending.get_untracked() {
+                            return;
+                        }
+                        if let Some(parent_id) = &parent_id {
+                            self.open_child_file(id.clone(), parent_id.clone(), &name);
+                        } else {
                             self.open_member(id.clone(), &name, is_dir);
                         }
                     }>{action}</button>
@@ -342,7 +448,9 @@ impl Panel {
         self,
         outcome: Option<Result<&Listing, &Error>>,
         table_label: &'static str,
-        controls: Option<(&Arc<()>, Memo<bool>)>,
+        id: &Arc<()>,
+        parent: Option<&MemberRead>,
+        pending: Memo<bool>,
     ) -> AnyView {
         let listing = match outcome {
             None => return status("正在读取 WebDAV 清单…").into_any(),
@@ -356,18 +464,16 @@ impl Panel {
             let name = member.name.clone();
             let kind = if member.is_dir { "目录" } else { "文件" };
             let size = file_size(member.size);
-            let action = controls.map(|(id, pending)| {
-                view! { <td>{self.member_button(id, member, pending)}</td> }
-            });
+            let action = self.member_button(id, parent, member, pending);
             view! {
-                <tr><th scope="row"><bdi>{name}</bdi></th><td>{kind}</td><td>{size}</td>{action}</tr>
+                <tr><th scope="row"><bdi>{name}</bdi></th><td>{kind}</td><td>{size}</td><td>{action}</td></tr>
             }
         }).collect_view();
         view! {
             <div class="table-scroll">
                 <table aria-label=table_label>
                     <thead><tr><th scope="col">"名称"</th><th scope="col">"类型"</th><th scope="col">"大小"</th>
-                        {controls.is_some().then(|| view! { <th scope="col">"操作"</th> })}
+                        <th scope="col">"操作"</th>
                     </tr></thead>
                     <tbody>{rows}</tbody>
                 </table>
@@ -375,7 +481,12 @@ impl Panel {
         }.into_any()
     }
 
-    fn member_view(self, member: &MemberRead) -> impl IntoView + use<> {
+    fn member_view(
+        self,
+        id: &Arc<()>,
+        member: &MemberRead,
+        pending: Memo<bool>,
+    ) -> impl IntoView + use<> {
         let name = member.name.clone();
         let heading = match member.outcome.as_ref() {
             Some(Ok(MemberDetails::Directory(_))) => "子目录",
@@ -386,28 +497,49 @@ impl Panel {
             None => status("正在读取所选 WebDAV 条目…").into_any(),
             Some(Err(error)) => status(notice(error)).into_any(),
             Some(Ok(MemberDetails::Directory(listing))) => {
-                self.contents(Some(Ok(listing)), "WebDAV 子目录清单", None)
-            }
-            Some(Ok(MemberDetails::File(file))) => {
-                let size = file_size(file.size);
-                let modified = file
-                    .modified
-                    .clone()
-                    .map(|time| {
-                        let datetime = time.clone();
-                        view! { <time datetime=datetime>{time}</time> }.into_any()
-                    })
-                    .unwrap_or_else(|| "—".into_any());
+                let entries = self.contents(
+                    Some(Ok(listing)),
+                    "WebDAV 子目录清单",
+                    id,
+                    Some(member),
+                    pending,
+                );
+                let file = member.child_file.as_ref().map(|file| {
+                    let details = match file.outcome.as_ref() {
+                        None => status("正在读取所选文件元数据…").into_any(),
+                        Some(Err(error)) => status(notice(error)).into_any(),
+                        Some(Ok(file)) => file_details(file).into_any(),
+                    };
+                    let name = file.name.clone();
+                    view! { <h4>"文件元数据 · "<bdi>{name}</bdi></h4>{details} }
+                });
                 view! {
-                    <dl class="perf-card-body perf-readings">
-                        <div><dt>"大小"</dt><dd>{size}</dd></div>
-                        <div><dt>"修改时间（UTC）"</dt><dd>{modified}</dd></div>
-                    </dl>
+                    {entries}
+                    {file}
                 }
                 .into_any()
             }
+            Some(Ok(MemberDetails::File(file))) => file_details(file).into_any(),
         };
         view! { <h3>{heading}" · "<bdi>{name}</bdi></h3>{details} }
+    }
+}
+
+fn file_details(file: &FileEntry) -> impl IntoView + use<> {
+    let size = file_size(file.size);
+    let modified = file
+        .modified
+        .clone()
+        .map(|time| {
+            let datetime = time.clone();
+            view! { <time datetime=datetime>{time}</time> }.into_any()
+        })
+        .unwrap_or_else(|| "—".into_any());
+    view! {
+        <dl class="perf-card-body perf-readings">
+            <div><dt>"大小"</dt><dd>{size}</dd></div>
+            <div><dt>"修改时间（UTC）"</dt><dd>{modified}</dd></div>
+        </dl>
     }
 }
 
@@ -462,23 +594,100 @@ mod tests {
             root: Some(Ok(listing)),
             member: None,
         };
-        assert!(!browse.begin_member(&Arc::new(()), "团队 资料", true));
-        assert!(!browse.begin_member(&id, "报告?.txt", false));
-        assert!(!browse.begin_member(&id, "a#b", true));
-        assert!(!browse.begin_member(&id, "unknown", false));
-        assert!(!browse.begin_member(&id, "团队 资料", false));
-        assert!(!browse.begin_member(&id, "报告.txt", true));
-        assert!(browse.begin_member(&id, "团队 资料", true));
-        assert!(!browse.begin_member(&id, "报告.txt", false));
+        assert!(
+            browse
+                .begin_member(&Arc::new(()), "团队 资料", true)
+                .is_none()
+        );
+        assert!(browse.begin_member(&id, "报告?.txt", false).is_none());
+        assert!(browse.begin_member(&id, "a#b", true).is_none());
+        assert!(browse.begin_member(&id, "unknown", false).is_none());
+        assert!(browse.begin_member(&id, "团队 资料", false).is_none());
+        assert!(browse.begin_member(&id, "报告.txt", true).is_none());
+        let member_id = browse.begin_member(&id, "团队 资料", true).unwrap();
+        assert!(browse.begin_member(&id, "报告.txt", false).is_none());
         assert_eq!(browse.member.as_ref().unwrap().name, "团队 资料");
-        browse.finish_member("refreshed", Err(Error::Http(403)));
+        browse.finish_member(&Arc::new(()), Err(Error::Http(403)));
         assert!(browse.pending());
-        browse.finish_member("团队 资料", Err(Error::Http(502)));
-        assert!(browse.begin_member(&id, "报告.txt", false));
-        browse.finish_member("报告.txt", Err(Error::Http(403)));
+        browse.finish_member(&member_id, Err(Error::Http(502)));
+        let member_id = browse.begin_member(&id, "报告.txt", false).unwrap();
+        browse.finish_member(&member_id, Err(Error::Http(403)));
         assert!(matches!(browse.root, Some(Err(Error::Http(403)))));
         assert!(browse.member.is_none());
-        assert!(!browse.begin_member(&id, "报告.txt", false));
+        assert!(browse.begin_member(&id, "报告.txt", false).is_none());
+    }
+
+    #[test]
+    fn webdav_child_stat_is_bound_to_the_open_directory_and_observed_regular_file() {
+        let child_listing = || {
+            parse(json!([
+                {"name": "报告.txt", "isDir": false},
+                {"name": "nested", "isDir": true},
+                {"name": "unsafe?.txt", "isDir": false}
+            ]))
+            .unwrap()
+        };
+        let id = Arc::new(());
+        let mut browse = Browse {
+            id: id.clone(),
+            key: "observed".into(),
+            mount: "Trusted storage".into(),
+            root: Some(parse(json!([{"name": "团队 资料", "isDir": true}]))),
+            member: None,
+        };
+        let parent = browse.begin_member(&id, "团队 资料", true).unwrap();
+        assert!(browse.begin_child_file(&id, &parent, "报告.txt").is_none());
+        browse.finish_member(&parent, Ok(MemberDetails::Directory(child_listing())));
+        for unobserved in ["nested", "nested/报告.txt", "unsafe?.txt", "other.txt"] {
+            assert!(browse.begin_child_file(&id, &parent, unobserved).is_none());
+        }
+        assert!(
+            browse
+                .begin_child_file(&Arc::new(()), &parent, "报告.txt")
+                .is_none()
+        );
+        assert_eq!(
+            browse.begin_child_file(&id, &parent, "报告.txt").as_deref(),
+            Some("团队 资料")
+        );
+        assert!(browse.pending());
+        assert!(browse.begin_member(&id, "团队 资料", true).is_none());
+        browse.finish_child_file(&parent, "other.txt", Err(Error::Http(403)));
+        assert!(browse.pending());
+        browse.finish_child_file(
+            &parent,
+            "报告.txt",
+            Ok(FileEntry {
+                name: "报告.txt".into(),
+                is_dir: false,
+                size: Some(12),
+                modified: None,
+            }),
+        );
+        assert!(!browse.pending());
+        assert!(matches!(
+            browse
+                .member
+                .as_ref()
+                .and_then(|member| member.child_file.as_ref())
+                .and_then(|file| file.outcome.as_ref()),
+            Some(Ok(file)) if file.size == Some(12)
+        ));
+
+        let reopened = browse.begin_member(&id, "团队 资料", true).unwrap();
+        browse.finish_member(&reopened, Ok(MemberDetails::Directory(child_listing())));
+        assert!(browse.begin_child_file(&id, &parent, "报告.txt").is_none());
+        assert!(
+            browse
+                .begin_child_file(&id, &reopened, "报告.txt")
+                .is_some()
+        );
+        browse.finish_child_file(&parent, "报告.txt", Err(Error::Http(403)));
+        assert!(browse.pending());
+        assert!(matches!(browse.root, Some(Ok(_))));
+        browse.finish_child_file(&reopened, "报告.txt", Err(Error::Http(403)));
+        assert!(matches!(browse.root, Some(Err(Error::Http(403)))));
+        assert!(browse.member.is_none());
     }
 
     #[test]
