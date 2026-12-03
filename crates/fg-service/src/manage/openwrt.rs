@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{Action, runner::CommandRunner};
 
@@ -51,6 +51,27 @@ struct Instances {
 #[derive(Deserialize)]
 struct Instance {
     running: bool,
+    #[serde(default, deserialize_with = "optional_u32")]
+    respawn_count: Option<u32>,
+    #[serde(default, deserialize_with = "optional_u32")]
+    exit_code: Option<u32>,
+}
+
+fn optional_u32<'de, D: Deserializer<'de>>(input: D) -> std::result::Result<Option<u32>, D::Error> {
+    let value = serde_json::Value::deserialize(input)?;
+    Ok(value.as_u64().and_then(|number| u32::try_from(number).ok()))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Status {
+    state: &'static str,
+    /// The resettable retry counter reported by the current procd instance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    respawn_count: Option<u32>,
+    /// The exit code reported by procd for a stopped instance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_code: Option<u32>,
 }
 
 pub(crate) fn run(runner: &impl CommandRunner, action: Action, out: &mut dyn Write) -> Result<()> {
@@ -78,13 +99,26 @@ pub(crate) fn status(runner: &impl CommandRunner, json: bool, out: &mut dyn Writ
         .ferrumgate
         .and_then(|service| service.instances)
         .and_then(|instances| instances.ferrumgate);
-    let state = match instance {
-        Some(Instance { running: true }) => "running",
-        Some(Instance { running: false }) => "stopped",
-        None => "inactive",
+    let (state, respawn_count, exit_code) = match instance {
+        Some(Instance {
+            running: true,
+            respawn_count,
+            ..
+        }) => ("running", respawn_count, None),
+        Some(Instance {
+            running: false,
+            respawn_count,
+            exit_code,
+        }) => ("stopped", respawn_count, exit_code),
+        None => ("inactive", None, None),
     };
     if json {
-        serde_json::to_writer(&mut *out, &serde_json::json!({ "state": state }))?;
+        let status = Status {
+            state,
+            respawn_count,
+            exit_code,
+        };
+        serde_json::to_writer(&mut *out, &status)?;
         writeln!(out)?;
     } else {
         writeln!(out, "{state}")?;

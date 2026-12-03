@@ -335,33 +335,56 @@ fn openwrt_reads_only_the_packaged_instance_status_without_privileges() -> Resul
         (
             r#"{"ferrumgate":{"instances":{"ferrumgate":{"running":true,"env":{"TOKEN":"fixture-private"}}}}}"#,
             "running\n",
+            r#"{"state":"running"}"#,
         ),
         (
             r#"{"ferrumgate":{"instances":{"ferrumgate":{"running":false}}}}"#,
             "stopped\n",
+            r#"{"state":"stopped"}"#,
         ),
-        (r#"{"ferrumgate":{}}"#, "inactive\n"),
         (
-            r#"{"ferrumgate":{"instances":{"other":{"running":true}}}}"#,
-            "inactive\n",
+            r#"{"ferrumgate":{"instances":{"ferrumgate":{"running":true,"pid":42,"respawn_count":0,"exit_code":7,"command":["fixture-private"]}}}}"#,
+            "running\n",
+            r#"{"state":"running","respawnCount":0}"#,
         ),
-        ("{}", "inactive\n"),
+        (
+            r#"{"ferrumgate":{"instances":{"ferrumgate":{"running":false,"respawn_count":3,"exit_code":7,"errors":["fixture-private"]}}}}"#,
+            "stopped\n",
+            r#"{"state":"stopped","respawnCount":3,"exitCode":7}"#,
+        ),
+        (
+            r#"{"ferrumgate":{"instances":{"ferrumgate":{"running":false,"respawn_count":4294967296,"exit_code":"fixture-private"}}}}"#,
+            "stopped\n",
+            r#"{"state":"stopped"}"#,
+        ),
+        (
+            r#"{"ferrumgate":{}}"#,
+            "inactive\n",
+            r#"{"state":"inactive"}"#,
+        ),
+        (
+            r#"{"ferrumgate":{"instances":{"other":{"running":true,"respawn_count":9}}}}"#,
+            "inactive\n",
+            r#"{"state":"inactive"}"#,
+        ),
+        ("{}", "inactive\n", r#"{"state":"inactive"}"#),
     ];
     for json in [false, true] {
         let mut runner = Runner::new(
             openwrt::UBUS,
-            cases.map(|(reply, _)| CommandOutput::ok(reply)),
+            cases.map(|(reply, ..)| CommandOutput::ok(reply)),
         );
         runner.root = false;
-        for (_, expected) in cases {
+        for (_, expected_plain, expected_json) in cases {
             let mut out = Vec::new();
             if json {
                 openwrt::status(&runner, true, &mut out)?;
-                let expected = serde_json::json!({ "state": expected.trim_end() });
-                assert_eq!(serde_json::from_slice::<serde_json::Value>(&out)?, expected);
+                let actual: serde_json::Value = serde_json::from_slice(&out)?;
+                let expected: serde_json::Value = serde_json::from_str(expected_json)?;
+                assert_eq!(actual, expected);
             } else {
                 openwrt::run(&runner, Action::Status, &mut out)?;
-                assert_eq!(out, expected.as_bytes());
+                assert_eq!(out, expected_plain.as_bytes());
             }
         }
         let calls = runner.calls.into_inner();
