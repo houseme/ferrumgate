@@ -143,6 +143,7 @@ struct ComposeServiceContainer {
     labels: Option<ComposeLabels>,
     #[serde(rename = "ImageID", alias = "ImageId")]
     image_id: Option<Value>,
+    health: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -152,6 +153,8 @@ struct InventoryComposeContainer {
     state: InspectionStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     image_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    health: Option<HealthStatus>,
 }
 
 #[derive(Default, Serialize)]
@@ -827,12 +830,25 @@ impl Inventory {
                     .and_then(Value::as_str)
                     .and_then(|id| parse_image_digest(id).ok())
                     .map(|digest| format!("sha256:{}", digest.to_ascii_lowercase()));
+                // Engine API v1.52 adds Health to container summaries. Older
+                // summaries can omit it, so keep health separate from State.
+                let health = container
+                    .health
+                    .as_ref()
+                    .and_then(|health| health.get("Status"))
+                    .and_then(Value::as_str)
+                    .and_then(|status| match status {
+                        "starting" => Some(HealthStatus::Starting),
+                        "healthy" => Some(HealthStatus::Healthy),
+                        "unhealthy" => Some(HealthStatus::Unhealthy),
+                        _ => None,
+                    });
                 if id.len() != 64
                     || !valid_container_id(&id)
                     || members
                         .insert(
                             id.to_ascii_lowercase(),
-                            (service, container.state, image_id),
+                            (service, container.state, image_id, health),
                         )
                         .is_some()
                 {
@@ -846,7 +862,7 @@ impl Inventory {
             }
 
             let mut services: BTreeMap<String, InventoryComposeService> = BTreeMap::new();
-            for (id, (service, state, image_id)) in members {
+            for (id, (service, state, image_id, health)) in members {
                 let summary = services.entry(service).or_default();
                 summary
                     .counts
@@ -855,6 +871,7 @@ impl Inventory {
                     id,
                     state,
                     image_id,
+                    health,
                 });
             }
             Ok(Some(

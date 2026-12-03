@@ -59,6 +59,7 @@ fn compose_services_fixture(mode: usize) -> (StatusCode, Bytes) {
     let running = json!({
         "Id":CONTAINER_ID,"State":"running","Command":"engine-private-command",
         "ImageID":format!("sha256:{}", IMAGE_ID[7..].to_ascii_uppercase()),
+        "Health":{"Status":"healthy","FailingStreak":17,"Log":["engine-private-health-log"]},
         "Image":"engine-private-registry.example/compose/web:latest",
         "Env":["engine-private-env"],"Mounts":[{"Source":"/engine-private-host"}],
         "Labels":{
@@ -96,12 +97,15 @@ fn compose_services_fixture(mode: usize) -> (StatusCode, Bytes) {
             "com.docker.compose.project":"alpha","com.docker.compose.service":"/engine-private-service",
         }})],
         _ => vec![
-            json!({"Id":SECOND_CONTAINER_ID,"State":"paused","ImageID":SECOND_IMAGE_ID,"Labels":{
+            json!({"Id":SECOND_CONTAINER_ID,"State":"paused","ImageID":SECOND_IMAGE_ID,
+                "Health":{"Status":"none","Log":["engine-private-health-log"]},"Labels":{
                 "com.docker.compose.project":"alpha","com.docker.compose.service":"web",
             }}),
             running,
             json!({"Id":THIRD_CONTAINER_ID,"State":"unexpected-engine-private-state",
-                "ImageID":{"reference":"engine-private-image-id"},"Labels":{
+                "ImageID":{"reference":"engine-private-image-id"},
+                "Health":{"Status":["engine-private-health-array"],"Log":["engine-private-health-log"]},
+                "Labels":{
                 "com.docker.compose.project":"alpha","com.docker.compose.service":"db",
             }}),
             json!({"Id":CONTAINER_ID,"State":"running","Labels":{
@@ -729,7 +733,7 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
                 {
                     "name":"web","status":"partial","containerCount":2,"runningContainers":1,
                     "containers":[
-                        {"id":CONTAINER_ID,"state":"running","imageId":IMAGE_ID},
+                        {"id":CONTAINER_ID,"state":"running","imageId":IMAGE_ID,"health":"healthy"},
                         {"id":SECOND_CONTAINER_ID,"state":"paused","imageId":SECOND_IMAGE_ID},
                     ],
                 },

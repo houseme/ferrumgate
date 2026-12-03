@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use leptos::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use wasm_bindgen_futures::spawn_local;
 
 use super::{
@@ -84,6 +84,37 @@ struct Container {
     state: String,
     #[serde(default, rename = "imageId", deserialize_with = "read_image_digest")]
     image_id: Option<String>,
+    #[serde(default, deserialize_with = "read_replica_health")]
+    health: Option<ReplicaHealth>,
+}
+
+#[derive(Clone, Copy)]
+enum ReplicaHealth {
+    Starting,
+    Healthy,
+    Unhealthy,
+}
+
+impl ReplicaHealth {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Starting => "健康检查初始化中",
+            Self::Healthy => "健康",
+            Self::Unhealthy => "不健康",
+        }
+    }
+}
+
+fn read_replica_health<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ReplicaHealth>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value.as_str() {
+        Some("starting") => Some(ReplicaHealth::Starting),
+        Some("healthy") => Some(ReplicaHealth::Healthy),
+        Some("unhealthy") => Some(ReplicaHealth::Unhealthy),
+        _ => None,
+    })
 }
 
 struct Selection {
@@ -484,10 +515,12 @@ fn service_table(
                         id: id.clone(),
                     };
                     let state = container_state_label(&container.state);
+                    let health = container.health.map(ReplicaHealth::label);
                     let image = container.image_id.clone();
                     view! {
                         <li>
                             <code style="overflow-wrap:anywhere">{id}</code>" · "{state}
+                            {health.map(|label| view! { " · "{label} })}
                             <div>{match image {
                                 Some(image) => view! {
                                     "镜像 ID "<code style="overflow-wrap:anywhere">{image}</code>
@@ -679,5 +712,29 @@ mod tests {
                 .iter()
                 .all(|container| container.image_id.is_none())
         );
+    }
+
+    #[test]
+    fn health_labels_only_use_declared_engine_states() {
+        let id = "a".repeat(64);
+        let row = |health: Value| {
+            serde_json::from_value::<Container>(json!({
+                "id": id, "state": "running", "health": health
+            }))
+            .unwrap()
+            .health
+            .map(ReplicaHealth::label)
+        };
+        assert_eq!(row(json!("starting")), Some("健康检查初始化中"));
+        assert_eq!(row(json!("healthy")), Some("健康"));
+        assert_eq!(row(json!("unhealthy")), Some("不健康"));
+        for value in [
+            json!(null),
+            json!("none"),
+            json!("private-health-probe-output"),
+            json!({"Status": "healthy", "Log": "private"}),
+        ] {
+            assert_eq!(row(value), None);
+        }
     }
 }
