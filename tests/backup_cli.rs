@@ -25,6 +25,8 @@ const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 const EXPORT_PATH: &str = "/api/system/backup";
 const PREVIEW_COMBINED: &str =
     "/api/system/restore/candidate/preview-backup-schedule-and-retention";
+const PREVIEW_RETENTION: &str = "/api/system/restore/candidate/preview-backup-retention";
+const PREVIEW_SCHEDULE: &str = "/api/system/restore/candidate/preview-backup-schedule";
 const UPLOAD_PREFLIGHT_PATH: &str = "/api/system/restore/preflight";
 const UPLOAD_RECHECK_PATH: &str = "/api/system/restore/preflight/recheck";
 const CANDIDATE_PATH: &str = "/api/system/restore/candidate";
@@ -921,9 +923,11 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
                     && parameter["required"] == true
             }));
         }
-        let policy_preview = &doc["paths"][PREVIEW_COMBINED]["post"];
-        assert_eq!(policy_preview["x-token-allowed"], false);
-        assert_eq!(policy_preview["x-upload-max-bytes"], 1024);
+        for path in [PREVIEW_COMBINED, PREVIEW_RETENTION, PREVIEW_SCHEDULE] {
+            let policy_preview = &doc["paths"][path]["post"];
+            assert_eq!(policy_preview["x-token-allowed"], false, "{path}");
+            assert_eq!(policy_preview["x-upload-max-bytes"], 1024, "{path}");
+        }
         let verify = &doc["paths"]["/api/backup/local/{name}/verify"]["post"];
         assert_eq!(verify["x-token-allowed"], false);
         assert_eq!(verify["x-upload-max-bytes"], 1024);
@@ -1542,6 +1546,34 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
                 assert_eq!(store.load_raw("backup")?, settings_before);
             }
         }
+        for (path, fields) in [
+            (PREVIEW_RETENTION, json!({"keepCount":4, "keepDays":10})),
+            (PREVIEW_SCHEDULE, json!({"schedule":"@every 24h"})),
+        ] {
+            candidate(
+                Method::POST,
+                path,
+                admin,
+                policy_identity.clone(),
+                None,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            )
+            .await?;
+            let body = candidate(
+                Method::POST,
+                path,
+                admin,
+                policy_identity.clone(),
+                Some(PREFLIGHT_PASSWORD),
+                StatusCode::OK,
+            )
+            .await?;
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body)?,
+                json!({"current": fields, "archived": fields})
+            );
+            assert_eq!(store.load_raw("backup")?, settings_before);
+        }
         std::fs::write(
             dir.path().join("fixture.json"),
             br#"{"fixture":"concurrent-config"}"#,
@@ -1812,15 +1844,17 @@ async fn restores_observed_local_backup_policy_and_can_roll_it_back() -> Result<
         )
         .await
     };
-    let preview_policy = async |identity, request: &Value| {
+    let preview_fields = async |path: &str, identity, request: &Value| {
         call(
             Method::POST,
-            PREVIEW_COMBINED,
+            path,
             identity,
             Bytes::from(request.to_string()),
         )
         .await
     };
+    let preview_policy =
+        async |identity, request: &Value| preview_fields(PREVIEW_COMBINED, identity, request).await;
 
     let stale = stage().await?;
     // Ordinary saved settings can change without writing a confirmation state.
@@ -1828,10 +1862,13 @@ async fn restores_observed_local_backup_policy_and_can_roll_it_back() -> Result<
     disk.extend_from_slice(b"\n ");
     std::fs::write(directory.path().join("backup.json"), &disk)?;
     assert_eq!(apply(admin, &stale).await?.0.status, StatusCode::CONFLICT);
-    assert_eq!(
-        preview_policy(admin, &stale).await?.0.status,
-        StatusCode::CONFLICT
-    );
+    for path in [PREVIEW_COMBINED, PREVIEW_RETENTION, PREVIEW_SCHEDULE] {
+        assert_eq!(
+            preview_fields(path, admin, &stale).await?.0.status,
+            StatusCode::CONFLICT,
+            "{path}"
+        );
+    }
     assert_eq!(store.load_raw("backup")?, Some(disk.clone()));
     let discard = format!(
         "{CANDIDATE_PATH}?candidateId={}",
@@ -1857,10 +1894,13 @@ async fn restores_observed_local_backup_policy_and_can_roll_it_back() -> Result<
         ),
     ] {
         assert_eq!(apply(identity, &selected).await?.0.status, expected);
-        assert_eq!(
-            preview_policy(identity, &selected).await?.0.status,
-            expected
-        );
+        for path in [PREVIEW_COMBINED, PREVIEW_RETENTION, PREVIEW_SCHEDULE] {
+            assert_eq!(
+                preview_fields(path, identity, &selected).await?.0.status,
+                expected,
+                "{path}"
+            );
+        }
     }
     let mut wrong = selected.clone();
     wrong["archiveSha256"] = json!("0".repeat(64));
@@ -1888,6 +1928,70 @@ async fn restores_observed_local_backup_policy_and_can_roll_it_back() -> Result<
     assert!(store.versions("backup")?.is_empty());
     fg_config::confirm::discard(directory.path());
 
+    let discard = format!(
+        "{CANDIDATE_PATH}?candidateId={}",
+        selected["candidateId"].as_str().context("selected id")?
+    );
+    assert_eq!(
+        call(Method::DELETE, &discard, admin, Bytes::new())
+            .await?
+            .0
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    for (path, settings, expected) in [
+        (
+            PREVIEW_RETENTION,
+            json!({"enable": true, "keepCount": 3, "keepDays": 42}),
+            json!({
+                "current": {"keepCount": 7, "keepDays": 0},
+                "archived": {"keepCount": 3, "keepDays": 42}
+            }),
+        ),
+        (
+            PREVIEW_SCHEDULE,
+            json!({"enable": true, "schedule": "@hourly"}),
+            json!({
+                "current": {"schedule": fg_backup::model::limits::DEFAULT_SCHEDULE},
+                "archived": {"schedule": "@hourly"}
+            }),
+        ),
+    ] {
+        std::fs::write(
+            source.path().join("backup.json"),
+            serde_json::to_vec(&json!({"settings": settings}))?,
+        )?;
+        let partial = Bytes::from(fg_backup::archive::pack_config_dir(
+            source.path(),
+            OffsetDateTime::now_utc(),
+        )?);
+        let request = stage_archive(&partial).await?;
+        let (parts, body) = preview_fields(path, admin, &request).await?;
+        assert_eq!(parts.status, StatusCode::OK, "{path}");
+        assert_eq!(parts.headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(serde_json::from_slice::<Value>(&body)?, expected);
+        assert_eq!(
+            preview_policy(admin, &request).await?.0.status,
+            StatusCode::BAD_REQUEST,
+            "{path}"
+        );
+        assert_eq!(store.load_raw("backup")?, Some(disk.clone()));
+        assert!(store.versions("backup")?.is_empty());
+        let discard = format!(
+            "{CANDIDATE_PATH}?candidateId={}",
+            request["candidateId"]
+                .as_str()
+                .context("partial candidate ID")?
+        );
+        assert_eq!(
+            call(Method::DELETE, &discard, admin, Bytes::new())
+                .await?
+                .0
+                .status,
+            StatusCode::NO_CONTENT
+        );
+    }
+    let selected = stage().await?;
     let account = store.load_raw("account")?;
     let settings = store.load_raw("ferrumgate")?;
     let tokens = store.load_raw("tokens")?;

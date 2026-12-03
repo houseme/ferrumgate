@@ -12,7 +12,11 @@ use fg_admin::RouteModels;
 use fg_admin::{ApiError, ApiJson, ApiRouter, SettingsState};
 use fg_backup::{ManagerError, Module, model::LocalSettingsUpdate};
 #[cfg(unix)]
-use fg_backup::{RestoreOptions, model::LocalBackupPolicyPreview};
+use fg_backup::{
+    RestoreOptions,
+    model::{LocalBackupPolicy, LocalBackupPolicyPreview},
+    runtime::LocalBackupFields,
+};
 use fg_config::ConfigStore;
 use fg_core::events::EventBus;
 use serde_json::json;
@@ -51,6 +55,14 @@ const RESTORE_CANDIDATE_SCHEDULE_AND_RETENTION_PATH: &str =
 #[cfg(unix)]
 const RESTORE_CANDIDATE_POLICY_PREVIEW_PATH: &str =
     "/api/system/restore/candidate/preview-backup-schedule-and-retention";
+
+#[cfg(unix)]
+const RESTORE_CANDIDATE_RETENTION_PREVIEW_PATH: &str =
+    "/api/system/restore/candidate/preview-backup-retention";
+
+#[cfg(unix)]
+const RESTORE_CANDIDATE_SCHEDULE_PREVIEW_PATH: &str =
+    "/api/system/restore/candidate/preview-backup-schedule";
 
 #[cfg(unix)]
 const UPLOAD_PREFLIGHT_PASSWORD: &str = "x-backup-password";
@@ -142,6 +154,56 @@ struct RestoreCandidateRetention {
     candidate_id: String,
     archive_sha256: String,
     configuration_revision: String,
+}
+
+#[cfg(unix)]
+#[derive(schemars::JsonSchema, serde::Serialize)]
+struct SingleBackupPolicyPreview<T> {
+    current: T,
+    archived: T,
+}
+
+#[cfg(unix)]
+impl<T: From<LocalBackupPolicy>> From<LocalBackupPolicyPreview> for SingleBackupPolicyPreview<T> {
+    fn from(preview: LocalBackupPolicyPreview) -> Self {
+        Self {
+            current: preview.current.into(),
+            archived: preview.archived.into(),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(schemars::JsonSchema, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupRetentionFields {
+    keep_count: u32,
+    keep_days: u32,
+}
+
+#[cfg(unix)]
+impl From<LocalBackupPolicy> for BackupRetentionFields {
+    fn from(policy: LocalBackupPolicy) -> Self {
+        Self {
+            keep_count: policy.keep_count,
+            keep_days: policy.keep_days,
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(schemars::JsonSchema, serde::Serialize)]
+struct BackupScheduleFields {
+    schedule: String,
+}
+
+#[cfg(unix)]
+impl From<LocalBackupPolicy> for BackupScheduleFields {
+    fn from(policy: LocalBackupPolicy) -> Self {
+        Self {
+            schedule: policy.schedule,
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -498,6 +560,27 @@ fn mount_restore_candidates(
     router: ApiRouter,
     manager: &Arc<fg_backup::BackupManager>,
 ) -> ApiRouter {
+    let router = mount_backup_policy_preview::<LocalBackupPolicyPreview>(
+        router,
+        manager,
+        RESTORE_CANDIDATE_POLICY_PREVIEW_PATH,
+        "Compare the saved and archived local backup schedule and retention settings",
+        LocalBackupFields::ScheduleAndRetention,
+    );
+    let router = mount_backup_policy_preview::<SingleBackupPolicyPreview<BackupRetentionFields>>(
+        router,
+        manager,
+        RESTORE_CANDIDATE_RETENTION_PREVIEW_PATH,
+        "Compare only the saved and archived local backup retention settings",
+        LocalBackupFields::Retention,
+    );
+    let router = mount_backup_policy_preview::<SingleBackupPolicyPreview<BackupScheduleFields>>(
+        router,
+        manager,
+        RESTORE_CANDIDATE_SCHEDULE_PREVIEW_PATH,
+        "Compare only the saved and archived local backup schedules",
+        LocalBackupFields::Schedule,
+    );
     let stage = manager.clone();
     let inspect = manager.clone();
     let discard = manager.clone();
@@ -505,7 +588,6 @@ fn mount_restore_candidates(
     let retain = manager.clone();
     let schedule = manager.clone();
     let schedule_and_retention = manager.clone();
-    let preview_policy = manager.clone();
     router
         .modeled_upload_route(
             Method::POST,
@@ -587,35 +669,6 @@ fn mount_restore_candidates(
         )
         .modeled_upload_route(
             Method::POST,
-            RESTORE_CANDIDATE_POLICY_PREVIEW_PATH,
-            "Compare the saved and archived local backup schedule and retention settings",
-            1024,
-            RouteModels::default()
-                .request::<RestoreCandidateRetention>()
-                .response::<LocalBackupPolicyPreview>()
-                .response_header("cache-control", "Policy preview responses are not stored")
-                .error_response(StatusCode::CONFLICT, "Candidate or configuration changed, or a transaction is pending"),
-            move |headers: HeaderMap, ApiJson(request): ApiJson<RestoreCandidateRetention>| async move {
-                validate_candidate_id(&request.candidate_id)?;
-                validate_preview_identities(&request.archive_sha256, &request.configuration_revision)?;
-                let password = upload_preflight_password(&headers)?;
-                let policy = preview_policy
-                    .preview_candidate_schedule_and_retention(
-                        request.candidate_id,
-                        password,
-                        &request.archive_sha256,
-                        &request.configuration_revision,
-                    )
-                    .await
-                    .map_err(candidate_error)?;
-                Ok::<_, ApiError>((
-                    [(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-                    Json(policy),
-                ))
-            },
-        )
-        .modeled_upload_route(
-            Method::POST,
             RESTORE_CANDIDATE_RETENTION_PATH,
             "Restore only the local backup retention settings after rechecking the selected candidate",
             1024,
@@ -692,6 +745,56 @@ fn mount_restore_candidates(
                 Ok::<_, ApiError>(restore_candidate_receipt(changed))
             },
         )
+}
+
+#[cfg(unix)]
+fn mount_backup_policy_preview<T>(
+    router: ApiRouter,
+    manager: &Arc<fg_backup::BackupManager>,
+    path: &str,
+    summary: &'static str,
+    fields: LocalBackupFields,
+) -> ApiRouter
+where
+    T: From<LocalBackupPolicyPreview> + schemars::JsonSchema + serde::Serialize + 'static,
+{
+    let manager = manager.clone();
+    router.modeled_upload_route(
+        Method::POST,
+        path,
+        summary,
+        1024,
+        RouteModels::default()
+            .request::<RestoreCandidateRetention>()
+            .response::<T>()
+            .response_header("cache-control", "Policy preview responses are not stored")
+            .error_response(
+                StatusCode::CONFLICT,
+                "Candidate or configuration changed, or a transaction is pending",
+            ),
+        move |headers: HeaderMap, ApiJson(request): ApiJson<RestoreCandidateRetention>| async move {
+            validate_candidate_id(&request.candidate_id)?;
+            validate_preview_identities(&request.archive_sha256, &request.configuration_revision)?;
+            let password = upload_preflight_password(&headers)?;
+            let policy = manager
+                .preview_candidate_local_policy(
+                    request.candidate_id,
+                    password,
+                    &request.archive_sha256,
+                    &request.configuration_revision,
+                    fields,
+                )
+                .await
+                .map_err(candidate_error)?;
+            Ok::<_, ApiError>((
+                [(
+                    axum::http::header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-store"),
+                )],
+                Json(T::from(policy)),
+            ))
+        },
+    )
 }
 
 #[cfg(unix)]

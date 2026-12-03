@@ -154,11 +154,11 @@ enum UploadPreflightMode {
 }
 
 #[cfg(unix)]
-enum LocalRestorePolicy {
+#[derive(Clone, Copy)]
+pub enum LocalBackupFields {
     Retention,
     Schedule,
     ScheduleAndRetention,
-    PreviewScheduleAndRetention,
 }
 
 impl Drop for RunningGuard {
@@ -1032,7 +1032,8 @@ impl BackupManager {
             password,
             archive_sha256,
             configuration_revision,
-            LocalRestorePolicy::Retention,
+            LocalBackupFields::Retention,
+            false,
         )
         .await
         .map(|(changed, _)| changed)
@@ -1053,7 +1054,8 @@ impl BackupManager {
             password,
             archive_sha256,
             configuration_revision,
-            LocalRestorePolicy::Schedule,
+            LocalBackupFields::Schedule,
+            false,
         )
         .await
         .map(|(changed, _)| changed)
@@ -1074,7 +1076,8 @@ impl BackupManager {
             password,
             archive_sha256,
             configuration_revision,
-            LocalRestorePolicy::ScheduleAndRetention,
+            LocalBackupFields::ScheduleAndRetention,
+            false,
         )
         .await
         .map(|(changed, _)| changed)
@@ -1089,12 +1092,33 @@ impl BackupManager {
         archive_sha256: &str,
         configuration_revision: &str,
     ) -> Result<LocalBackupPolicyPreview, ManagerError> {
+        self.preview_candidate_local_policy(
+            candidate_id,
+            password,
+            archive_sha256,
+            configuration_revision,
+            LocalBackupFields::ScheduleAndRetention,
+        )
+        .await
+    }
+
+    /// Compares the saved and archived policy using the selected restore's validation.
+    #[cfg(unix)]
+    pub async fn preview_candidate_local_policy(
+        self: &Arc<Self>,
+        candidate_id: String,
+        password: Option<String>,
+        archive_sha256: &str,
+        configuration_revision: &str,
+        fields: LocalBackupFields,
+    ) -> Result<LocalBackupPolicyPreview, ManagerError> {
         self.restore_candidate_local_policy(
             candidate_id,
             password,
             archive_sha256,
             configuration_revision,
-            LocalRestorePolicy::PreviewScheduleAndRetention,
+            fields,
+            true,
         )
         .await
         .map(|(_, preview)| preview)
@@ -1107,7 +1131,8 @@ impl BackupManager {
         password: Option<String>,
         archive_sha256: &str,
         configuration_revision: &str,
-        policy: LocalRestorePolicy,
+        fields: LocalBackupFields,
+        preview_only: bool,
     ) -> Result<(bool, LocalBackupPolicyPreview), ManagerError> {
         if let Some(password) = &password {
             check_preflight_password(password)?;
@@ -1134,9 +1159,8 @@ impl BackupManager {
         let manager = self.clone();
         tokio::task::spawn_blocking(move || {
             let (_permit, _lock) = (permit, lock);
-            let preview_only = matches!(policy, LocalRestorePolicy::PreviewScheduleAndRetention);
-            let restore_schedule = !matches!(policy, LocalRestorePolicy::Retention);
-            let restore_retention = !matches!(policy, LocalRestorePolicy::Schedule);
+            let restore_schedule = !matches!(fields, LocalBackupFields::Retention);
+            let restore_retention = !matches!(fields, LocalBackupFields::Schedule);
             let digest = crate::download::preflight_archive_digest(&bytes, &cancel)?;
             let zip = restore::preflight_zip(bytes, password.as_deref())?;
             let store = &manager.store;
