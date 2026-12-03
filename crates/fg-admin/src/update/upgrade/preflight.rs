@@ -408,64 +408,94 @@ mod tests {
                 StatusCode::NOT_FOUND
             );
 
-            let binary = super::super::download::release_elf_fixture();
-            let archive = super::super::download::build_test_tar_gz(&[
-                ("fgate", 0o755, &binary),
-                ("LICENSE", 0o644, b"fixture license"),
-                ("admin-ui/index.html", 0o644, b"fixture ui"),
-            ]);
-            let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(&archive));
-            let checksums = format!("{digest}  {artifact}\n");
-            let signature =
-                String::from_utf8(key.sign(checksums.as_bytes(), "fixture", "release")?)?;
-            let prepared = send(
-                address,
-                Request::post(MANIFEST_PATH)
-                    .header(header::HOST, address.to_string())
-                    .header(header::COOKIE, "fixture=session")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
+            use super::super::download::{
+                build_test_tar_gz, release_elf_fixture, release_pe_fixture,
+            };
+            let pe = release_pe_fixture();
+            let elf = release_elf_fixture();
+            for (artifact, member, binary, supplemental, format) in [
+                (
+                    artifact,
+                    "fgate",
+                    elf.as_slice(),
+                    "admin-ui/index.html",
+                    "elf",
+                ),
+                (
+                    "fgate_v1.2.3_windows_amd64.tar.gz",
+                    "fgate.exe",
+                    pe.as_slice(),
+                    "README.md",
+                    "pe",
+                ),
+            ] {
+                let archive = build_test_tar_gz(&[
+                    (member, 0o755, binary),
+                    ("LICENSE", 0o644, b"fixture license"),
+                    (supplemental, 0o644, b"fixture supplemental file"),
+                ]);
+                let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(&archive));
+                let checksums = format!("{digest}  {artifact}\n");
+                let signature =
+                    String::from_utf8(key.sign(checksums.as_bytes(), "fixture", "release")?)?;
+                let prepared = send(
+                    address,
+                    Request::post(MANIFEST_PATH)
+                        .header(header::HOST, address.to_string())
+                        .header(header::COOKIE, "fixture=session")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "artifact":artifact, "checksums":checksums, "signature":signature,
+                                "prepareUpload":true
+                            })
+                            .to_string(),
+                        ))?,
+                )
+                .await?;
+                assert_eq!(prepared.0, StatusCode::OK);
+                let archive_bytes = archive.len();
+                let staged = send(
+                    address,
+                    Request::post(STAGE)
+                        .header(header::HOST, address.to_string())
+                        .header(header::COOKIE, "fixture=session")
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .header(PROOF_HEADER, &prepared.1[PROOF_HEADER])
+                        .body(Body::from(archive))?,
+                )
+                .await?;
+                assert_eq!(staged.0, StatusCode::CREATED);
+                let current_id = staged.2["id"].as_str().unwrap();
+                assert_eq!(send(address, inspect(id)?).await?.0, StatusCode::NOT_FOUND);
+                for _ in 0..2 {
+                    let (status, headers, receipt) = send(address, inspect(current_id)?).await?;
+                    assert_eq!(status, StatusCode::OK);
+                    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+                    assert_eq!(
+                        receipt,
                         json!({
-                            "artifact":artifact, "checksums":checksums, "signature":signature,
-                            "prepareUpload":true
+                            "id":current_id, "artifact":artifact, "sha256":digest, "bytes":archive_bytes,
+                            "memberCount":3, "binaryBytes":binary.len(),
+                            "binaryFormat":format, "binaryArchitecture":"amd64",
                         })
-                        .to_string(),
-                    ))?,
-            )
-            .await?;
-            assert_eq!(prepared.0, StatusCode::OK);
-            let archive_bytes = archive.len();
-            let staged = send(
-                address,
-                Request::post(STAGE)
-                    .header(header::HOST, address.to_string())
-                    .header(header::COOKIE, "fixture=session")
-                    .header(header::CONTENT_TYPE, "application/octet-stream")
-                    .header(PROOF_HEADER, &prepared.1[PROOF_HEADER])
-                    .body(Body::from(archive))?,
-            )
-            .await?;
-            assert_eq!(staged.0, StatusCode::CREATED);
-            let current_id = staged.2["id"].as_str().unwrap();
-            assert_eq!(send(address, inspect(id)?).await?.0, StatusCode::NOT_FOUND);
-            for _ in 0..2 {
-                let (status, headers, receipt) = send(address, inspect(current_id)?).await?;
-                assert_eq!(status, StatusCode::OK);
-                assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+                    );
+                }
                 assert_eq!(
-                    receipt,
-                    json!({
-                        "id":current_id, "artifact":artifact, "sha256":digest, "bytes":archive_bytes,
-                        "memberCount":3, "binaryBytes":binary.len(),
-                        "binaryFormat":"elf", "binaryArchitecture":"amd64",
-                    })
+                    send(address, request(Method::GET, STAGE)?).await?.2,
+                    staged.2
+                );
+                assert_eq!(std::fs::read_dir(config.path())?.count(), 0);
+                assert_eq!(
+                    send(
+                        address,
+                        request(Method::DELETE, &format!("{STAGE}?id={current_id}"))?
+                    )
+                    .await?
+                    .0,
+                    StatusCode::NO_CONTENT
                 );
             }
-            assert_eq!(
-                send(address, request(Method::GET, STAGE)?).await?.2,
-                staged.2
-            );
-            assert_eq!(std::fs::read_dir(config.path())?.count(), 0);
         }
         server.abort();
         Ok(())

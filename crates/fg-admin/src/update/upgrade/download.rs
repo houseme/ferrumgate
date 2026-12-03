@@ -419,6 +419,7 @@ fn extract_binary_from_tar_gz(archive: &[u8]) -> Result<Vec<u8>> {
 pub(super) enum ExecutableFormat {
     Elf,
     MachO,
+    Pe,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema, serde::Serialize)]
@@ -449,6 +450,8 @@ pub(super) fn inspect_release_tar_gz(
     cancelled: impl Fn() -> bool,
 ) -> Result<ReleaseLayout> {
     let target = expected_release_executable(artifact)?;
+    let windows = target.is_some_and(|target| target.format == ExecutableFormat::Pe);
+    let root_binary = if windows { "fgate.exe" } else { "fgate" };
     let mut compressed = BufReader::new(InspectionReader {
         inner: input,
         cancelled: &cancelled,
@@ -553,18 +556,36 @@ pub(super) fn inspect_release_tar_gz(
             size <= MAX_UPGRADE_BINARY && (!directory || size == 0) && mode & !0o777 == 0,
             "invalid release archive member size or mode"
         );
-        if path == "fgate" {
-            let mut prefix = [0; 20];
+        if path == root_binary {
             ensure!(
-                !directory && size >= prefix.len() as u64 && mode & 0o111 != 0,
-                "missing executable fgate member"
+                !directory && mode & 0o111 != 0,
+                "invalid root executable member"
             );
-            reader.read_exact(&mut prefix)?;
-            let executable = release_executable_prefix(&prefix, size)
-                .context("invalid fgate executable header")?;
+            let executable = if windows {
+                inspect_release_pe(&mut reader, size)?;
+                ReleaseExecutable {
+                    format: ExecutableFormat::Pe,
+                    architecture: ExecutableArchitecture::Amd64,
+                }
+            } else {
+                let mut prefix = [0; 20];
+                ensure!(
+                    size >= prefix.len() as u64,
+                    "invalid fgate executable header"
+                );
+                reader.read_exact(&mut prefix)?;
+                let executable = release_executable_prefix(&prefix, size)
+                    .context("invalid fgate executable header")?;
+                skip_exact(&mut reader, size - prefix.len() as u64)?;
+                executable
+            };
             binary = Some((size, executable));
-            skip_exact(&mut reader, size - prefix.len() as u64 + tar_padding(size))?;
+            skip_exact(&mut reader, tar_padding(size))?;
         } else {
+            ensure!(
+                !windows || !path.eq_ignore_ascii_case("fgate"),
+                "unexpected Unix root executable"
+            );
             skip_exact(&mut reader, size + tar_padding(size))?;
         }
     }
@@ -583,7 +604,7 @@ pub(super) fn inspect_release_tar_gz(
             );
         }
     }
-    let (binary_bytes, executable) = binary.context("missing root fgate executable")?;
+    let (binary_bytes, executable) = binary.context("missing root executable")?;
     if let Some(target) = target {
         ensure!(
             executable == target,
@@ -632,7 +653,7 @@ fn inspect_release_pax(mut remaining: &[u8]) -> Result<()> {
 
 fn expected_release_executable(artifact: &str) -> Result<Option<ReleaseExecutable>> {
     use ExecutableArchitecture::{Amd64, Arm, Arm64};
-    use ExecutableFormat::{Elf, MachO};
+    use ExecutableFormat::{Elf, MachO, Pe};
 
     let Some(name) = artifact
         .strip_prefix("fgate_")
@@ -646,6 +667,16 @@ fn expected_release_executable(artifact: &str) -> Result<Option<ReleaseExecutabl
     else {
         return Ok(None);
     };
+    if os == "windows" {
+        ensure!(
+            !version.is_empty() && arch == "amd64",
+            "unsupported Windows release target"
+        );
+        return Ok(Some(ReleaseExecutable {
+            format: Pe,
+            architecture: Amd64,
+        }));
+    }
     if version.is_empty() {
         return Ok(None);
     }
@@ -655,13 +686,58 @@ fn expected_release_executable(artifact: &str) -> Result<Option<ReleaseExecutabl
         ("linux", "arm") => (Elf, Arm),
         ("darwin", "amd64") => (MachO, Amd64),
         ("darwin", "arm64") => (MachO, Arm64),
-        ("windows", "amd64") => bail!("Windows release archives cannot be inspected here"),
         _ => return Ok(None),
     };
     Ok(Some(ReleaseExecutable {
         format,
         architecture,
     }))
+}
+
+fn inspect_release_pe(reader: &mut impl Read, size: u64) -> Result<()> {
+    const MAX_PE_HEADER_OFFSET: u64 = 64 << 10;
+    const COFF_WITH_SIGNATURE: u64 = 24;
+    const PE32_PLUS_FIELDS: u64 = 112;
+    const SECTION_HEADER_BYTES: u64 = 40;
+    const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+    const IMAGE_FILE_EXECUTABLE_IMAGE: u16 = 0x0002;
+    const IMAGE_FILE_DLL: u16 = 0x2000;
+    const PE32_PLUS_MAGIC: u16 = 0x020b;
+
+    let mut dos = [0; 64];
+    let dos_bytes = dos.len() as u64;
+    ensure!(size >= dos_bytes, "truncated Windows executable");
+    reader.read_exact(&mut dos)?;
+    ensure!(dos[..2] == *b"MZ", "invalid Windows DOS signature");
+    // The DOS header locates the PE signature. Bound the offset and all reads
+    // by the declared tar member before consuming bytes from the stream.
+    let offset = u64::from(u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]));
+    let minimum = offset + COFF_WITH_SIGNATURE + PE32_PLUS_FIELDS;
+    ensure!(
+        (dos_bytes..=MAX_PE_HEADER_OFFSET).contains(&offset) && minimum <= size,
+        "invalid Windows PE header offset"
+    );
+    skip_exact(reader, offset - dos_bytes)?;
+    let mut header = [0; COFF_WITH_SIGNATURE as usize + 2];
+    reader.read_exact(&mut header)?;
+    ensure!(header[..4] == *b"PE\0\0", "invalid Windows PE signature");
+    let machine = u16::from_le_bytes([header[4], header[5]]);
+    let sections = u64::from(u16::from_le_bytes([header[6], header[7]]));
+    let optional_size = u64::from(u16::from_le_bytes([header[20], header[21]]));
+    let flags = u16::from_le_bytes([header[22], header[23]]);
+    let magic = u16::from_le_bytes([header[24], header[25]]);
+    ensure!(
+        machine == IMAGE_FILE_MACHINE_AMD64
+            && magic == PE32_PLUS_MAGIC
+            && flags & IMAGE_FILE_EXECUTABLE_IMAGE != 0
+            && flags & IMAGE_FILE_DLL == 0
+            && (1..=96).contains(&sections)
+            && optional_size >= PE32_PLUS_FIELDS
+            && offset + COFF_WITH_SIGNATURE + optional_size + sections * SECTION_HEADER_BYTES
+                <= size,
+        "invalid Windows PE executable header"
+    );
+    skip_exact(reader, size - offset - header.len() as u64)
 }
 
 fn release_executable_prefix(prefix: &[u8; 20], size: u64) -> Option<ReleaseExecutable> {
@@ -947,6 +1023,20 @@ pub(crate) fn release_elf_fixture() -> [u8; 64] {
     header
 }
 
+#[cfg(test)]
+pub(crate) fn release_pe_fixture() -> [u8; 512] {
+    let mut binary = [0; 512];
+    binary[..2].copy_from_slice(b"MZ");
+    binary[60..64].copy_from_slice(&128_u32.to_le_bytes());
+    binary[128..132].copy_from_slice(b"PE\0\0");
+    binary[132..134].copy_from_slice(&0x8664_u16.to_le_bytes());
+    binary[134..136].copy_from_slice(&1_u16.to_le_bytes());
+    binary[148..150].copy_from_slice(&240_u16.to_le_bytes());
+    binary[150..152].copy_from_slice(&2_u16.to_le_bytes());
+    binary[152..154].copy_from_slice(&0x020b_u16.to_le_bytes());
+    binary
+}
+
 /// Builds a valid USTAR `.tar.gz` archive containing the given `(name, mode, data)` entries.
 #[cfg(test)]
 pub(crate) fn build_test_tar_gz(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
@@ -1107,6 +1197,62 @@ mod tests {
                 architecture: Unknown,
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn windows_release_requires_the_official_target_and_bounded_executable_header() -> Result<()> {
+        const WINDOWS: &str = "fgate_v1.2.3-rc.1+build_windows_amd64.tar.gz";
+        let binary = release_pe_fixture();
+        let inspect = |name: &str, data: &[u8]| {
+            let archive = build_test_tar_gz(&[(name, 0o755, data)]);
+            inspect_release_tar_gz(archive.as_slice(), WINDOWS, || false)
+        };
+        let layout = inspect("fgate.exe", &binary)?;
+        assert_eq!((layout.member_count, layout.binary_bytes), (1, 512));
+        assert_eq!(layout.executable.format, ExecutableFormat::Pe);
+        assert_eq!(
+            layout.executable.architecture,
+            ExecutableArchitecture::Amd64
+        );
+        for wrong_member in ["fgate", "FGATE.EXE", "bin/fgate.exe"] {
+            assert!(inspect(wrong_member, &binary).is_err(), "{wrong_member}");
+        }
+        let archive = build_test_tar_gz(&[("fgate.exe", 0o755, &binary), ("FGATE", 0o644, b"")]);
+        assert!(inspect_release_tar_gz(archive.as_slice(), WINDOWS, || false).is_err());
+        let archive = build_test_tar_gz(&[("fgate.exe", 0o755, &binary)]);
+        for wrong_name in [
+            "fgate_v1.2.3_windows_arm64.tar.gz",
+            "fgate__windows_amd64.tar.gz",
+            "fgate_v1.2.3_linux_amd64.tar.gz",
+            "custom.tar.gz",
+        ] {
+            assert!(inspect_release_tar_gz(archive.as_slice(), wrong_name, || false).is_err());
+        }
+        for (offset, bytes) in [
+            (0, b"NZ".as_slice()),
+            (60, &63_u32.to_le_bytes()),
+            (60, &(65537_u32).to_le_bytes()),
+            (128, b"NE\0\0"),
+            (132, &0xaa64_u16.to_le_bytes()),
+            (134, &0_u16.to_le_bytes()),
+            (134, &97_u16.to_le_bytes()),
+            (148, &111_u16.to_le_bytes()),
+            (148, &u16::MAX.to_le_bytes()),
+            (150, &0_u16.to_le_bytes()),
+            (150, &0x2002_u16.to_le_bytes()),
+            (152, &0x010b_u16.to_le_bytes()),
+        ] {
+            let mut invalid = binary;
+            invalid[offset..offset + bytes.len()].copy_from_slice(bytes);
+            assert!(inspect("fgate.exe", &invalid).is_err(), "offset {offset}");
+        }
+        for size in [63, 151, 431] {
+            assert!(
+                inspect("fgate.exe", &binary[..size]).is_err(),
+                "size {size}"
+            );
+        }
         Ok(())
     }
 

@@ -326,7 +326,7 @@ pub(super) fn mount(
         .modeled_upload_route(
             Method::POST,
             INSPECT_PATH,
-            "Check the layout of the current staged Unix release archive",
+            "Check the layout of the current staged release archive",
             1024,
             RouteModels::default()
                 .request::<ReceiptId>()

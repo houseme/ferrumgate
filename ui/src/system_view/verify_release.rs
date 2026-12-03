@@ -90,10 +90,20 @@ struct InspectedArtifact {
 
 impl InspectedArtifact {
     fn layout_for(self, expected: &StagedReceipt) -> Result<ArchiveLayout, Error> {
+        let name = &expected.artifact.digest.artifact;
+        let windows = windows_archive_parts(name).is_some();
+        let is_pe = matches!(self.layout.binary_format, Some(ExecutableFormat::Pe));
         if self.receipt.id != expected.id
+            || !inspectable_archive(name)
             || !(1..=MAX_ARCHIVE_MEMBERS).contains(&self.layout.member_count)
             || !(20..=MAX_BINARY_BYTES).contains(&self.layout.binary_bytes)
             || self.layout.binary_format.is_some() != self.layout.binary_architecture.is_some()
+            || windows != is_pe
+            || (windows
+                && !matches!(
+                    self.layout.binary_architecture,
+                    Some(ExecutableArchitecture::Amd64)
+                ))
         {
             return Err(Error::BadResponse);
         }
@@ -118,6 +128,7 @@ struct ArchiveLayout {
 enum ExecutableFormat {
     Elf,
     MachO,
+    Pe,
 }
 
 impl ExecutableFormat {
@@ -125,6 +136,7 @@ impl ExecutableFormat {
         match self {
             Self::Elf => "ELF",
             Self::MachO => "Mach-O",
+            Self::Pe => "PE",
         }
     }
 }
@@ -236,6 +248,20 @@ fn artifact_name(filename: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
         && !filename.ends_with('.')
         && !filename.contains("..")
+}
+
+fn windows_archive_parts(filename: &str) -> Option<(&str, &str)> {
+    let name = filename.strip_prefix("fgate_")?.strip_suffix(".tar.gz")?;
+    let mut fields = name.rsplitn(3, '_');
+    let (arch, os, version) = (fields.next()?, fields.next()?, fields.next()?);
+    (os == "windows").then_some((version, arch))
+}
+
+fn inspectable_archive(filename: &str) -> bool {
+    artifact_name(filename)
+        && filename.ends_with(".tar.gz")
+        && windows_archive_parts(filename)
+            .is_none_or(|(version, arch)| !version.is_empty() && arch == "amd64")
 }
 
 fn valid_hex(value: &str, len: usize) -> bool {
@@ -533,7 +559,7 @@ pub(super) fn VerifyReleaseView() -> impl IntoView {
                 confirm_discard: false,
                 inspection,
             } if !matches!(inspection, Inspection::Pending)
-                && receipt.artifact.digest.artifact.ends_with(".tar.gz") =>
+                && inspectable_archive(&receipt.artifact.digest.artifact) =>
             {
                 Some(Rc::clone(receipt))
             }
@@ -652,7 +678,7 @@ pub(super) fn VerifyReleaseView() -> impl IntoView {
                             <p class="help" role="status">"本次归档结构检查通过。"</p>
                             <dl>
                                 <dt>"归档成员数"</dt><dd>{layout.member_count}</dd>
-                                <dt>"fgate 大小（字节）"</dt><dd>{layout.binary_bytes}</dd>
+                                <dt>"可执行文件大小（字节）"</dt><dd>{layout.binary_bytes}</dd>
                                 {layout.binary_format.zip(layout.binary_architecture).map(|(format, architecture)| view! {
                                     <dt>"二进制格式"</dt><dd>{format.label()}</dd>
                                     <dt>"二进制架构"</dt><dd>{architecture.label()}</dd>
@@ -670,7 +696,7 @@ pub(super) fn VerifyReleaseView() -> impl IntoView {
                         }.into_any()
                     } else {
                         view! {
-                            {receipt.artifact.digest.artifact.ends_with(".tar.gz").then(|| view! {
+                            {inspectable_archive(&receipt.artifact.digest.artifact).then(|| view! {
                                 <button class="quiet" type="button" disabled=matches!(inspection, Inspection::Pending)
                                     on:click=inspect>"检查归档结构"</button>
                             })}
@@ -875,6 +901,65 @@ mod tests {
                 "{field}"
             );
         }
+    }
+
+    #[test]
+    fn windows_inspection_accepts_only_the_published_target_and_pe_amd64() {
+        let filename = "fgate_v1.2.3-rc.1+build_windows_amd64.tar.gz";
+        assert!(inspectable_archive(filename));
+        assert!(inspectable_archive("fgate_v1.2.3_linux_amd64.tar.gz"));
+        assert!(inspectable_archive("fixture.tar.gz"));
+        for invalid in [
+            "fgate__windows_amd64.tar.gz",
+            "fgate_v1.2.3_windows_arm64.tar.gz",
+            "fgate_v1.2.3_windows_amd64.zip",
+            "../fgate_v1.2.3_windows_amd64.tar.gz",
+        ] {
+            assert!(!inspectable_archive(invalid), "{invalid}");
+        }
+        let mut response = json!({
+            "id": "9".repeat(32),
+            "artifact": filename,
+            "sha256": "a".repeat(64),
+            "bytes": 23,
+            "memberCount": 3,
+            "binaryBytes": 512,
+            "binaryFormat": "pe",
+            "binaryArchitecture": "amd64",
+        });
+        let receipt: StagedReceipt = serde_json::from_value(response.clone()).unwrap();
+        let layout = serde_json::from_value::<InspectedArtifact>(response.clone())
+            .unwrap()
+            .layout_for(&receipt)
+            .unwrap();
+        assert_eq!(
+            layout.binary_format.map(ExecutableFormat::label),
+            Some("PE")
+        );
+        response["binaryArchitecture"] = json!("arm64");
+        assert!(
+            serde_json::from_value::<InspectedArtifact>(response.clone())
+                .unwrap()
+                .layout_for(&receipt)
+                .is_err()
+        );
+        response["binaryArchitecture"] = json!("amd64");
+        response["binaryFormat"] = json!("elf");
+        assert!(
+            serde_json::from_value::<InspectedArtifact>(response.clone())
+                .unwrap()
+                .layout_for(&receipt)
+                .is_err()
+        );
+        response["binaryFormat"] = json!("pe");
+        response["artifact"] = json!("fixture.tar.gz");
+        let receipt: StagedReceipt = serde_json::from_value(response.clone()).unwrap();
+        assert!(
+            serde_json::from_value::<InspectedArtifact>(response)
+                .unwrap()
+                .layout_for(&receipt)
+                .is_err()
+        );
     }
 
     #[test]

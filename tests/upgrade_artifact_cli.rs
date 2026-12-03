@@ -123,7 +123,7 @@ async fn release_artifact_verification_requires_admin_session_and_build_trust() 
     let layout = &inspect["responses"]["200"]["content"]["application/json"]["schema"];
     assert_eq!(
         layout["properties"]["binaryFormat"]["enum"],
-        json!(["elf", "mach-o"])
+        json!(["elf", "mach-o", "pe"])
     );
     assert_eq!(
         layout["properties"]["binaryArchitecture"]["enum"],
