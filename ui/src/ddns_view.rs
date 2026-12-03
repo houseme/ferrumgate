@@ -674,7 +674,7 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
                 >"刷新任务"</button>
             </div>
             <GlobalSettingsView/>
-            <provider_catalog::ProviderCatalog/>
+            <provider_catalog::ProviderCatalog tasks/>
             <section class="module-panel configuration-panel">
                 <h2>"当前 DDNS 任务"</h2>
                 {move || group_edit.refresh_needed.get().then(|| {

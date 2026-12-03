@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
+
 use leptos::prelude::*;
 use serde::Deserialize;
 
-use super::{ddns_notice, status};
+use super::{Load, Task, ddns_notice, status};
 use crate::api::{self, Error};
 
 const PROVIDERS_PATH: &str = "api/ddns/providers";
@@ -92,8 +94,23 @@ fn project_catalog(response: Vec<ProviderReply>) -> Result<Vec<Provider>, Error>
     Ok(providers)
 }
 
+fn enabled_task_counts(tasks: &Load<Vec<Task>>) -> Option<BTreeMap<&'static str, usize>> {
+    let Load::Ready(tasks) = tasks else {
+        return None;
+    };
+    let mut counts = BTreeMap::new();
+    for task in tasks {
+        if task.enable
+            && let Some(&name) = PROVIDER_NAMES.iter().find(|&&name| name == task.provider)
+        {
+            *counts.entry(name).or_default() += 1;
+        }
+    }
+    Some(counts)
+}
+
 #[component]
-pub(super) fn ProviderCatalog() -> impl IntoView {
+pub(super) fn ProviderCatalog(tasks: RwSignal<Load<Vec<Task>>>) -> impl IntoView {
     let catalog = Action::new_local(|_: &()| async {
         api::get::<Vec<ProviderReply>>(PROVIDERS_PATH)
             .await
@@ -123,19 +140,29 @@ pub(super) fn ProviderCatalog() -> impl IntoView {
                     None => ().into_any(),
                     Some(Err(reason)) => status(reason),
                     Some(Ok(providers)) if providers.is_empty() => status("暂无已识别的 DNS 提供商。"),
-                    Some(Ok(providers)) => catalog_table(providers).into_any(),
+                    Some(Ok(providers)) => {
+                        let counts = tasks.with(enabled_task_counts);
+                        catalog_table(providers, counts.as_ref()).into_any()
+                    }
                 })
             }}
         </section>
     }
 }
 
-fn catalog_table(providers: &[Provider]) -> impl IntoView + use<> {
+fn catalog_table(
+    providers: &[Provider],
+    counts: Option<&BTreeMap<&'static str, usize>>,
+) -> impl IntoView + use<> {
     let rows = providers
         .iter()
         .map(|provider| {
             let name = provider.name;
             let compiled = provider.capabilities.is_some();
+            let enabled_tasks = counts.map_or_else(
+                || "不可用".to_owned(),
+                |counts| counts.get(name).copied().unwrap_or(0).to_string(),
+            );
             let capabilities = match provider.capabilities {
                 Some(caps) => {
                     let labels = CAPABILITIES
@@ -156,6 +183,7 @@ fn catalog_table(providers: &[Provider]) -> impl IntoView + use<> {
                     <th scope="row">{name}</th>
                     <td>{if compiled { "已编译" } else { "未编译" }}</td>
                     <td>{capabilities}</td>
+                    <td>{enabled_tasks}</td>
                 </tr>
             }
         })
@@ -170,7 +198,8 @@ fn catalog_table(providers: &[Provider]) -> impl IntoView + use<> {
         <div class="configuration-table">
             <table aria-label="DNS 提供商能力清单">
                 <thead><tr><th scope="col">"提供商"</th><th scope="col">"编译状态"</th>
-                    <th scope="col">"支持的能力"</th></tr></thead>
+                    <th scope="col">"支持的能力"</th>
+                    <th scope="col">"配置已启用的任务数"</th></tr></thead>
                 <tbody>{rows}</tbody>
             </table>
         </div>
@@ -180,6 +209,39 @@ fn catalog_table(providers: &[Provider]) -> impl IntoView + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_enabled_current_tasks_for_recognized_providers_only() {
+        let task = |key, provider, enable| {
+            serde_json::from_value::<Task>(serde_json::json!({
+                "key": key,
+                "name": key,
+                "enable": enable,
+                "group": "",
+                "provider": provider,
+                "recordCount": 0,
+            }))
+            .unwrap()
+        };
+        let tasks = Load::Ready(vec![
+            task("wan", "cloudflare", true),
+            task("backup", "cloudflare", true),
+            task("draft", "cloudflare", false),
+            task("disabled", "dnspod", false),
+            task("unknown", "https://private.invalid/", true),
+            task("disabled-build", "route53", true),
+        ]);
+        assert_eq!(
+            enabled_task_counts(&tasks),
+            Some(BTreeMap::from([("cloudflare", 2), ("route53", 1)]))
+        );
+        assert_eq!(
+            enabled_task_counts(&Load::Ready(Vec::new())),
+            Some(BTreeMap::new())
+        );
+        assert_eq!(enabled_task_counts(&Load::Pending), None);
+        assert_eq!(enabled_task_counts(&Load::Failed("fixture")), None);
+    }
 
     #[test]
     fn projects_the_compiled_and_omitted_provider_wire_shapes() {
