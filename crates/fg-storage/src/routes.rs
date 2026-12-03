@@ -10,6 +10,7 @@
 //! - `POST /api/storage/mounts/{key}/webdav-check` (fixed HTTPS collection check)
 //! - `POST /api/storage/mounts/{key}/webdav-list` (read-only fixed HTTPS collection members)
 //! - `POST /api/storage/mounts/{key}/webdav-list-child` (read-only members of one child collection)
+//! - `POST /api/storage/mounts/{key}/webdav-file-stat` (metadata for one direct root file)
 //! - `POST /api/storage/mounts/test`
 //! - `POST /api/storage/mounts-delete`
 //! - `PUT /api/storage/mounts-enable`
@@ -107,6 +108,7 @@ pub(crate) fn mount_admin(
     }
     let remote = manager.clone();
     let remote_budget = budget.clone();
+    let child_outbound = outbound.clone();
     let router = router.modeled_upload_route(
         Method::POST,
         "/api/storage/mounts/{key}/webdav-list-child",
@@ -122,9 +124,35 @@ pub(crate) fn mount_admin(
             managed_webdav(
                 remote,
                 remote_budget,
-                outbound,
+                child_outbound,
                 path,
                 WebDavOperation::List(Some(child.name)),
+            )
+            .await
+        },
+    );
+    let remote = manager.clone();
+    let remote_budget = budget.clone();
+    let router = router.modeled_upload_route(
+        Method::POST,
+        "/api/storage/mounts/{key}/webdav-file-stat",
+        "Read metadata for one direct file of a read-only HTTPS WebDAV root",
+        1024,
+        RouteModels::default()
+            .request::<WebDavChild>()
+            .response::<WebDavFileMetadata>(),
+        move |path: Result<Path<String>, PathRejection>,
+              uri: Uri,
+              ApiJson(file): ApiJson<WebDavChild>| async move {
+            if uri.query().is_some() || !crate::fs::webdav::valid_managed_child_name(&file.name) {
+                return bad_request("WebDAV file metadata requires one valid file name");
+            }
+            managed_webdav(
+                remote,
+                remote_budget,
+                outbound,
+                path,
+                WebDavOperation::FileStat(file.name),
             )
             .await
         },
@@ -616,10 +644,19 @@ struct WebDavChild {
     name: String,
 }
 
+#[derive(serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct WebDavFileMetadata {
+    kind: &'static str,
+    read_only: bool,
+    entry: crate::fs::webdav::ManagedDavFile,
+}
+
 #[derive(Clone)]
 enum WebDavOperation {
     Check,
     List(Option<String>),
+    FileStat(String),
 }
 
 async fn managed_webdav(
@@ -657,7 +694,9 @@ async fn managed_webdav(
         return managed_busy();
     };
     let request = async {
-        use crate::fs::webdav::{check_managed_root, list_managed_collection};
+        use crate::fs::webdav::{
+            check_managed_root, list_managed_collection, stat_managed_root_file,
+        };
         match &operation {
             WebDavOperation::Check => {
                 check_managed_root(&mount).await?;
@@ -667,6 +706,14 @@ async fn managed_webdav(
                 let entries =
                     list_managed_collection(&mount, child.as_deref(), max_entries).await?;
                 Ok(json!({"kind": "webdav", "readOnly": true, "entries": entries}))
+            }
+            WebDavOperation::FileStat(name) => {
+                let entry = stat_managed_root_file(&mount, name).await?;
+                Ok(json!(WebDavFileMetadata {
+                    kind: "webdav",
+                    read_only: true,
+                    entry,
+                }))
             }
         }
     };
@@ -681,6 +728,7 @@ async fn managed_webdav(
                     WebDavOperation::Check => "WebDAV root check timed out",
                     WebDavOperation::List(None) => "WebDAV root listing timed out",
                     WebDavOperation::List(Some(_)) => "WebDAV child listing timed out",
+                    WebDavOperation::FileStat(_) => "WebDAV file metadata timed out",
                 };
                 fg_admin::ApiError::new(StatusCode::GATEWAY_TIMEOUT, message).into_response()
             }

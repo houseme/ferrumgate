@@ -19,7 +19,7 @@ use hyper::{
 };
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use time::{
-    OffsetDateTime,
+    OffsetDateTime, UtcOffset,
     format_description::well_known::{Rfc2822, Rfc3339},
 };
 use tokio::{
@@ -66,6 +66,7 @@ const CHECK_CA_LIMIT: usize = 16 * 1024;
 const MANAGED_LIST_LIMIT: usize = 256;
 const MANAGED_MEMBER_NAME_LIMIT: usize = 255;
 const MANAGED_LIST_BODY: &str = r#"<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/></D:prop></D:propfind>"#;
+const MANAGED_FILE_STAT_BODY: &str = r#"<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/><D:getlastmodified/></D:prop></D:propfind>"#;
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,9 +76,25 @@ pub(crate) struct ManagedDavEntry {
     size: Option<u64>,
 }
 
+#[derive(serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ManagedDavFile {
+    name: String,
+    is_dir: bool,
+    size: Option<u64>,
+    /// Last-modified timestamp reported by the server, in UTC RFC 3339.
+    modified: Option<String>,
+}
+
+enum ManagedDavTarget<'a> {
+    Root,
+    ChildCollection(&'a str),
+    RootFile(&'a str),
+}
+
 /// Checks the one configured HTTPS collection without opening a general remote filesystem.
 pub(crate) async fn check_managed_root(mount: &Mount) -> Result<(), FsError> {
-    let (target, xml) = managed_propfind(mount, None, "0", PROPFIND_BODY).await?;
+    let (target, xml) = managed_propfind(mount, ManagedDavTarget::Root, "0", PROPFIND_BODY).await?;
     let collection = extract_first_element(&xml, "multistatus").is_some_and(|multistatus| {
         extract_all_elements(&multistatus, "response")
             .iter()
@@ -92,8 +109,24 @@ pub(crate) async fn list_managed_collection(
     child: Option<&str>,
     max_entries: usize,
 ) -> Result<Vec<ManagedDavEntry>, FsError> {
-    let (target, xml) = managed_propfind(mount, child, "1", MANAGED_LIST_BODY).await?;
+    let member = child.map_or(ManagedDavTarget::Root, ManagedDavTarget::ChildCollection);
+    let (target, xml) = managed_propfind(mount, member, "1", MANAGED_LIST_BODY).await?;
     parse_managed_list(&xml, &target, max_entries.min(MANAGED_LIST_LIMIT))
+}
+
+/// Reads metadata for one direct regular file under the configured HTTPS root.
+pub(crate) async fn stat_managed_root_file(
+    mount: &Mount,
+    name: &str,
+) -> Result<ManagedDavFile, FsError> {
+    let (target, xml) = managed_propfind(
+        mount,
+        ManagedDavTarget::RootFile(name),
+        "0",
+        MANAGED_FILE_STAT_BODY,
+    )
+    .await?;
+    parse_managed_file(&xml, &target, name)
 }
 
 pub(crate) fn valid_managed_child_name(name: &str) -> bool {
@@ -108,7 +141,7 @@ pub(crate) fn valid_managed_child_name(name: &str) -> bool {
 
 async fn managed_propfind(
     mount: &Mount,
-    child: Option<&str>,
+    member: ManagedDavTarget<'_>,
     depth: &'static str,
     body: &'static str,
 ) -> Result<(Url, String), FsError> {
@@ -123,13 +156,17 @@ async fn managed_propfind(
     if !target.path().ends_with('/') {
         target.set_path(&format!("{}/", target.path()));
     }
-    if let Some(child) = child {
-        target
+    if let ManagedDavTarget::ChildCollection(name) | ManagedDavTarget::RootFile(name) = member {
+        if !valid_managed_child_name(name) {
+            return Err(FsError::PathTraversal("invalid WebDAV member name".into()));
+        }
+        let mut segments = target
             .path_segments_mut()
-            .map_err(|_| invalid_check_url())?
-            .pop_if_empty()
-            .push(child)
-            .push("");
+            .map_err(|_| invalid_check_url())?;
+        segments.pop_if_empty().push(name);
+        if matches!(member, ManagedDavTarget::ChildCollection(_)) {
+            segments.push("");
+        }
     }
     let pem = mount.webdav_check_ca_pem.as_ref().ok_or_else(|| {
         FsError::Unsupported("WebDAV check requires an explicitly trusted CA".into())
@@ -258,17 +295,70 @@ fn managed_member_href(response: &str, target: &Url) -> Result<Url, FsError> {
     Ok(href)
 }
 
+fn parse_managed_file(xml: &str, target: &Url, name: &str) -> Result<ManagedDavFile, FsError> {
+    let multistatus = extract_all_elements(xml, "multistatus");
+    let [multistatus] = multistatus.as_slice() else {
+        return Err(check_failed());
+    };
+    let responses = extract_all_elements(multistatus, "response");
+    let [response] = responses.as_slice() else {
+        return Err(check_failed());
+    };
+    let href = managed_member_href(response, target)?;
+    if !percent_decode_str(href.path()).eq(percent_decode_str(target.path())) {
+        return Err(check_failed());
+    }
+    let (is_dir, size) = managed_member_properties(response)?;
+    if is_dir {
+        return Err(check_failed());
+    }
+    let mut modified = None;
+    for part in extract_all_elements(response, "propstat") {
+        if let Some(props) = successful_member_properties(&part)? {
+            for timestamp in extract_all_elements(&props, "getlastmodified") {
+                let parsed = parse_dav_date(&unescape_xml(timestamp.trim()))
+                    .and_then(|value| value.checked_to_offset(UtcOffset::UTC))
+                    .ok_or_else(check_failed)?;
+                if modified
+                    .replace(parsed)
+                    .is_some_and(|previous| previous != parsed)
+                {
+                    return Err(check_failed());
+                }
+            }
+        }
+    }
+    let modified = modified
+        .map(|value| value.format(&Rfc3339))
+        .transpose()
+        .map_err(|_| check_failed())?;
+    Ok(ManagedDavFile {
+        name: name.to_owned(),
+        is_dir,
+        size,
+        modified,
+    })
+}
+
+fn successful_member_properties(part: &str) -> Result<Option<String>, FsError> {
+    if extract_first_element(part, "status")
+        .is_some_and(|status| status.split_ascii_whitespace().nth(1) == Some("200"))
+    {
+        return extract_first_element(part, "prop")
+            .map(Some)
+            .ok_or_else(check_failed);
+    }
+    Ok(None)
+}
+
 fn managed_member_properties(response: &str) -> Result<(bool, Option<u64>), FsError> {
     let mut kind = None;
     let mut size = None;
     for part in extract_all_elements(response, "propstat") {
-        if !extract_first_element(&part, "status")
-            .is_some_and(|status| status.split_ascii_whitespace().nth(1) == Some("200"))
-        {
+        let Some(props) = successful_member_properties(&part)? else {
             continue;
-        }
-        let props = extract_first_element(&part, "prop").ok_or_else(check_failed)?;
-        if let Some(resource_type) = extract_first_element(&props, "resourcetype") {
+        };
+        for resource_type in extract_all_elements(&props, "resourcetype") {
             let is_dir = has_element(&resource_type, "collection");
             if (!is_dir && !resource_type.trim().is_empty())
                 || kind
@@ -278,7 +368,7 @@ fn managed_member_properties(response: &str) -> Result<(bool, Option<u64>), FsEr
                 return Err(check_failed());
             }
         }
-        if let Some(length) = extract_first_element(&props, "getcontentlength") {
+        for length in extract_all_elements(&props, "getcontentlength") {
             let length = length.trim().parse().map_err(|_| check_failed())?;
             if size
                 .replace(length)
@@ -946,8 +1036,8 @@ pub fn parse_multistatus(
             }
             if let Some(mod_str) = extract_first_element(&prop_body, "getlastmodified") {
                 let cleaned = unescape_xml(mod_str.trim());
-                if let Some(st) = parse_dav_timestamp(&cleaned) {
-                    modified = Some(st);
+                if let Some(date) = parse_dav_date(&cleaned) {
+                    modified = Some(SystemTime::from(date));
                 }
             }
             if let Some(ct_str) = extract_first_element(&prop_body, "getcontenttype") {
@@ -978,14 +1068,10 @@ pub fn parse_multistatus(
     Ok(entries)
 }
 
-fn parse_dav_timestamp(raw: &str) -> Option<SystemTime> {
-    if let Ok(dt) = OffsetDateTime::parse(raw, &Rfc2822) {
-        return Some(SystemTime::from(dt));
-    }
-    if let Ok(dt) = OffsetDateTime::parse(raw, &Rfc3339) {
-        return Some(SystemTime::from(dt));
-    }
-    None
+fn parse_dav_date(raw: &str) -> Option<OffsetDateTime> {
+    OffsetDateTime::parse(raw, &Rfc2822)
+        .or_else(|_| OffsetDateTime::parse(raw, &Rfc3339))
+        .ok()
 }
 
 /// Checks if `xml` contains an opening or self-closing tag with local name `local_name`.
@@ -1151,6 +1237,61 @@ fn unescape_xml(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_file_metadata_requires_one_exact_regular_file_response() {
+        let target = Url::parse("https://example.test/dav/report.txt").unwrap();
+        let response = |href, properties| {
+            format!(
+                "<D:response><D:href>{href}</D:href><D:propstat><D:prop>{properties}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+            )
+        };
+        let parse = |responses: &str| {
+            parse_managed_file(
+                &format!(r#"<D:multistatus xmlns:D="DAV:">{responses}</D:multistatus>"#),
+                &target,
+                "report.txt",
+            )
+        };
+        let kind = "<D:resourcetype/>";
+        let file = response("/dav/%72eport.txt", kind);
+        let metadata = parse(&file).unwrap();
+        assert_eq!(metadata.name, "report.txt");
+        assert!(!metadata.is_dir);
+        assert_eq!(metadata.size, None);
+        assert_eq!(metadata.modified, None);
+
+        for href in [
+            "/dav/report.txt/",
+            "/dav/other.txt",
+            "/dav/sub/report.txt",
+            "/dav/sub%2Freport.txt",
+            "/dav/sub/%2E%2E/report.txt",
+            "https://elsewhere.test/dav/report.txt",
+        ] {
+            assert!(parse(&response(href, kind)).is_err(), "{href}");
+        }
+        assert!(parse(&format!("{file}{file}")).is_err());
+        for properties in [
+            "<D:resourcetype><D:collection/></D:resourcetype>",
+            "<D:resourcetype/><D:getcontentlength>-5</D:getcontentlength>",
+            "<D:resourcetype/><D:getcontentlength>1</D:getcontentlength><D:getcontentlength>2</D:getcontentlength>",
+            "<D:resourcetype/><D:getlastmodified>unknown</D:getlastmodified>",
+            "<D:resourcetype/><D:getlastmodified>9999-12-31T23:59:59-23:59</D:getlastmodified>",
+            "<D:resourcetype/><D:getlastmodified>2026-12-02T22:23:45Z</D:getlastmodified><D:getlastmodified>2026-12-02T12:23:45Z</D:getlastmodified>",
+        ] {
+            assert!(parse(&response("/dav/report.txt", properties)).is_err());
+        }
+        let timestamp = "Wed, 02 Dec 2026 22:23:45 GMT";
+        let timed = response(
+            "/dav/report.txt",
+            &format!("{kind}<D:getlastmodified>{timestamp}</D:getlastmodified>"),
+        );
+        assert_eq!(
+            parse(&timed).unwrap().modified.as_deref(),
+            Some("2026-12-02T22:23:45Z"),
+        );
+    }
 
     #[test]
     fn parse_multistatus_handles_prefixes_entities_and_filters_self() {
