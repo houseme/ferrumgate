@@ -15,7 +15,10 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use hyper::{
     Method, StatusCode,
     body::{Body, Bytes, Frame},
-    header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderValue, RANGE},
+    header::{
+        ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
+        CONTENT_TYPE, HeaderValue, RANGE,
+    },
 };
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use time::{
@@ -63,6 +66,7 @@ const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 
 const CHECK_BODY_LIMIT: usize = 64 * 1024;
 const CHECK_CA_LIMIT: usize = 16 * 1024;
+const DOWNLOAD_BODY_LIMIT: usize = 1024 * 1024;
 const MANAGED_LIST_LIMIT: usize = 256;
 const MANAGED_MEMBER_NAME_LIMIT: usize = 255;
 const MANAGED_LIST_BODY: &str = r#"<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/></D:prop></D:propfind>"#;
@@ -97,7 +101,8 @@ enum ManagedDavTarget<'a> {
 
 /// Checks the one configured HTTPS collection without opening a general remote filesystem.
 pub(crate) async fn check_managed_root(mount: &Mount) -> Result<(), FsError> {
-    let (target, xml) = managed_propfind(mount, ManagedDavTarget::Root, "0", PROPFIND_BODY).await?;
+    let (client, target) = managed_endpoint(mount, ManagedDavTarget::Root)?;
+    let xml = managed_propfind(&client, mount, &target, "0", PROPFIND_BODY).await?;
     let collection = extract_first_element(&xml, "multistatus").is_some_and(|multistatus| {
         extract_all_elements(&multistatus, "response")
             .iter()
@@ -113,7 +118,8 @@ pub(crate) async fn list_managed_collection(
     max_entries: usize,
 ) -> Result<Vec<ManagedDavEntry>, FsError> {
     let member = child.map_or(ManagedDavTarget::Root, ManagedDavTarget::ChildCollection);
-    let (target, xml) = managed_propfind(mount, member, "1", MANAGED_LIST_BODY).await?;
+    let (client, target) = managed_endpoint(mount, member)?;
+    let xml = managed_propfind(&client, mount, &target, "1", MANAGED_LIST_BODY).await?;
     parse_managed_list(&xml, &target, max_entries.min(MANAGED_LIST_LIMIT))
 }
 
@@ -123,14 +129,63 @@ pub(crate) async fn stat_managed_file(
     parent: Option<&str>,
     name: &str,
 ) -> Result<ManagedDavFile, FsError> {
-    let (target, xml) = managed_propfind(
-        mount,
-        ManagedDavTarget::File { parent, name },
-        "0",
-        MANAGED_FILE_STAT_BODY,
-    )
-    .await?;
+    let (client, target) = managed_endpoint(mount, ManagedDavTarget::File { parent, name })?;
+    let xml = managed_propfind(&client, mount, &target, "0", MANAGED_FILE_STAT_BODY).await?;
     parse_managed_file(&xml, &target, name)
+}
+
+/// Buffers one verified file so an incomplete or oversized response is never forwarded.
+pub(crate) async fn download_managed_file(
+    mount: &Mount,
+    parent: Option<&str>,
+    name: &str,
+) -> Result<Vec<u8>, FsError> {
+    let (client, target) = managed_endpoint(mount, ManagedDavTarget::File { parent, name })?;
+    let xml = managed_propfind(&client, mount, &target, "0", MANAGED_FILE_STAT_BODY).await?;
+    let metadata = parse_managed_file(&xml, &target, name)?;
+    let limit = DOWNLOAD_BODY_LIMIT as u64;
+    let too_large = || FsError::TooLarge { limit };
+    if metadata.size.is_some_and(|size| size > limit) {
+        return Err(too_large());
+    }
+
+    let failed = || FsError::Backend("WebDAV file download failed".into());
+    let mut response = managed_request(&client, mount, Method::GET, target)
+        .header(ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+        .map_err(|_| failed())?;
+    if response.status() != StatusCode::OK
+        || response.headers().contains_key(CONTENT_RANGE)
+        || response
+            .headers()
+            .get_all(CONTENT_ENCODING)
+            .iter()
+            .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return Err(failed());
+    }
+    let length = response.content_length();
+    if length.is_some_and(|size| size > limit) {
+        return Err(too_large());
+    }
+    if matches!((metadata.size, length), (Some(expected), Some(actual)) if expected != actual) {
+        return Err(failed());
+    }
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| failed())? {
+        if chunk.len() > DOWNLOAD_BODY_LIMIT - bytes.len() {
+            return Err(too_large());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let actual = bytes.len() as u64;
+    if metadata.size.is_some_and(|size| size != actual) || length.is_some_and(|size| size != actual)
+    {
+        return Err(failed());
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn valid_managed_child_name(name: &str) -> bool {
@@ -143,12 +198,10 @@ pub(crate) fn valid_managed_child_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
-async fn managed_propfind(
+fn managed_endpoint(
     mount: &Mount,
     member: ManagedDavTarget<'_>,
-    depth: &'static str,
-    body: &'static str,
-) -> Result<(Url, String), FsError> {
+) -> Result<(reqwest::Client, Url), FsError> {
     let mut target = validate::validate_webdav_url(&mount.url).map_err(|_| invalid_check_url())?;
     if target.scheme() != "https"
         || !target.username().is_empty()
@@ -203,16 +256,38 @@ async fn managed_propfind(
         .tls_certs_only(certificates)
         .build()
         .map_err(|_| check_failed())?;
+    Ok((client, target))
+}
+
+fn managed_request(
+    client: &reqwest::Client,
+    mount: &Mount,
+    method: Method,
+    target: Url,
+) -> reqwest::RequestBuilder {
+    let request = client.request(method, target);
+    if mount.username.is_empty() && mount.password.is_empty() {
+        request
+    } else {
+        request.basic_auth(&mount.username, Some(&mount.password))
+    }
+}
+
+async fn managed_propfind(
+    client: &reqwest::Client,
+    mount: &Mount,
+    target: &Url,
+    depth: &'static str,
+    body: &'static str,
+) -> Result<String, FsError> {
     let method = Method::from_bytes(b"PROPFIND").map_err(|_| check_failed())?;
-    let mut request = client
-        .request(method, target.clone())
+    let mut response = managed_request(client, mount, method, target.clone())
         .header("Depth", depth)
         .header(CONTENT_TYPE, "application/xml; charset=utf-8")
-        .body(body);
-    if !mount.username.is_empty() || !mount.password.is_empty() {
-        request = request.basic_auth(&mount.username, Some(&mount.password));
-    }
-    let mut response = request.send().await.map_err(|_| check_failed())?;
+        .body(body)
+        .send()
+        .await
+        .map_err(|_| check_failed())?;
     if response.status() != StatusCode::MULTI_STATUS
         || response
             .content_length()
@@ -227,10 +302,7 @@ async fn managed_propfind(
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok((
-        target,
-        String::from_utf8(bytes).map_err(|_| check_failed())?,
-    ))
+    String::from_utf8(bytes).map_err(|_| check_failed())
 }
 
 fn parse_managed_list(

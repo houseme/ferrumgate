@@ -11,6 +11,7 @@
 //! - `POST /api/storage/mounts/{key}/webdav-list` (read-only fixed HTTPS collection members)
 //! - `POST /api/storage/mounts/{key}/webdav-list-child` (read-only members of one child collection)
 //! - `POST /api/storage/mounts/{key}/webdav-file-stat` (metadata for one root or child file)
+//! - `POST /api/storage/mounts/{key}/webdav-file-download` (bounded attachment for one root or child file)
 //! - `POST /api/storage/mounts/test`
 //! - `POST /api/storage/mounts-delete`
 //! - `PUT /api/storage/mounts-enable`
@@ -43,7 +44,8 @@ use axum::{
     http::{
         HeaderMap, HeaderValue, Method, StatusCode, Uri,
         header::{
-            ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
+            ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
+            CONTENT_TYPE, RANGE, X_CONTENT_TYPE_OPTIONS,
         },
     },
     response::{IntoResponse, Response},
@@ -133,6 +135,7 @@ pub(crate) fn mount_admin(
     );
     let remote = manager.clone();
     let remote_budget = budget.clone();
+    let stat_outbound = outbound.clone();
     let router = router.modeled_upload_route(
         Method::POST,
         "/api/storage/mounts/{key}/webdav-file-stat",
@@ -144,23 +147,45 @@ pub(crate) fn mount_admin(
         move |path: Result<Path<String>, PathRejection>,
               uri: Uri,
               ApiJson(file): ApiJson<WebDavFile>| async move {
-            use crate::fs::webdav::valid_managed_child_name;
-
-            if uri.query().is_some()
-                || !valid_managed_child_name(&file.name)
-                || file
-                    .parent
-                    .as_deref()
-                    .is_some_and(|parent| !valid_managed_child_name(parent))
-            {
+            if uri.query().is_some() || !file.valid_names() {
                 return bad_request("WebDAV file metadata requires valid file and parent names");
+            }
+            managed_webdav(
+                remote,
+                remote_budget,
+                stat_outbound,
+                path,
+                WebDavOperation::FileStat(file),
+            )
+            .await
+        },
+    );
+    let remote = manager.clone();
+    let remote_budget = budget.clone();
+    let router = router.modeled_upload_route(
+        Method::POST,
+        "/api/storage/mounts/{key}/webdav-file-download",
+        "Download one verified file of at most 1 MiB as an attachment from a read-only HTTPS WebDAV root or named child directory",
+        1024,
+        RouteModels::default()
+            .request::<WebDavFile>()
+            .binary_response()
+            .response_header("Content-Disposition", "Safe attachment filename")
+            .response_header("Cache-Control", "Prevents caching the attachment")
+            .error_response(StatusCode::PAYLOAD_TOO_LARGE, "File exceeds 1 MiB"),
+        move |path: Result<Path<String>, PathRejection>,
+              uri: Uri,
+              headers: HeaderMap,
+              ApiJson(file): ApiJson<WebDavFile>| async move {
+            if uri.query().is_some() || headers.contains_key(RANGE) || !file.valid_names() {
+                return bad_request("WebDAV download requires valid file and parent names without a query or range");
             }
             managed_webdav(
                 remote,
                 remote_budget,
                 outbound,
                 path,
-                WebDavOperation::FileStat(file),
+                WebDavOperation::FileDownload(file),
             )
             .await
         },
@@ -661,6 +686,15 @@ struct WebDavFile {
     parent: Option<String>,
 }
 
+impl WebDavFile {
+    fn valid_names(&self) -> bool {
+        use crate::fs::webdav::valid_managed_child_name;
+
+        valid_managed_child_name(&self.name)
+            && self.parent.as_deref().is_none_or(valid_managed_child_name)
+    }
+}
+
 #[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct WebDavFileMetadata {
@@ -674,6 +708,7 @@ enum WebDavOperation {
     Check,
     List(Option<String>),
     FileStat(WebDavFile),
+    FileDownload(WebDavFile),
 }
 
 async fn managed_webdav(
@@ -707,28 +742,53 @@ async fn managed_webdav(
     if policy.has_changed().is_err() || policy.borrow_and_update().restrict_outbound {
         return restricted();
     }
-    let Ok(_permit) = budget.try_acquire_owned() else {
+    let Ok(permit) = budget.try_acquire_owned() else {
         return managed_busy();
     };
     let request = async {
-        use crate::fs::webdav::{check_managed_root, list_managed_collection, stat_managed_file};
+        use crate::fs::webdav::{
+            check_managed_root, download_managed_file, list_managed_collection, stat_managed_file,
+        };
         match &operation {
             WebDavOperation::Check => {
                 check_managed_root(&mount).await?;
-                Ok(json!({"ok": true, "kind": "webdav", "readOnly": true}))
+                Ok(Json(json!({"ok": true, "kind": "webdav", "readOnly": true})).into_response())
             }
             WebDavOperation::List(child) => {
                 let entries =
                     list_managed_collection(&mount, child.as_deref(), max_entries).await?;
-                Ok(json!({"kind": "webdav", "readOnly": true, "entries": entries}))
+                Ok(
+                    Json(json!({"kind": "webdav", "readOnly": true, "entries": entries}))
+                        .into_response(),
+                )
             }
             WebDavOperation::FileStat(file) => {
                 let entry = stat_managed_file(&mount, file.parent.as_deref(), &file.name).await?;
-                Ok(json!(WebDavFileMetadata {
+                Ok(Json(WebDavFileMetadata {
                     kind: "webdav",
                     read_only: true,
                     entry,
-                }))
+                })
+                .into_response())
+            }
+            WebDavOperation::FileDownload(file) => {
+                let bytes =
+                    download_managed_file(&mount, file.parent.as_deref(), &file.name).await?;
+                let length = bytes.len();
+                let mut response = Response::new(Body::new(AsyncReadHttpBody::new(
+                    Box::new(io::Cursor::new(bytes)),
+                    Some(permit),
+                )));
+                let headers = response.headers_mut();
+                headers.insert(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                );
+                headers.insert(CONTENT_LENGTH, HeaderValue::from(length));
+                headers.insert(CONTENT_DISPOSITION, file_attachment(&file.name));
+                headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+                Ok(response)
             }
         }
     };
@@ -736,7 +796,11 @@ async fn managed_webdav(
         biased;
         _ = policy.wait_for(|settings| settings.restrict_outbound) => restricted(),
         result = tokio::time::timeout(Duration::from_secs(5), request) => match result {
-            Ok(Ok(response)) => Json(response).into_response(),
+            Ok(Ok(response)) => response,
+            Ok(Err(FsError::TooLarge { .. })) if matches!(operation, WebDavOperation::FileDownload(_)) => {
+                fg_admin::ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "WebDAV file exceeds the 1 MiB download limit")
+                    .into_response()
+            }
             Ok(Err(error)) => fs_error_response(error),
             Err(_) => {
                 let message = match operation {
@@ -744,6 +808,7 @@ async fn managed_webdav(
                     WebDavOperation::List(None) => "WebDAV root listing timed out",
                     WebDavOperation::List(Some(_)) => "WebDAV child listing timed out",
                     WebDavOperation::FileStat(_) => "WebDAV file metadata timed out",
+                    WebDavOperation::FileDownload(_) => "WebDAV file download timed out",
                 };
                 fg_admin::ApiError::new(StatusCode::GATEWAY_TIMEOUT, message).into_response()
             }
@@ -1818,6 +1883,11 @@ async fn file_download(
             h.insert(CONTENT_RANGE, val);
         }
     }
+    h.insert(CONTENT_DISPOSITION, file_attachment(&filename));
+    resp
+}
+
+fn file_attachment(filename: &str) -> HeaderValue {
     let safe_name: String = filename
         .chars()
         .map(|c| match c {
@@ -1830,12 +1900,9 @@ async fn file_download(
         // RFC 8187 permits percent-encoding any character outside attr-char.
         const FILENAME_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'.').remove(b'-').remove(b'_');
         disposition.push_str("; filename*=UTF-8''");
-        disposition.extend(utf8_percent_encode(&filename, FILENAME_ESCAPE));
+        disposition.extend(utf8_percent_encode(filename, FILENAME_ESCAPE));
     }
-    let attachment = HeaderValue::from_str(&disposition)
-        .unwrap_or_else(|_| HeaderValue::from_static("attachment"));
-    h.insert(CONTENT_DISPOSITION, attachment);
-    resp
+    HeaderValue::from_str(&disposition).unwrap_or_else(|_| HeaderValue::from_static("attachment"))
 }
 
 async fn file_upload(

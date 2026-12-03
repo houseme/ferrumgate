@@ -152,10 +152,21 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
     const CHILD_STAT: u8 = 19;
     const CHILD_STAT_OTHER: u8 = 20;
     const CHILD_STAT_HOLD: u8 = 21;
+    const DOWNLOAD_ROOT: u8 = 22;
+    const DOWNLOAD_CHILD: u8 = 23;
+    const DOWNLOAD_LARGE_STAT: u8 = 24;
+    const DOWNLOAD_LARGE_BODY: u8 = 25;
+    const DOWNLOAD_REDIRECT: u8 = 26;
+    const DOWNLOAD_PARTIAL: u8 = 27;
+    const DOWNLOAD_ENCODED: u8 = 28;
+    const DOWNLOAD_MISMATCH: u8 = 29;
+    const DOWNLOAD_WRONG_FILE: u8 = 30;
+    const DOWNLOAD_HOLD: u8 = 31;
     const CHECK: &str = "/api/storage/mounts/dav/webdav-check";
     const LIST: &str = "/api/storage/mounts/dav/webdav-list";
     const CHILD: &str = "/api/storage/mounts/dav/webdav-list-child";
     const STAT: &str = "/api/storage/mounts/dav/webdav-file-stat";
+    const DOWNLOAD: &str = "/api/storage/mounts/dav/webdav-file-download";
     const ROOT_XML: &str = r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
     const FILE_XML: &str = r#"<D:response><D:href>/dav/report%20%26%20notes.txt</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>19</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#;
     const DIR_XML: &str = r#"<D:response><D:href>sub/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#;
@@ -188,6 +199,8 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                         TokioIo::new(stream),
                         service_fn(move |request: Request<hyper::body::Incoming>| {
                             let mode = mode.load(Ordering::Relaxed);
+                            let download_get =
+                                mode >= DOWNLOAD_ROOT && request.method() == Method::GET;
                             let depth = if (LIST_READY..=CHILD_HOLD).contains(&mode) {
                                 "1"
                             } else {
@@ -195,25 +208,58 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                             };
                             let target = match mode {
                                 CHILD_READY..=CHILD_HOLD => "/dav/sub/",
-                                FILE_STAT..=FILE_STAT_HOLD => "/dav/report%20&%20notes.txt",
-                                CHILD_STAT..=CHILD_STAT_HOLD => "/dav/sub%20&%20docs/report%20&%20notes.txt",
+                                FILE_STAT..=FILE_STAT_HOLD | DOWNLOAD_ROOT | DOWNLOAD_LARGE_STAT..=DOWNLOAD_HOLD => "/dav/report%20&%20notes.txt",
+                                CHILD_STAT..=CHILD_STAT_HOLD | DOWNLOAD_CHILD => "/dav/sub%20&%20docs/report%20&%20notes.txt",
                                 _ => "/dav/",
                             };
-                            let valid = request.method().as_str() == "PROPFIND"
+                            let method_and_headers = if download_get {
+                                request.headers().get(header::ACCEPT_ENCODING).is_some_and(|value| value == "identity")
+                                    && !request.headers().contains_key("depth")
+                                    && !request.headers().contains_key(header::RANGE)
+                            } else {
+                                request.method().as_str() == "PROPFIND"
+                                    && request.headers().get("depth").is_some_and(|value| value == depth)
+                            };
+                            let valid = method_and_headers
                                 && request
                                     .uri()
                                     .path_and_query()
                                     .is_some_and(|path| path == target)
                                 && request
                                     .headers()
-                                    .get("depth")
-                                    .is_some_and(|value| value == depth)
-                                && request
-                                    .headers()
                                     .get(header::AUTHORIZATION)
                                     .is_some_and(|value| value == "Basic dXNlcjpwYXNz");
                             let _ = seen.send((mode, valid));
                             async move {
+                                if download_get {
+                                    if mode == DOWNLOAD_HOLD {
+                                        std::future::pending::<()>().await;
+                                    }
+                                    let mut answer = Response::builder().status(StatusCode::OK);
+                                    let body = match mode {
+                                        DOWNLOAD_REDIRECT => {
+                                            answer = answer.status(StatusCode::FOUND)
+                                                .header(header::LOCATION, "/other/");
+                                            Bytes::new()
+                                        }
+                                        DOWNLOAD_LARGE_BODY => {
+                                            answer = answer.header(header::TRANSFER_ENCODING, "chunked");
+                                            Bytes::from(vec![0; 1024 * 1024 + 1])
+                                        }
+                                        DOWNLOAD_PARTIAL => {
+                                            answer = answer.status(StatusCode::PARTIAL_CONTENT)
+                                                .header(header::CONTENT_RANGE, "bytes 0-2/19");
+                                            Bytes::from_static(b"tru")
+                                        }
+                                        DOWNLOAD_ENCODED => {
+                                            answer = answer.header(header::CONTENT_ENCODING, "gzip");
+                                            Bytes::from_static(b"trusted report body")
+                                        }
+                                        DOWNLOAD_MISMATCH => Bytes::from_static(b"short content"),
+                                        _ => Bytes::from_static(b"trusted report body"),
+                                    };
+                                    return Ok::<_, Infallible>(answer.body(Full::new(body)).unwrap());
+                                }
                                 if matches!(mode, HOLD | LIST_HOLD | CHILD_HOLD | FILE_STAT_HOLD | CHILD_STAT_HOLD) {
                                     std::future::pending::<()>().await;
                                 }
@@ -281,6 +327,16 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                             CHILD_STAT => file.replace("/dav/report", "/dav/sub%20%26%20docs/report"),
                                             CHILD_STAT_OTHER => file.replace("/dav/report", "/dav/other/report"),
                                             _ => file,
+                                        };
+                                        format!(r#"<D:multistatus xmlns:D="DAV:">{file}</D:multistatus>"#)
+                                    }
+                                    DOWNLOAD_ROOT..=DOWNLOAD_HOLD => {
+                                        let file = match mode {
+                                            DOWNLOAD_CHILD => FILE_XML.replace("/dav/report", "/dav/sub%20%26%20docs/report"),
+                                            DOWNLOAD_LARGE_STAT => FILE_XML.replace(">19<", ">1048577<"),
+                                            DOWNLOAD_LARGE_BODY => FILE_XML.replace("<D:getcontentlength>19</D:getcontentlength>", ""),
+                                            DOWNLOAD_WRONG_FILE => FILE_XML.replace("/dav/report", "/dav/other/report"),
+                                            _ => FILE_XML.to_owned(),
                                         };
                                         format!(r#"<D:multistatus xmlns:D="DAV:">{file}</D:multistatus>"#)
                                     }
@@ -664,6 +720,102 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
         tokio::try_join!(stat_inflight, restrict_after_stat)?;
         assert!(traffic.try_recv().is_err());
     }
+
+    assert_eq!(child(DOWNLOAD, FILE).await?.0, StatusCode::FORBIDDEN);
+    set_restricted(false).await?;
+    for (auth, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(reader.as_str()), StatusCode::FORBIDDEN),
+        (Some(writer.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            request(admin, Method::POST, DOWNLOAD, auth, None, Some(CHILD_FILE))
+                .await?
+                .0,
+            expected
+        );
+    }
+    assert_eq!(
+        request_with_credentials(
+            admin,
+            Method::POST,
+            DOWNLOAD,
+            Some((header::COOKIE, &cookie)),
+            Some("bytes=0-3"),
+            Some(FILE),
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        child(DOWNLOAD, r#"{"name":"report.txt","parent":"sub/other"}"#)
+            .await?
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let query = format!("{DOWNLOAD}?path=other");
+    assert_eq!(child(&query, FILE).await?.0, StatusCode::BAD_REQUEST);
+    assert!(traffic.try_recv().is_err());
+
+    for (file, success) in [(FILE, DOWNLOAD_ROOT), (CHILD_FILE, DOWNLOAD_CHILD)] {
+        mode.store(success, Ordering::Relaxed);
+        let (status, headers, body) = child(DOWNLOAD, file).await?;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body, b"trusted report body".as_slice());
+        assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
+        assert_eq!(headers[header::CONTENT_LENGTH], "19");
+        assert_eq!(
+            headers[header::CONTENT_DISPOSITION],
+            "attachment; filename=\"report & notes.txt\""
+        );
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(traffic.try_recv()?, (success, true));
+        assert_eq!(traffic.try_recv()?, (success, true));
+        assert!(traffic.try_recv().is_err());
+    }
+
+    for (failure, expected, requests) in [
+        (DOWNLOAD_LARGE_STAT, StatusCode::PAYLOAD_TOO_LARGE, 1),
+        (DOWNLOAD_LARGE_BODY, StatusCode::PAYLOAD_TOO_LARGE, 2),
+        (DOWNLOAD_REDIRECT, StatusCode::BAD_GATEWAY, 2),
+        (DOWNLOAD_PARTIAL, StatusCode::BAD_GATEWAY, 2),
+        (DOWNLOAD_ENCODED, StatusCode::BAD_GATEWAY, 2),
+        (DOWNLOAD_MISMATCH, StatusCode::BAD_GATEWAY, 2),
+        (DOWNLOAD_WRONG_FILE, StatusCode::BAD_GATEWAY, 1),
+    ] {
+        mode.store(failure, Ordering::Relaxed);
+        let (status, headers, body) = child(DOWNLOAD, FILE).await?;
+        assert_eq!(status, expected, "{failure}: {body:?}");
+        assert!(!headers.contains_key(header::CONTENT_DISPOSITION));
+        assert!(!std::str::from_utf8(&body)?.contains("report"));
+        for _ in 0..requests {
+            assert_eq!(traffic.try_recv()?, (failure, true));
+        }
+        assert!(traffic.try_recv().is_err());
+    }
+
+    mode.store(DOWNLOAD_HOLD, Ordering::Relaxed);
+    let download_inflight = async {
+        let (status, headers, _) = child(DOWNLOAD, FILE).await?;
+        anyhow::ensure!(
+            status == StatusCode::FORBIDDEN && !headers.contains_key(header::CONTENT_DISPOSITION),
+            "file download was not cancelled"
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    let restrict_after_get = async {
+        for _ in 0..2 {
+            assert_eq!(
+                timeout(DEADLINE, traffic.recv()).await?,
+                Some((DOWNLOAD_HOLD, true))
+            );
+        }
+        set_restricted(true).await
+    };
+    tokio::try_join!(download_inflight, restrict_after_get)?;
+    assert!(traffic.try_recv().is_err());
 
     fgate.kill().await?;
     server.abort();

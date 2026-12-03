@@ -313,7 +313,11 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
             .strip_prefix("mounts/")
             .and_then(|item| item.split_once('/'))
             .is_some_and(|(key, action)| {
-                !key.is_empty() && matches!(action, "webdav-list-child" | "webdav-file-stat")
+                !key.is_empty()
+                    && matches!(
+                        action,
+                        "webdav-list-child" | "webdav-file-stat" | "webdav-file-download"
+                    )
             })
     {
         return Access::SessionOnly;

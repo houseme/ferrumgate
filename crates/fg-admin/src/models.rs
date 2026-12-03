@@ -104,6 +104,14 @@ impl RouteModels {
         self
     }
 
+    /// Documents a binary response without setting a streaming policy.
+    pub fn binary_response(mut self) -> Self {
+        self.response = Some(
+            json!({"application/octet-stream":{"schema":{"type":"string","format":"binary"}}}),
+        );
+        self
+    }
+
     /// Overrides the documented success status (200 by default).
     pub fn response_status(mut self, status: StatusCode) -> Self {
         assert!(
