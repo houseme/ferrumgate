@@ -223,6 +223,22 @@ pub(crate) async fn post<T: DeserializeOwned>(
     json(&checked("POST", path, Some(encode(data)?), None).await?).await
 }
 
+pub(crate) async fn post_with_signal<T: DeserializeOwned>(
+    path: &str,
+    data: &impl Serialize,
+    signal: web_sys::AbortSignal,
+) -> Result<T, Error> {
+    let body = serde_json::to_string(data).map_err(|_| Error::BadResponse)?;
+    let response = checked(
+        "POST",
+        path,
+        Some(RequestBody::Json(body, Some(signal), None)),
+        None,
+    )
+    .await?;
+    json(&response).await
+}
+
 pub(crate) const MAX_WEBDAV_DOWNLOAD_BYTES: u64 = 1024 * 1024;
 
 pub(crate) async fn post_webdav_download(

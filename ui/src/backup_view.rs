@@ -1001,7 +1001,7 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
             </section>
             {move || selection.with(|selection| selection.as_ref().map(preflight_panel))}
             {move || verification.archive.get().map(|archive| view! {
-                <VerificationPanel archive verifying=verification.running/>
+                <VerificationPanel archive verification/>
             })}
         </section>
     }
@@ -1315,9 +1315,15 @@ fn archive_table(
         <div class="list-pagination">
             <span role="status">{page_status}</span>
             <button class="quiet" type="button" disabled=current == 1
-                on:click=move |_| query.update(|query| query.page = current.saturating_sub(1))>"上一页"</button>
+                on:click=move |_| batch(|| {
+                    verification.archive.set(None);
+                    query.update(|query| query.page = current.saturating_sub(1));
+                })>"上一页"</button>
             <button class="quiet" type="button" disabled={current >= count}
-                on:click=move |_| query.update(|query| query.page = current.saturating_add(1))>"下一页"</button>
+                on:click=move |_| batch(|| {
+                    verification.archive.set(None);
+                    query.update(|query| query.page = current.saturating_add(1));
+                })>"下一页"</button>
         </div>
     }
     .into_any()
@@ -1470,12 +1476,21 @@ fn retention_table(
 }
 
 #[component]
-fn VerificationPanel(archive: ArchiveToVerify, verifying: RwSignal<bool>) -> impl IntoView {
+fn VerificationPanel(archive: ArchiveToVerify, verification: VerificationState) -> impl IntoView {
+    let verifying = verification.running;
     let digest = NodeRef::<html::Input>::new();
-    let result = RwSignal::new(None::<Result<VerificationResult, Error>>);
+    let result = RwSignal::new(None::<&'static str>);
+    let active = StoredValue::new_local(None::<AbortController>);
     digest.on_load(|input| {
         let _ = input.focus();
     });
+    let cancel = move || {
+        if let Some(controller) = active.try_update_value(Option::take).flatten() {
+            controller.abort();
+            let _ = verifying.try_set(false);
+        }
+    };
+    on_cleanup(cancel);
 
     let submit = move |event: SubmitEvent| {
         event.prevent_default();
@@ -1489,13 +1504,34 @@ fn VerificationPanel(archive: ArchiveToVerify, verifying: RwSignal<bool>) -> imp
         if !valid_sha256(&sha256) {
             return;
         }
-        verifying.set(true);
-        result.set(None);
+        let Ok(controller) = AbortController::new() else {
+            result.set(Some("此浏览器无法启动可取消的核验请求。"));
+            return;
+        };
+        let signal = controller.signal();
+        batch(|| {
+            active.set_value(Some(controller));
+            verifying.set(true);
+            result.set(None);
+        });
         let path = archive.path.clone();
         spawn_local(async move {
-            let response = api::post(&path, &VerificationRequest { sha256 }).await;
+            let response = api::post_with_signal::<VerificationResult>(
+                &path,
+                &VerificationRequest { sha256 },
+                signal.clone(),
+            )
+            .await;
+            if signal.aborted() || active.try_update_value(Option::take).flatten().is_none() {
+                return;
+            }
+            let message = match response {
+                Ok(result) if result.matches => "SHA-256 匹配。",
+                Ok(_) => "SHA-256 不匹配。",
+                Err(error) => verification_notice(&error),
+            };
             batch(|| {
-                let _ = result.try_set(Some(response));
+                let _ = result.try_set(Some(message));
                 let _ = verifying.try_set(false);
             });
         });
@@ -1509,16 +1545,21 @@ fn VerificationPanel(archive: ArchiveToVerify, verifying: RwSignal<bool>) -> imp
                     pattern="[0-9A-Fa-f]{64}" autocomplete="off" spellcheck="false"
                     readonly=move || verifying.get() on:input=move |_| result.set(None)/>
                 <button type="submit" class="quiet" disabled=move || verifying.get()>"开始核验"</button>
+                {move || verifying.get().then(|| view! {
+                    <button type="button" class="quiet" on:click=move |_| batch(|| {
+                        cancel();
+                        result.set(Some("已取消核验。"));
+                    })>"取消核验"</button>
+                })}
+                <button type="button" class="quiet" on:click=move |_| {
+                    verification.archive.set(None);
+                }>"关闭核验"</button>
             </form>
             {move || {
                 let message = if verifying.get() {
                     Some("正在核验归档…")
                 } else {
-                    result.with(|result| result.as_ref().map(|result| match result {
-                        Ok(result) if result.matches => "SHA-256 匹配。",
-                        Ok(_) => "SHA-256 不匹配。",
-                        Err(error) => verification_notice(error),
-                    }))
+                    result.get()
                 };
                 message.map(|message| view! { <p class="help" role="status">{message}</p> })
             }}
