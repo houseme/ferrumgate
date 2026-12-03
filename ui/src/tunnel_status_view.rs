@@ -6,7 +6,54 @@ use crate::api::{self, Error};
 mod cloudflare_activation;
 mod frp_activation;
 
+// Matches the production Cloudflare Tunnel inventory ceiling.
+const MAX_CLOUDFLARE_TUNNELS: usize = 256;
+const CLOUDFLARE_MODES: [&str; 3] = ["令牌隧道", "Quick Tunnel", "未知模式"];
+
 type Labels = [&'static str; 4];
+
+#[derive(Deserialize)]
+struct CloudflareTunnel {
+    enable: bool,
+    mode: Option<CloudflareMode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum CloudflareMode {
+    Token,
+    Quick,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ConfiguredTunnels {
+    enabled: usize,
+    disabled: usize,
+}
+
+fn cloudflare_startup_counts(
+    tunnels: Vec<CloudflareTunnel>,
+) -> Result<[ConfiguredTunnels; 3], Error> {
+    if tunnels.len() > MAX_CLOUDFLARE_TUNNELS {
+        return Err(Error::BadResponse);
+    }
+    let mut counts = [ConfiguredTunnels::default(); 3];
+    for tunnel in tunnels {
+        let mode = match tunnel.mode {
+            Some(CloudflareMode::Token) => 0,
+            Some(CloudflareMode::Quick) => 1,
+            Some(CloudflareMode::Unknown) | None => 2,
+        };
+        if tunnel.enable {
+            counts[mode].enabled += 1;
+        } else {
+            counts[mode].disabled += 1;
+        }
+    }
+    Ok(counts)
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -197,7 +244,69 @@ pub fn TunnelStatusView(administrator: bool) -> impl IntoView {
                 }}
             </section>
             <frp_activation::ClientActivationPanel administrator/>
+            <CloudflareStartupPanel/>
             <cloudflare_activation::ActivationPanel administrator/>
+        </section>
+    }
+}
+
+#[component]
+fn CloudflareStartupPanel() -> impl IntoView {
+    let inventory = Action::new_local(|_: &()| async {
+        api::get("api/cloudflared/tunnels")
+            .await
+            .and_then(cloudflare_startup_counts)
+    });
+    let pending = inventory.pending();
+    let result = inventory.value();
+    view! {
+        <section class="module-panel configuration-panel" aria-labelledby="cloudflare-startup-heading"
+            aria-busy=move || pending.get().to_string()>
+            <h2 id="cloudflare-startup-heading">"Cloudflare Tunnel 启动配置"</h2>
+            <button type="button" class="quiet" disabled=move || pending.get()
+                on:click=move |_| {
+                    if !pending.get_untracked() {
+                        inventory.dispatch(());
+                    }
+                }>
+                {move || if result.with(Option::is_some) { "刷新 Cloudflare 启动配置" } else { "读取 Cloudflare 启动配置" }}
+            </button>
+            {move || {
+                if pending.get() {
+                    return view! { <p role="status">"正在读取启动配置…"</p> }.into_any();
+                }
+                result.with(|value| match value {
+                    None => ().into_any(),
+                    Some(Err(error)) => {
+                        let notice = match error {
+                            Error::Http(401) => "会话已失效，请重新登录。",
+                            Error::Http(403) => "当前会话无权读取启动配置。",
+                            Error::Http(404 | 405) => "启动配置接口不可用。",
+                            _ => error.notice(),
+                        };
+                        view! { <p role="status">{notice}</p> }.into_any()
+                    }
+                    Some(Ok(counts)) if *counts == [ConfiguredTunnels::default(); 3] => {
+                        view! { <p role="status">"暂无已加载的隧道配置。"</p> }.into_any()
+                    }
+                    Some(Ok(counts)) => {
+                        let rows = CLOUDFLARE_MODES.into_iter().zip(*counts)
+                            .filter(|(_, count)| *count != ConfiguredTunnels::default())
+                            .map(|(mode, count)| view! {
+                                <tr><th scope="row">{mode}</th><td>{count.enabled}</td><td>{count.disabled}</td></tr>
+                            }).collect_view();
+                        view! {
+                            <div class="configuration-table">
+                                <table aria-label="Cloudflare Tunnel 启动配置统计">
+                                    <thead><tr><th scope="col">"隧道模式"</th><th scope="col">"配置启用"</th>
+                                        <th scope="col">"配置停用"</th></tr></thead>
+                                    <tbody>{rows}</tbody>
+                                </table>
+                            </div>
+                        }.into_any()
+                    }
+                })
+            }}
         </section>
     }
 }
@@ -205,6 +314,63 @@ pub fn TunnelStatusView(administrator: bool) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloudflare_startup_counts_project_only_fixed_modes_and_switches() {
+        let entries = serde_json::from_str(
+            r#"[
+            {"mode":"token","enable":true,"name":"https://private.example","key":"fixture"},
+            {"mode":"token","enable":false,"group":"private group"},
+            {"mode":"quick","enable":true,"runtimeActive":false},
+            {"mode":"future","enable":true,"quickUrl":"https://private.example"},
+            {"enable":false}
+        ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cloudflare_startup_counts(entries).unwrap(),
+            [
+                ConfiguredTunnels {
+                    enabled: 1,
+                    disabled: 1
+                },
+                ConfiguredTunnels {
+                    enabled: 1,
+                    disabled: 0
+                },
+                ConfiguredTunnels {
+                    enabled: 1,
+                    disabled: 1
+                },
+            ]
+        );
+        assert_eq!(
+            cloudflare_startup_counts(Vec::new()).unwrap(),
+            [ConfiguredTunnels::default(); 3]
+        );
+    }
+
+    #[test]
+    fn cloudflare_startup_counts_require_a_bounded_typed_inventory() {
+        for malformed in [
+            r#"{}"#,
+            r#"[{"enable":"true","mode":"token"}]"#,
+            r#"[{"mode":"token"}]"#,
+            r#"[{"enable":false,"mode":1}]"#,
+        ] {
+            assert!(serde_json::from_str::<Vec<CloudflareTunnel>>(malformed).is_err());
+        }
+        let entries = (0..=MAX_CLOUDFLARE_TUNNELS)
+            .map(|_| CloudflareTunnel {
+                enable: true,
+                mode: Some(CloudflareMode::Token),
+            })
+            .collect();
+        assert!(matches!(
+            cloudflare_startup_counts(entries),
+            Err(Error::BadResponse)
+        ));
+    }
 
     #[test]
     fn distinguishes_runtime_availability_from_activity() {
