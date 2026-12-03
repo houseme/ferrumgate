@@ -316,8 +316,16 @@ pub(crate) async fn post_webdav_download(
     expected_size: Option<u64>,
     expected_range: Option<&str>,
     expected_revision: Option<&str>,
+    signal: Option<web_sys::AbortSignal>,
 ) -> Result<(web_sys::Blob, Option<String>), Error> {
-    let response = checked("POST", path, Some(encode(data)?), None).await?;
+    let body = serde_json::to_string(data).map_err(|_| Error::BadResponse)?;
+    let response = checked(
+        "POST",
+        path,
+        Some(RequestBody::Json(body, signal, None)),
+        None,
+    )
+    .await?;
     let headers = response.headers();
     let get = |name| headers.get(name).map_err(|_| Error::BadResponse);
     check_webdav_download_range(expected_range, get("x-ferrumgate-file-range")?.as_deref())?;
