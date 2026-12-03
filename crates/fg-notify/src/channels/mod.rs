@@ -212,7 +212,8 @@ pub(crate) async fn http_request(
         .map_err(|error| format!("请求方法无效：{error}"))?;
     let mut request = client.request(method, url);
     for (name, value) in headers {
-        request = request.header(name.as_str(), value.as_str());
+        // Preserve UTF-8 values such as ntfy titles through HTTP's byte header validation.
+        request = request.header(name.as_str(), value.as_bytes());
     }
     if let Some(body) = body {
         request = request.header(

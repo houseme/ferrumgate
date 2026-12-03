@@ -94,7 +94,7 @@ async fn webhook_request_format() {
         serde_json::json!({
             "url": "http://fake/hook?ip={sourceAddr}",
             "method": "POST",
-            "headers": ["X-Token: abc", "X-When: {time}"],
+            "headers": ["X-Token: abc", "X-When: {time}", "X-Alert-Title: {title}"],
             "body": "{\"text\":\"{title}|{message}\"}",
         }),
     );
@@ -103,6 +103,7 @@ async fn webhook_request_format() {
     assert_post(&request, "/hook?ip=10.0.0.9");
     assert_eq!(header_of(&request, "X-Token"), Some("abc"));
     assert_eq!(header_of(&request, "X-When"), Some("2026-01-02T03:04:05Z"));
+    assert_eq!(header_of(&request, "X-Alert-Title"), Some("服务器告警"));
     assert_eq!(
         body_of(&request),
         "{\"text\":\"服务器告警|10.0.0.9 登录失败\"}"
