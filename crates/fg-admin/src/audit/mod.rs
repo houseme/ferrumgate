@@ -31,8 +31,10 @@ use axum::{
     http::{Method, StatusCode, request::Parts},
     response::IntoResponse,
 };
+use data_encoding::HEXLOWER;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::{Semaphore, oneshot};
 
@@ -58,6 +60,7 @@ const MAX_LIMIT: usize = 1000;
 const INVALID: ApiError = ApiError::new(StatusCode::BAD_REQUEST, "invalid audit query");
 const BUSY: ApiError = ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "audit queries are busy");
 const FAILED: ApiError = ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "audit query failed");
+const STALE: ApiError = ApiError::new(StatusCode::CONFLICT, "audit page anchor expired");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -67,7 +70,7 @@ pub enum Category {
     Access,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 enum StatusClass {
     #[serde(rename = "1xx")]
@@ -96,7 +99,7 @@ impl StatusClass {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "UPPERCASE")]
 enum AuditMethod {
     Get,
@@ -175,6 +178,55 @@ pub struct Query {
 pub struct Page {
     pub entries: Vec<Entry>,
     pub total: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PageAnchor {
+    head: [u8; 32],
+    rows: [u8; 32],
+}
+
+impl PageAnchor {
+    fn encode(self) -> String {
+        let mut bytes = [0; 64];
+        bytes[..32].copy_from_slice(&self.head);
+        bytes[32..].copy_from_slice(&self.rows);
+        HEXLOWER.encode(&bytes)
+    }
+
+    fn decode(value: &str) -> Result<Self, ApiError> {
+        if value.len() != 128 {
+            return Err(INVALID);
+        }
+        let mut anchor = Self {
+            head: [0; 32],
+            rows: [0; 32],
+        };
+        let (head, rows) = value.as_bytes().split_at(64);
+        HEXLOWER
+            .decode_mut(head, &mut anchor.head)
+            .map_err(|_| INVALID)?;
+        HEXLOWER
+            .decode_mut(rows, &mut anchor.rows)
+            .map_err(|_| INVALID)?;
+        Ok(anchor)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AnchorQuery {
+    Latest,
+    Exact(PageAnchor),
+}
+
+impl AnchorQuery {
+    fn parse(value: Option<&str>, offset: usize) -> Result<Option<Self>, ApiError> {
+        match value {
+            None => Ok(None),
+            Some("latest") if offset == 0 => Ok(Some(Self::Latest)),
+            Some(value) => PageAnchor::decode(value).map(|anchor| Some(Self::Exact(anchor))),
+        }
+    }
 }
 
 enum Message {
@@ -289,7 +341,13 @@ impl AuditLog {
     /// Returns matching entries newest-first across the rotation chain.
     /// Call from a blocking context.
     pub fn search(&self, query: &Query) -> Result<Page> {
-        self.search_at(query, 0, None, None, || false)
+        let page = self
+            .search_at(query, 0, None, None, None, || false)?
+            .context("missing unanchored audit results")?;
+        Ok(Page {
+            entries: page.entries,
+            total: page.total,
+        })
     }
 
     fn search_at(
@@ -298,8 +356,9 @@ impl AuditLog {
         offset: usize,
         status_class: Option<StatusClass>,
         method: Option<AuditMethod>,
+        anchor: Option<AnchorQuery>,
         cancelled: impl Fn() -> bool,
-    ) -> Result<Page> {
+    ) -> Result<Option<AuditPage>> {
         let text = query
             .text
             .as_ref()
@@ -307,6 +366,27 @@ impl AuditLog {
             .filter(|text| !text.is_empty());
         let mut entries = Vec::new();
         let mut total = 0;
+        let exact = match anchor {
+            Some(AnchorQuery::Exact(anchor)) => Some(anchor),
+            _ => None,
+        };
+        let mut head = None;
+        let mut rows = if anchor.is_some() {
+            let mut rows = Sha256::new();
+            let filters = (
+                query.category,
+                text.as_deref(),
+                query.from.map(OffsetDateTime::unix_timestamp_nanos),
+                query.to.map(OffsetDateTime::unix_timestamp_nanos),
+                status_class,
+                method,
+            );
+            rows.update(serde_json::to_vec(&filters)?);
+            rows.update(b"\n");
+            Some(rows)
+        } else {
+            None
+        };
         for name in CHAIN {
             if cancelled() {
                 return Err(io::Error::from(io::ErrorKind::Interrupted).into());
@@ -334,6 +414,18 @@ impl AuditLog {
                     && method.is_none_or(|method| AuditMethod::of(&entry.method) == method)
                     && matches(&entry, query, text.as_deref())
                 {
+                    if let Some(rows) = &mut rows {
+                        if head.is_none() {
+                            let digest = Sha256::digest(line).into();
+                            if exact.is_some_and(|anchor| anchor.head != digest) {
+                                continue;
+                            }
+                            head = Some(digest);
+                        }
+                        rows.update(line);
+                        // Each serialized entry occupies one line.
+                        rows.update(b"\n");
+                    }
                     if total >= offset && entries.len() < query.limit {
                         entries.push(entry);
                     }
@@ -341,7 +433,20 @@ impl AuditLog {
                 }
             }
         }
-        Ok(Page { entries, total })
+        let observed = head.zip(rows).map(|(head, rows)| PageAnchor {
+            head,
+            rows: rows.finalize().into(),
+        });
+        // Eviction, changed rows, or an ambiguous duplicate boundary must
+        // not turn a live offset into a different page.
+        if exact.is_some() && exact != observed {
+            return Ok(None);
+        }
+        Ok(Some(AuditPage {
+            entries,
+            total,
+            page_anchor: observed.map(PageAnchor::encode),
+        }))
     }
 }
 
@@ -364,12 +469,17 @@ pub(crate) fn mount_query(router: ApiRouter, audit: Arc<AuditLog>) -> ApiRouter 
         "Query the operation audit log",
         RouteModels::default()
             .query::<AuditQuery>()
-            .response::<AuditPage>(),
+            .response::<AuditPage>()
+            .error_response(
+                StatusCode::CONFLICT,
+                "Anchored audit results no longer match",
+            ),
         move |query: Result<RawQuery<AuditQuery>, QueryRejection>| async move {
             let RawQuery(request) = query.map_err(|_| INVALID)?;
             let offset = request.offset;
             let status_class = request.status_class;
             let method = request.method;
+            let anchor = AnchorQuery::parse(request.anchor.as_deref(), offset)?;
             let query = request.into_query()?;
             let permit = budget.clone().try_acquire_owned().map_err(|_| BUSY)?;
             let audit = audit.clone();
@@ -378,20 +488,17 @@ pub(crate) fn mount_query(router: ApiRouter, audit: Arc<AuditLog>) -> ApiRouter 
             let (worker, request) = oneshot::channel::<()>();
             let result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                audit.search_at(&query, offset, status_class, method, || worker.is_closed())
+                audit.search_at(&query, offset, status_class, method, anchor, || {
+                    worker.is_closed()
+                })
             })
             .await;
             drop(request);
-            result
+            let page = result
                 .map_err(|_| FAILED)?
-                .map(|page| {
-                    Json(AuditPage {
-                        entries: page.entries,
-                        total: page.total,
-                    })
-                    .into_response()
-                })
-                .map_err(|_| FAILED)
+                .map_err(|_| FAILED)?
+                .ok_or(STALE)?;
+            Ok::<_, ApiError>(Json(page).into_response())
         },
     )
 }
@@ -412,6 +519,8 @@ struct AuditQuery {
     method: Option<AuditMethod>,
     /// Number of matching newest-first entries to skip, defaulting to zero.
     offset: usize,
+    /// Use "latest" at offset zero, then reuse the returned anchor with the same filters.
+    anchor: Option<String>,
 }
 
 impl AuditQuery {
@@ -441,9 +550,12 @@ impl AuditQuery {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 struct AuditPage {
     entries: Vec<Entry>,
     total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_anchor: Option<String>,
 }
 
 /// Accepts an RFC 3339 timestamp or epoch milliseconds with at least 12 digits.
@@ -682,7 +794,7 @@ mod tests {
         let request = Cell::new(Some(request));
         let checks = Cell::new(0);
         let error = audit
-            .search_at(&query(), 0, None, None, || {
+            .search_at(&query(), 0, None, None, None, || {
                 checks.set(checks.get() + 1);
                 if checks.get() == 4 {
                     drop(request.take());

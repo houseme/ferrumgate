@@ -121,6 +121,23 @@ struct Entry {
 struct AuditPage {
     entries: Vec<Entry>,
     total: usize,
+    #[serde(rename = "pageAnchor", default, deserialize_with = "read_page_anchor")]
+    page_anchor: Option<String>,
+}
+
+fn read_page_anchor<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    if value.len() != 128
+        || !value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(serde::de::Error::custom("invalid audit page anchor"));
+    }
+    Ok(Some(value))
 }
 
 impl AuditPage {
@@ -135,6 +152,13 @@ impl AuditPage {
                         selected => selected == row.method,
                     })
             })
+    }
+
+    fn matches_anchor(&self, offset: usize, requested: Option<&str>) -> bool {
+        match requested {
+            Some(anchor) => self.page_anchor.as_deref() == Some(anchor),
+            None => offset == 0 || self.page_anchor.is_none(),
+        }
     }
 }
 
@@ -296,6 +320,15 @@ impl AuditFilters {
         path
     }
 
+    fn request_path(&self, offset: usize, anchor: Option<&str>) -> String {
+        let mut path = self.path(offset);
+        if let Some(value) = anchor.or((offset == 0).then_some("latest")) {
+            path.push_str("&anchor=");
+            path.push_str(value);
+        }
+        path
+    }
+
     fn validation_notice(&self) -> Option<&'static str> {
         if !valid_date(&self.from) || !valid_date(&self.to) {
             Some("请输入有效的 UTC 日期。")
@@ -357,12 +390,18 @@ fn notice(error: &Error) -> &'static str {
         Error::Http(400) => "无法应用审计筛选。",
         Error::Http(401) => "会话已失效，请重新登录。",
         Error::Http(403) => "操作审计需要管理员会话。",
+        Error::Http(409) => "分页锚点已失效，请刷新审计。",
         Error::Http(503) => "审计读取繁忙，请稍后重试。",
         _ => error.notice(),
     }
 }
 
-fn request_page(state: RwSignal<AuditState>, filters: AuditFilters, offset: usize) {
+fn request_page(
+    state: RwSignal<AuditState>,
+    filters: AuditFilters,
+    offset: usize,
+    anchor: Option<String>,
+) {
     if state.try_update(|state| {
         if state.loading {
             return false;
@@ -376,10 +415,10 @@ fn request_page(state: RwSignal<AuditState>, filters: AuditFilters, offset: usiz
         return;
     }
     spawn_local(async move {
-        let result = api::get::<AuditPage>(&filters.path(offset))
+        let result = api::get::<AuditPage>(&filters.request_path(offset, anchor.as_deref()))
             .await
             .and_then(|page| {
-                if page.fits(offset, &filters) {
+                if page.fits(offset, &filters) && page.matches_anchor(offset, anchor.as_deref()) {
                     Ok(page)
                 } else {
                     Err(Error::BadResponse)
@@ -413,7 +452,7 @@ pub fn AuditView() -> impl IntoView {
     let filters = RwSignal::new(AuditFilters::default());
     let local_query = RwSignal::new(String::new());
     let validation = RwSignal::new(None::<&'static str>);
-    request_page(state, AuditFilters::default(), 0);
+    request_page(state, AuditFilters::default(), 0, None);
 
     view! {
         <section class="overview" aria-labelledby="audit-heading">
@@ -424,7 +463,7 @@ pub fn AuditView() -> impl IntoView {
                         let active = state.with_untracked(|state| {
                             state.snapshot.as_ref().map(|snapshot| snapshot.filters.clone()).unwrap_or_default()
                         });
-                        request_page(state, active, 0);
+                        request_page(state, active, 0, None);
                     }>"刷新审计"</button>
             </div>
             <section class="module-panel configuration-panel"
@@ -454,7 +493,7 @@ pub fn AuditView() -> impl IntoView {
                     let message = chosen.validation_notice();
                     validation.set(message);
                     if message.is_none() {
-                        request_page(state, chosen, 0);
+                        request_page(state, chosen, 0, None);
                     }
                 }>
                     <label for="audit-keyword">"搜索全部审计记录"</label>
@@ -597,6 +636,7 @@ fn audit_table(
         .checked_add(AUDIT_PAGE_SIZE)
         .filter(|&next| next < result.total);
     let filters = snapshot.filters.clone();
+    let anchor = result.page_anchor.clone();
     let rows_empty = matching.is_empty();
     let rows = matching
         .into_iter()
@@ -622,13 +662,14 @@ fn audit_table(
                 <div class="list-pagination" aria-label="审计记录分页">
                     <span role="status">"当前页超出最新记录范围。"</span>
                     <button type="button" class="quiet" disabled=loading
-                        on:click=move |_| request_page(state, filters.clone(), 0)>"返回首页"</button>
+                        on:click=move |_| request_page(state, filters.clone(), 0, None)>"返回首页"</button>
                 </div>
             }.into_any()
         } else if result.entries.is_empty() {
             view! { <p class="list-empty" role="status">"没有匹配的审计记录。"</p> }.into_any()
         } else {
             let previous_filters = filters.clone();
+            let previous_anchor = anchor.clone();
             view! {
                 <div class="table-scroll">
                     <table class="system-log-table" aria-label="操作审计记录">
@@ -649,13 +690,13 @@ fn audit_table(
                         <button type="button" class="quiet" disabled={loading || offset == 0}
                             on:click=move |_| {
                                 if offset > 0 {
-                                    request_page(state, previous_filters.clone(), offset.saturating_sub(AUDIT_PAGE_SIZE));
+                                    request_page(state, previous_filters.clone(), offset.saturating_sub(AUDIT_PAGE_SIZE), previous_anchor.clone());
                                 }
                             }>"上一页"</button>
                         <button type="button" class="quiet" disabled={loading || next.is_none()}
                             on:click=move |_| {
                                 if let Some(next) = next {
-                                    request_page(state, filters.clone(), next);
+                                    request_page(state, filters.clone(), next, anchor.clone());
                                 }
                             }>"下一页"</button>
                     </div>
@@ -843,16 +884,57 @@ mod tests {
         let page = AuditPage {
             entries: Vec::new(),
             total: 9,
+            page_anchor: None,
         };
         assert!(page.fits(15, &filters));
         assert!(!page.fits(0, &filters));
         assert!(
             AuditPage {
                 entries: Vec::new(),
-                total: 0
+                total: 0,
+                page_anchor: None,
             }
             .fits(0, &filters)
         );
+    }
+
+    #[test]
+    fn audit_page_reuses_exact_anchor_and_never_falls_back_mid_session() {
+        let filters = AuditFilters {
+            to: "2026-12-02".into(),
+            ..Default::default()
+        };
+        let anchor = "ab".repeat(64);
+        let page: AuditPage = serde_json::from_value(serde_json::json!({
+            "total":0, "entries":[], "pageAnchor":anchor
+        }))
+        .unwrap();
+        let legacy: AuditPage = serde_json::from_str(r#"{"total":0,"entries":[]}"#).unwrap();
+        assert_eq!(
+            filters.request_path(0, None),
+            "api/audit?limit=15&offset=0&to=2026-12-02T23:59:59.999999999Z&anchor=latest"
+        );
+        assert_eq!(
+            filters.request_path(15, page.page_anchor.as_deref()),
+            format!(
+                "api/audit?limit=15&offset=15&to=2026-12-02T23:59:59.999999999Z&anchor={anchor}"
+            )
+        );
+        assert!(page.matches_anchor(0, None));
+        assert!(page.matches_anchor(0, Some(&anchor)));
+        assert!(page.matches_anchor(15, Some(&anchor)));
+        assert!(!page.matches_anchor(15, Some(&"cd".repeat(64))));
+        assert!(legacy.matches_anchor(0, None));
+        assert!(legacy.matches_anchor(15, None));
+        assert!(!legacy.matches_anchor(15, Some(&anchor)));
+        for invalid in [serde_json::Value::Null, serde_json::json!("Ab".repeat(64))] {
+            assert!(
+                serde_json::from_value::<AuditPage>(serde_json::json!({
+                    "total":0, "entries":[], "pageAnchor":invalid
+                }))
+                .is_err()
+            );
+        }
     }
 
     #[test]

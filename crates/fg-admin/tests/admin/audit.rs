@@ -204,6 +204,156 @@ async fn audit_records_logins_changes_and_sensitive_reads_without_bodies() -> Re
 }
 
 #[tokio::test]
+async fn audit_anchor_ignores_new_matching_appends_and_rejects_eviction() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = ConfigStore::open(dir.path())?;
+    let accounts = prepare_accounts(store.clone(), false)?;
+    let fixture = |sequence: u8| Entry {
+        // Appends sharing the exact clock timestamp must not shift anchored pages.
+        time: "2026-12-02T00:00:01Z".into(),
+        actor: "anchored-operator".into(),
+        ip: "127.0.0.1".parse().unwrap(),
+        via: None,
+        category: Category::Change,
+        module: "fixture".into(),
+        method: "POST".into(),
+        path: format!("/api/fixture/{sequence:02}"),
+        status: 503,
+        detail: String::new(),
+    };
+    let line_bytes = (serde_json::to_vec(&fixture(0))?.len() + 1) as u64;
+    let audit = AuditLog::open_with(store.dir(), line_bytes * 2)?;
+    for sequence in 0..5 {
+        audit.record(fixture(sequence));
+    }
+    audit.flush();
+    let admin = accounts
+        .login("operator", PASSWORD)?
+        .context("administrator session")?;
+    let cookie = format!("gately_token={}", admin.token);
+    let auth = [("cookie", cookie.as_str())];
+    let router = ApiRouter::default()
+        .with_audit(audit.clone())
+        .with_accounts(accounts, "", false)?
+        .finish();
+    let document = router.document();
+    let operation = &document["paths"]["/api/audit"]["get"];
+    let anchor_parameter = operation["parameters"]
+        .as_array()
+        .context("OpenAPI audit parameters")?
+        .iter()
+        .find(|parameter| parameter["name"] == "anchor")
+        .context("OpenAPI audit anchor parameter")?;
+    assert_eq!(anchor_parameter["in"], "query");
+    assert_eq!(anchor_parameter["required"], false);
+    assert!(operation["responses"]["409"].is_object());
+    let server = Server::start(router.router).await?;
+    let filters = "/api/audit?category=change&method=POST&statusClass=5xx&limit=2&q=anchored-operator&to=2026-12-02T00%3A00%3A01Z";
+    let (status, _, latest) = server
+        .call(
+            "GET",
+            &format!("{filters}&anchor=latest"),
+            &auth,
+            Body::empty(),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(latest["entries"][0]["path"], "/api/fixture/04");
+    assert_eq!(latest["entries"][1]["path"], "/api/fixture/03");
+    assert_eq!(latest["total"], 5);
+    let anchor = latest["pageAnchor"].as_str().context("page anchor token")?;
+    assert_eq!(anchor.len(), 128);
+
+    for sequence in 5..7 {
+        audit.record(fixture(sequence));
+    }
+    audit.flush();
+    let (status, _, legacy) = server
+        .call("GET", &format!("{filters}&offset=2"), &auth, Body::empty())
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(legacy["total"], 7);
+    assert!(legacy.get("pageAnchor").is_none());
+    assert_eq!(legacy["entries"][0]["path"], "/api/fixture/04");
+
+    for (offset, expected) in [
+        (2, &["/api/fixture/02", "/api/fixture/01"][..]),
+        (4, &["/api/fixture/00"][..]),
+        (0, &["/api/fixture/04", "/api/fixture/03"][..]),
+    ] {
+        let (status, _, page) = server
+            .call(
+                "GET",
+                &format!("{filters}&offset={offset}&anchor={anchor}"),
+                &auth,
+                Body::empty(),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "offset {offset}");
+        assert_eq!(page["total"], 5);
+        assert_eq!(page["pageAnchor"], anchor);
+        let paths = page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(paths, expected, "offset {offset}");
+    }
+
+    for invalid in [
+        "?anchor=latest&offset=1".to_owned(),
+        "?anchor=%20".to_owned(),
+        format!("?anchor={}", "AB".repeat(64)),
+        "?anchor=latest&anchor=latest".to_owned(),
+    ] {
+        assert_eq!(
+            server
+                .call("GET", &format!("/api/audit{invalid}"), &auth, Body::empty())
+                .await?
+                .0,
+            StatusCode::BAD_REQUEST,
+            "{invalid}"
+        );
+    }
+    for unavailable in [
+        format!("{filters}&offset=2&anchor={}", "0".repeat(128)),
+        format!("/api/audit?method=GET&anchor={anchor}"),
+        format!(
+            "{}&anchor={anchor}",
+            filters.replace("q=anchored-operator", "q=anchored")
+        ),
+    ] {
+        assert_eq!(
+            server
+                .call("GET", &unavailable, &auth, Body::empty())
+                .await?
+                .0,
+            StatusCode::CONFLICT,
+            "{unavailable}"
+        );
+    }
+
+    // A byte-identical replacement boundary cannot revive the original page.
+    audit.record(fixture(4));
+    audit.flush();
+    let anchored = format!("{filters}&offset=2&anchor={anchor}");
+    assert_eq!(
+        server.call("GET", &anchored, &auth, Body::empty()).await?.0,
+        StatusCode::CONFLICT
+    );
+    for sequence in 8..24 {
+        audit.record(fixture(sequence));
+    }
+    audit.flush();
+    assert_eq!(
+        server.call("GET", &anchored, &auth, Body::empty()).await?.0,
+        StatusCode::CONFLICT
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn audit_offsets_cross_rotated_files_after_all_filters() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = ConfigStore::open(dir.path())?;
