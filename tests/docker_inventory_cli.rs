@@ -42,6 +42,8 @@ const IMAGES: &str = "/api/docker/images";
 const IMAGE_DETAIL_ROUTE: &str = "/api/docker/images/{id}";
 const IMAGE_HISTORY_ROUTE: &str = "/api/docker/images/{id}/history";
 const IMAGE_ID: &str = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+const SECOND_IMAGE_ID: &str =
+    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const IMAGE_DISK_USAGE: &str = "/api/docker/disk-usage/images";
 const VOLUMES: &str = "/api/docker/volumes";
 const NETWORKS: &str = "/api/docker/networks";
@@ -56,6 +58,8 @@ const THIRD_CONTAINER_ID: &str = "2222222222222222222222222222222222222222222222
 fn compose_services_fixture(mode: usize) -> (StatusCode, Bytes) {
     let running = json!({
         "Id":CONTAINER_ID,"State":"running","Command":"engine-private-command",
+        "ImageID":format!("sha256:{}", IMAGE_ID[7..].to_ascii_uppercase()),
+        "Image":"engine-private-registry.example/compose/web:latest",
         "Env":["engine-private-env"],"Mounts":[{"Source":"/engine-private-host"}],
         "Labels":{
             "com.docker.compose.project":"alpha","com.docker.compose.service":"web",
@@ -92,11 +96,12 @@ fn compose_services_fixture(mode: usize) -> (StatusCode, Bytes) {
             "com.docker.compose.project":"alpha","com.docker.compose.service":"/engine-private-service",
         }})],
         _ => vec![
-            json!({"Id":SECOND_CONTAINER_ID,"State":"paused","Labels":{
+            json!({"Id":SECOND_CONTAINER_ID,"State":"paused","ImageID":SECOND_IMAGE_ID,"Labels":{
                 "com.docker.compose.project":"alpha","com.docker.compose.service":"web",
             }}),
             running,
-            json!({"Id":THIRD_CONTAINER_ID,"State":"unexpected-engine-private-state","Labels":{
+            json!({"Id":THIRD_CONTAINER_ID,"State":"unexpected-engine-private-state",
+                "ImageID":{"reference":"engine-private-image-id"},"Labels":{
                 "com.docker.compose.project":"alpha","com.docker.compose.service":"db",
             }}),
             json!({"Id":CONTAINER_ID,"State":"running","Labels":{
@@ -723,7 +728,10 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
                 },
                 {
                     "name":"web","status":"partial","containerCount":2,"runningContainers":1,
-                    "containers":[{"id":CONTAINER_ID,"state":"running"},{"id":SECOND_CONTAINER_ID,"state":"paused"}],
+                    "containers":[
+                        {"id":CONTAINER_ID,"state":"running","imageId":IMAGE_ID},
+                        {"id":SECOND_CONTAINER_ID,"state":"paused","imageId":SECOND_IMAGE_ID},
+                    ],
                 },
             ]),
         );

@@ -141,12 +141,17 @@ struct ComposeServiceContainer {
     id: String,
     state: InspectionStatus,
     labels: Option<ComposeLabels>,
+    #[serde(rename = "ImageID", alias = "ImageId")]
+    image_id: Option<Value>,
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct InventoryComposeContainer {
     id: String,
     state: InspectionStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_id: Option<String>,
 }
 
 #[derive(Default, Serialize)]
@@ -816,10 +821,19 @@ impl Inventory {
                     continue;
                 };
                 let id = container.id;
+                let image_id = container
+                    .image_id
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .and_then(|id| parse_image_digest(id).ok())
+                    .map(|digest| format!("sha256:{}", digest.to_ascii_lowercase()));
                 if id.len() != 64
                     || !valid_container_id(&id)
                     || members
-                        .insert(id.to_ascii_lowercase(), (service, container.state))
+                        .insert(
+                            id.to_ascii_lowercase(),
+                            (service, container.state, image_id),
+                        )
                         .is_some()
                 {
                     return Err(DockerError::Protocol(
@@ -832,14 +846,16 @@ impl Inventory {
             }
 
             let mut services: BTreeMap<String, InventoryComposeService> = BTreeMap::new();
-            for (id, (service, state)) in members {
+            for (id, (service, state, image_id)) in members {
                 let summary = services.entry(service).or_default();
                 summary
                     .counts
                     .add_container(matches!(state, InspectionStatus::Running));
-                summary
-                    .containers
-                    .push(InventoryComposeContainer { id, state });
+                summary.containers.push(InventoryComposeContainer {
+                    id,
+                    state,
+                    image_id,
+                });
             }
             Ok(Some(
                 services

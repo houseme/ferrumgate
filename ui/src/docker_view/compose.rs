@@ -6,7 +6,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use super::{
     InventoryRead, Load, container_state_label, finish_inventory_read, inventory_status, notice,
-    valid_container_id,
+    read_image_digest, valid_container_id,
 };
 use crate::{
     api::{self, Error},
@@ -81,6 +81,8 @@ struct Service {
 struct Container {
     id: String,
     state: String,
+    #[serde(default, rename = "imageId", deserialize_with = "read_image_digest")]
+    image_id: Option<String>,
 }
 
 struct Selection {
@@ -351,19 +353,44 @@ fn service_table(rows: &[Service], pager: Pager) -> AnyView {
             let status = service.status.label();
             let count = service.counts.container_count;
             let running = service.counts.running_containers;
+            let distinct = service
+                .containers
+                .iter()
+                .filter_map(|container| container.image_id.as_deref())
+                .collect::<BTreeSet<_>>()
+                .len();
+            let missing = service
+                .containers
+                .iter()
+                .filter(|container| container.image_id.is_none())
+                .count();
             let containers = service
                 .containers
                 .iter()
                 .map(|container| {
                     let id = container.id.clone();
                     let state = container_state_label(&container.state);
-                    view! { <li><code style="overflow-wrap:anywhere">{id}</code>" · "{state}</li> }
+                    let image = container.image_id.clone();
+                    view! {
+                        <li>
+                            <code style="overflow-wrap:anywhere">{id}</code>" · "{state}
+                            <div>{match image {
+                                Some(image) => view! {
+                                    "镜像 ID "<code style="overflow-wrap:anywhere">{image}</code>
+                                }.into_any(),
+                                None => "镜像 ID 未报告".into_any(),
+                            }}</div>
+                        </li>
+                    }
                 })
                 .collect_view();
             view! {
                 <tr><th scope="row">{service.name.clone()}</th><td>{status}</td>
                     <td>{running}</td><td>{count}</td>
-                    <td><details><summary>"容器状态"</summary><ul>{containers}</ul></details></td>
+                    <td><details>
+                        <summary>{format!("{distinct} 种镜像，{missing} 个容器未报告镜像")}</summary>
+                        <ul>{containers}</ul>
+                    </details></td>
                 </tr>
             }
         })
@@ -372,7 +399,7 @@ fn service_table(rows: &[Service], pager: Pager) -> AnyView {
         <div class="table-scroll">
             <table aria-label="Compose 服务">
                 <thead><tr><th scope="col">"服务"</th><th scope="col">"状态"</th>
-                    <th scope="col">"运行容器数"</th><th scope="col">"容器总数"</th><th scope="col">"容器状态"</th>
+                    <th scope="col">"运行容器数"</th><th scope="col">"容器总数"</th><th scope="col">"容器和镜像"</th>
                 </tr></thead>
                 <tbody>{rendered}</tbody>
             </table>
@@ -445,5 +472,34 @@ mod tests {
         repeated["name"] = json!("db");
         repeated["containers"][0]["id"] = json!(id.to_ascii_uppercase());
         assert!(read(json!([service, repeated])).is_err());
+    }
+
+    #[test]
+    fn image_ids_stay_bound_to_their_replicas_and_omit_unsafe_references() {
+        let services = serde_json::from_value(json!([{
+            "name":"web","status":"running","containerCount":4,"runningContainers":4,
+            "containers":[
+                {"id":"a".repeat(64),"state":"running","imageId":format!("sha256:{}", "A".repeat(64))},
+                {"id":"b".repeat(64),"state":"running","imageId":format!("sha256:{}", "b".repeat(64))},
+                {"id":"c".repeat(64),"state":"running","imageId":"private.example/web:tag"},
+                {"id":"d".repeat(64),"state":"running"},
+            ],
+        }]))
+        .unwrap();
+        let services = service_snapshot(services).unwrap();
+        let containers = &services[0].containers;
+        assert_eq!(
+            containers[0].image_id,
+            Some(format!("sha256:{}", "a".repeat(64)))
+        );
+        assert_eq!(
+            containers[1].image_id,
+            Some(format!("sha256:{}", "b".repeat(64)))
+        );
+        assert!(
+            containers[2..]
+                .iter()
+                .all(|container| container.image_id.is_none())
+        );
     }
 }
