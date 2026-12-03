@@ -4,8 +4,9 @@ use leptos::prelude::*;
 use serde::Deserialize;
 
 use super::{
-    CHANNEL_LIMIT, CHANNELS_PATH, valid_item_key, webhook_bearer::Editor as BearerEditor,
-    webhook_endpoint::Editor as EndpointEditor, webhook_timeout::Editor as TimeoutEditor,
+    CHANNEL_LIMIT, CHANNELS_PATH, delivery_summary, valid_item_key,
+    webhook_bearer::Editor as BearerEditor, webhook_endpoint::Editor as EndpointEditor,
+    webhook_timeout::Editor as TimeoutEditor,
 };
 use crate::{
     api::{self, Error},
@@ -106,14 +107,18 @@ fn notice(error: &Error) -> &'static str {
     }
 }
 
-fn editable_webhook<'a>(channels: &'a [Channel], key: &str) -> Option<&'a Channel> {
+fn selected_channel<'a>(channels: &'a [Channel], key: &str) -> Option<&'a Channel> {
     if !valid_item_key(key) {
         return None;
     }
     let mut matching = channels.iter().filter(|channel| channel.key == key);
     let channel = matching.next()?;
-    (matching.next().is_none() && !channel.enable && matches!(channel.kind, ChannelKind::Webhook))
-        .then_some(channel)
+    matching.next().is_none().then_some(channel)
+}
+
+fn editable_webhook<'a>(channels: &'a [Channel], key: &str) -> Option<&'a Channel> {
+    let channel = selected_channel(channels, key)?;
+    (!channel.enable && matches!(channel.kind, ChannelKind::Webhook)).then_some(channel)
 }
 
 #[derive(Clone, Copy)]
@@ -155,6 +160,19 @@ pub(super) fn NotifyChannels(administrator: bool) -> impl IntoView {
     });
     let query = RwSignal::new(String::new());
     let page = Pager::new("fg-notify-channels-page-size");
+    let summary = delivery_summary::Panel::new();
+    let open_summary = Callback::new(move |key: String| {
+        if channels.pending().get_untracked() || summary.busy_untracked() {
+            return;
+        }
+        let name = channels.value().with_untracked(|result| {
+            let channels = result.as_ref()?.as_ref().ok()?;
+            selected_channel(channels, &key).map(|channel| channel.name.clone())
+        });
+        if let Some(name) = name {
+            summary.open(key, name);
+        }
+    });
     let editors = administrator.then(|| Editors {
         endpoint: EndpointEditor::new(),
         timeout: TimeoutEditor::new(),
@@ -187,14 +205,16 @@ pub(super) fn NotifyChannels(administrator: bool) -> impl IntoView {
             <div class="overview-heading">
                 <h2 id="notify-channels-heading">"通知渠道"</h2>
                 <button type="button" class="quiet"
-                    disabled=move || channels.pending().get() || editors.is_some_and(Editors::busy)
+                    disabled=move || channels.pending().get() || summary.busy() || editors.is_some_and(Editors::busy)
                     on:click=move |_| {
                         if !channels.pending().get_untracked()
+                            && !summary.busy_untracked()
                             && !editors.is_some_and(Editors::busy_untracked)
                         {
                             if let Some(editors) = editors {
                                 editors.close();
                             }
+                            summary.close();
                             page.reset();
                             channels.dispatch(());
                         }
@@ -220,10 +240,13 @@ pub(super) fn NotifyChannels(administrator: bool) -> impl IntoView {
                 channels.value().with(|result| match result.as_ref() {
                     None => ().into_any(),
                     Some(Ok(channels)) if channels.is_empty() => status("暂无通知渠道。"),
-                    Some(Ok(channels)) => channel_table(channels, &query.get(), page, editors.zip(edit)),
+                    Some(Ok(channels)) => channel_table(
+                        channels, &query.get(), page, (summary, open_summary), editors.zip(edit),
+                    ),
                     Some(Err(error)) => status(notice(error)),
                 })
             }}
+            {summary.view()}
             {editors.map(|editors| editors.endpoint.view())}
             {editors.map(|editors| editors.timeout.view())}
             {editors.map(|editors| editors.bearer.view())}
@@ -235,6 +258,7 @@ fn channel_table(
     channels: &[Channel],
     query: &str,
     page: Pager,
+    delivery: (delivery_summary::Panel, Callback<String>),
     edit: Option<(Editors, Callback<(WebhookField, String)>)>,
 ) -> AnyView {
     let matched = filter_sorted(
@@ -261,6 +285,15 @@ fn channel_table(
             let group = (!channel.group.is_empty()).then(|| channel.group.clone());
             let kind = channel.kind.label();
             let enabled = channel.enable;
+            let (summary, open_summary) = delivery;
+            let delivery_button = selected_channel(channels, &channel.key).map(|_| {
+                let key = channel.key.clone();
+                let label = format!("读取投递摘要 · {name}");
+                view! {
+                    <button type="button" class="quiet" aria-label=label disabled=move || summary.busy()
+                        on:click=move |_| open_summary.run(key.clone())>"读取投递摘要"</button>
+                }
+            });
             let actions = edit.map(|(editors, choose)| {
                 editable_webhook(channels, &channel.key).map(|_| {
                     let endpoint_key = channel.key.clone();
@@ -290,6 +323,7 @@ fn channel_table(
                         {if enabled { "已启用" } else { "已停用" }}
                     </span></td>
                     <td>{group.unwrap_or_else(|| "—".to_owned())}</td>
+                    <td>{delivery_button}</td>
                     {actions.map(|buttons| view! { <td>{buttons}</td> })}
                 </tr>
             }
@@ -300,6 +334,7 @@ fn channel_table(
             <table aria-label="通知渠道">
                 <thead><tr><th scope="col">"名称"</th><th scope="col">"类型"</th>
                     <th scope="col">"启用状态"</th><th scope="col">"分组"</th>
+                    <th scope="col">"投递"</th>
                     {edit.is_some().then(|| view! { <th scope="col">"操作"</th> })}
                 </tr></thead>
                 <tbody>{rows}</tbody>

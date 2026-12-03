@@ -45,6 +45,7 @@
 //! | POST | `/api/notify/rules/{key}/preview` (managed API) | `{"event":string,"level"?:string}` | `{"event","level","matched"}` without delivery |
 //! | GET | `/api/notify/event-types` | — | `[{"name","defaultLevel","titleKey"}]` (fg-core kinds) |
 //! | GET | `/api/notify/history` | optional `event`, `outcome`, `limit` (1–200) | `[{"at","event","channel","outcome","attempts","error"}]` with fixed failure text |
+//! | GET | `/api/notify/channels/{key}/delivery-summary` (managed API) | — | counts and latest result from up to 20 delivery records, excluding test sends |
 //! | GET | `/api/notify/pending` | — | `{"channels":[{key,count,waitSeconds,nextAttempt,messages}],"total":N}` (read identities may view) |
 //! | GET | `/api/notify/pending?summary=true` | — | `{"channels":[{key,name,count,nextAttempt}],"total":N}` for configured channels |
 //! | DELETE | `/api/notify/pending` | — | `{"ok":true,"cleared":N}` |
@@ -546,6 +547,17 @@ pub(crate) fn mount_admin(
             "/api/notify/history",
             "List recent notification deliveries",
             move |uri: Uri| history_view(history, uri),
+        )
+        .route(
+            Method::GET,
+            "/api/notify/channels/{key}/delivery-summary",
+            "Summarize recent delivery records for one notification channel",
+            {
+                let state = state.clone();
+                move |path: Result<Path<String>, PathRejection>| {
+                    channel_delivery_summary(state, path)
+                }
+            },
         )
         .route(
             Method::GET,
@@ -1865,6 +1877,56 @@ async fn history_view(state: Arc<RoutesState>, uri: Uri) -> Response {
     Json(records).into_response()
 }
 
+const CHANNEL_DELIVERY_SAMPLE: usize = 20;
+
+async fn channel_delivery_summary(
+    state: Arc<RoutesState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Response {
+    let key = match item_key(path) {
+        Ok(key) => key,
+        Err(error) => return error.into_response(),
+    };
+    let config = state.config.read().await;
+    if !config.channels.iter().any(|channel| channel.key == key) {
+        return missing_item().into_response();
+    }
+    let records = state
+        .dispatcher
+        .history_matching(CHANNEL_DELIVERY_SAMPLE, |record| {
+            record.channel == key && record.event != "notify.test"
+        });
+    drop(config);
+
+    let (mut sent, mut pending, mut dropped) = (0, 0, 0);
+    for record in &records {
+        match record.outcome {
+            crate::Outcome::Sent => sent += 1,
+            crate::Outcome::Pending => pending += 1,
+            crate::Outcome::Dropped(_) => dropped += 1,
+        }
+    }
+    let last = records.last().map(|record| {
+        json!({
+            "at": rfc3339(record.at),
+            "outcome": record.outcome.as_str(),
+            "attempts": record.attempts,
+        })
+    });
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "key": key,
+            "count": records.len(),
+            "sent": sent,
+            "pending": pending,
+            "dropped": dropped,
+            "last": last,
+        })),
+    )
+        .into_response()
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PendingQuery {
@@ -2423,6 +2485,123 @@ mod tests {
         }
         assert_eq!(module.dispatcher.history(), before);
         assert!(store.load_raw(crate::CONFIG_NAME)?.is_none());
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_channel_delivery_summary_uses_only_configured_recent_non_test_records()
+    -> anyhow::Result<()> {
+        use std::time::{Duration, SystemTime};
+
+        use crate::{DeliveryRecord, Outcome};
+        use fg_admin::Principal;
+
+        const OLD_PATH: &str = "/api/notify/channels/deleted/delivery-summary";
+        const PATH: &str = "/api/notify/channels/ops/delivery-summary";
+        const QUIET_PATH: &str = "/api/notify/channels/quiet/delivery-summary";
+        let directory = tempfile::tempdir()?;
+        let store = fg_config::ConfigStore::open(directory.path())?;
+        let config = serde_json::from_value::<FileConfig>(json!({
+            "channels": [
+                {"key":"ops","name":"Operations","kind":"webhook",
+                 "config":{"url":"https://example.invalid/ops","token":"private-credential"}},
+                {"key":"quiet","name":"Quiet","kind":"webhook",
+                 "config":{"url":"https://example.invalid/quiet"}}
+            ]
+        }))?;
+        store.save("notify", &config)?;
+        let module = crate::Module::configured(
+            store,
+            fg_core::events::EventBus::default(),
+            crate::Deps::default(),
+        )?
+        .expect("configured notify");
+        let record = |channel: &str, event: &str, outcome, attempts| DeliveryRecord {
+            at: SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(attempts)),
+            event: event.into(),
+            channel: channel.into(),
+            outcome,
+            attempts,
+            error: Some("private-error-text".into()),
+        };
+        {
+            let mut state = module.dispatcher.lock();
+            state
+                .history
+                .push(record("ops", "private-event", Outcome::Pending, 1));
+            for _ in 0..18 {
+                state
+                    .history
+                    .push(record("ops", "private-event", Outcome::Sent, 2));
+            }
+            state
+                .history
+                .push(record("ops", "private-event", Outcome::Dropped(3), 3));
+            state
+                .history
+                .push(record("ops", "private-event", Outcome::Pending, 4));
+            state
+                .history
+                .push(record("ops", "notify.test", Outcome::Sent, 5));
+            state
+                .history
+                .push(record("deleted", "private-event", Outcome::Sent, 6));
+        }
+        let before = module.dispatcher.history();
+        let router = module
+            .mount_admin(ApiRouter::new(|headers| {
+                let scope = match headers.get("x-notify-test-id")?.to_str().ok()? {
+                    "reader" => "notify:read",
+                    "other" => "status:read",
+                    _ => return None,
+                };
+                Some(Principal::Token {
+                    scopes: vec![scope.into()],
+                })
+            }))
+            .finish()
+            .router;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let get = |path, identity| send_request(addr, "GET", path, identity, None);
+        for (identity, expected) in [
+            ("", StatusCode::UNAUTHORIZED),
+            ("other", StatusCode::FORBIDDEN),
+        ] {
+            assert_eq!(get(PATH, identity).await.0, expected);
+        }
+        assert_eq!(
+            get(PATH, "reader").await,
+            (
+                StatusCode::OK,
+                json!({
+                    "key":"ops","count":20,"sent":18,"pending":1,"dropped":1,
+                    "last":{"at":"1970-01-01T00:00:04Z","outcome":"pending","attempts":4}
+                })
+            )
+        );
+        assert_eq!(
+            get(QUIET_PATH, "reader").await,
+            (
+                StatusCode::OK,
+                json!({
+                    "key":"quiet","count":0,"sent":0,"pending":0,"dropped":0,"last":null
+                })
+            )
+        );
+        assert_eq!(get(OLD_PATH, "reader").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            get(
+                "/api/notify/channels/ops%2Fother/delivery-summary",
+                "reader"
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(module.dispatcher.history(), before);
         server.abort();
         Ok(())
     }

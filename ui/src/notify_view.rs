@@ -9,6 +9,7 @@ use crate::{
 };
 
 mod channels;
+mod delivery_summary;
 mod pending;
 mod rule_preview;
 mod webhook_bearer;
