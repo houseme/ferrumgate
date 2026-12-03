@@ -321,12 +321,16 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
     ] {
         assert_eq!(spec["paths"][path]["post"]["x-upload-max-bytes"], 1);
     }
-    let child_path = "/api/storage/mounts/{key}/webdav-list-child";
-    let child = &spec["paths"][child_path]["post"];
-    assert!(markdown.contains(child_path));
-    assert_eq!(child["x-token-allowed"], false);
-    assert_eq!(child["x-required-scope"], "!denied");
-    assert_eq!(child["x-upload-max-bytes"], 1024);
+    for path in [
+        "/api/storage/mounts/{key}/webdav-list-child",
+        "/api/storage/mounts/{key}/webdav-file-stat",
+    ] {
+        let operation = &spec["paths"][path]["post"];
+        assert!(markdown.contains(path));
+        assert_eq!(operation["x-token-allowed"], false, "{path}");
+        assert_eq!(operation["x-required-scope"], "!denied", "{path}");
+        assert_eq!(operation["x-upload-max-bytes"], 1024, "{path}");
+    }
     for path in [
         "/api/docker/security/container-start/{id}",
         "/api/docker/security/container-stop/{id}",
@@ -910,11 +914,14 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
         let apply_retention_path = "/api/system/restore/candidate/apply-backup-retention";
         let apply_schedule_path = "/api/system/restore/candidate/apply-backup-schedule";
         let apply_both_path = "/api/system/restore/candidate/apply-backup-schedule-and-retention";
+        let preview_both_path =
+            "/api/system/restore/candidate/preview-backup-schedule-and-retention";
         let candidate = &spec["paths"][candidate_path];
         let candidate_recheck = &spec["paths"][candidate_recheck_path]["post"];
         let apply_retention = &spec["paths"][apply_retention_path]["post"];
         let apply_schedule = &spec["paths"][apply_schedule_path]["post"];
         let apply_both = &spec["paths"][apply_both_path]["post"];
+        let preview_both = &spec["paths"][preview_both_path]["post"];
         if cfg!(unix) && modules.contains(&"backup") {
             assert_eq!(download["x-token-allowed"], false);
             assert_eq!(download["x-stream"], true);
@@ -937,6 +944,7 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             assert!(markdown.contains(apply_retention_path));
             assert!(markdown.contains(apply_schedule_path));
             assert!(markdown.contains(apply_both_path));
+            assert!(markdown.contains(preview_both_path));
             for method in ["get", "post", "delete"] {
                 assert_eq!(candidate[method]["x-token-allowed"], false);
             }
@@ -951,6 +959,8 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             assert_eq!(apply_schedule["x-upload-max-bytes"], 1024);
             assert_eq!(apply_both["x-token-allowed"], false);
             assert_eq!(apply_both["x-upload-max-bytes"], 1024);
+            assert_eq!(preview_both["x-token-allowed"], false);
+            assert_eq!(preview_both["x-upload-max-bytes"], 1024);
         } else {
             assert!(download.is_null());
             assert!(preflight.is_null());
@@ -961,6 +971,7 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             assert!(apply_retention.is_null());
             assert!(apply_schedule.is_null());
             assert!(apply_both.is_null());
+            assert!(preview_both.is_null());
         }
         for path in [
             "/api/notify/channels/{key}/webhook-bearer",

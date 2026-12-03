@@ -5949,3 +5949,30 @@ Chrome 在 Unix 目录管理模式下通过协议分流热追加。预检前后�
 macOS arm64 与 Rust stable 1.100.1 锁定离线全量通过 3,370 项，35 项默认忽略。另有 20 项 Pebble 回环与 15 项管理 API 契约通过。工作区全目标严格 Clippy、格式、差异和 Actionlint 通过。Windows 专用的 `windows-service 0.8.1` 及其传递依赖 `widestring 1.2.1` 已按锁定依赖树核对，许可、来源及禁用依赖检查通过。
 
 首次 Windows CI 在运行原生 CLI 前发现 systemd 部署快照被 Git 检出为 CRLF，导致原有逐字节断言失败。为该部署文件明确固定 LF，保留既有逐字节断言及真实 Windows CI 路径。[首次 Windows 作业](https://github.com/houseme/ferrumgate/actions/runs/47017262102)
+
+### 2026-12-03 第十六轮并行模块实现与验收
+
+本轮从远程 `main` 的 `1ea9497` 推进。第十五轮最终 CI 的 Windows 原生状态、管理台、Linux 全量、隔离特性、静态检查和七个构建变体均通过。供应链仍报告 `RUSTSEC-2023-0071`，其他供应链检查通过。[第十五轮最终 CI](https://github.com/houseme/ferrumgate/actions/runs/47017912137)
+
+- WP-24 与 WP-91 管理端 OIDC 登录在验证签名及现有声明后，要求解析得到的 `azp` 与配置的客户端 ID 精确一致。沿用可选声明的解析语义。真实本机签名回调覆盖 12 种结果，包括发行者、受众、期限、Nonce、算法、重复声明和授权方。上游正式版本仍依赖 `rsa 0.9`。[上游发布清单](https://raw.githubusercontent.com/ramosbugs/openidconnect-rs/4.1.0/Cargo.toml) · [RustSec 公告](https://rustsec.org/advisories/RUSTSEC-2023-0071.html)
+- WP-45 与 WP-84 组网管理台按同一状态快照显示 NetBird 的程序摘要要求和运行中程序校验，列出可用的监督器重启次数。旧版本或不一致的响应显示状态不可用。4 项定向宿主及 Wasm 严格检查通过。
+- WP-60 与 WP-84 Docker 管理台按需读取本地 Compose 项目及单项目服务摘要，核对项目名、计数及完整容器 ID。项目刷新、关闭和权限失效会收回相应视图。25 项定向宿主及 Wasm 严格检查通过。
+- WP-64 `GET /api/ftp/status` 返回已建立的数据传输数和运行期间的数据空闲超时次数。认证、连接建立和控制通道不计入数据超时。32 项模块及 5 项真实 FTP/FTPS CLI 回环通过，验证了加密传输、超时释放与部分上传内容。
+- WP-67 `POST /api/storage/mounts/{key}/webdav-file-stat` 通过管理员会话查询一个直接根文件。严格检查 basename、固定受信 HTTPS 来源、Depth 0 与返回资源一致性，只投影文件名、大小和 UTC 修改时间。22 项模块及 2 项真实 HTTPS CLI 回环通过，包括错误来源、编码名称和出站取消。
+- WP-68 与 WP-84 管理台可替换或清除停用 HTTPS Webhook 的凭据，写前核对原修订，写后复核配置状态和新修订。回执只保留是否已配置及修订。20 项定向宿主及 Wasm 严格检查通过。
+- WP-70 备份候选确认可先只读返回当前与归档的 UTC 调度、份数及天数。沿用候选 ID、归档摘要、配置修订及加密口令校验。44 项模块及 2 项真实 CLI 回环通过，覆盖反复预览、候选可复用和无配置历史写入。
+- WP-70 与 WP-84 联合恢复界面并排呈现当前和归档三项设置，提交前再次查询同一候选与预览，写后核对保存值。31 项定向宿主及 Wasm 严格检查通过。
+- WP-94 与 WP-84 支持检查官方 Windows amd64 暂存归档中的根 `fgate.exe`。按 64 KiB PE 头偏移上限核对 DOS 签名、PE32+、AMD64 和可执行标志，沿用现有签名证明、结构与流式上限。11 项后端、1 项真实最小 CLI 及 8 项宿主测试通过。Windows 实际加载需单独验证。[PE 规范](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
+- WP-95 Windows `fgate service check-registration` 通过原生 SCM 查询固定服务的已保存注册信息，在 5 秒内比较注册命令行、独立进程类型和基本自动启动模式，输出 `current`、`drifted` 或 `missing`。41 项本机模块、5 项最小 CLI、Windows GNU/MSVC 目标检查通过。[SCM 接口规范](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-queryserviceconfigw)
+
+使用 Rust stable 1.100.1 对隔离的基线副本执行两轮 `cargo update --verbose && cargo upgrade --verbose && cargo upgrade --verbose --incompatible`。第一轮锁定 15 个包，包含 `http 1.6.0`、`rustls 0.23.47` 与 `jiff 1.1.0`，第二轮新增解析为 0。已核对锁定的一层依赖树并同步锁文件。
+
+首次全量复现 ntfy 中文标题发送失败。新版 HTTP 字符串构造器限制为 ASCII 和制表符。通知标题、模板头以及网关配置头改用保留 UTF-8 的字节校验，非法控制字符继续被拒绝。20 项通知通道回环与网关配置头定向回归通过。[HTTP 字段值契约](https://docs.rs/http/latest/http/header/struct.HeaderValue.html#method.from_str)
+
+合并后的管理台重新编译，376 项宿主测试、Wasm 严格 Clippy 及离线制品构建通过。15 项管理 API 契约通过，覆盖新预览和元数据路由的权限与输入上限，并刷新发布归档检查的格式契约。工作区严格 Clippy 在移除依赖更新后已失效的 WebSocket 测试注解后通过。
+
+Chrome 使用真实 FerrumGate 和合成 Unix socket 验证 Compose 按需发出两次 GET，并且仅展示所选项目。Webhook 凭据回环验证替换、清除、取消清空、回执遮蔽和仍停用的配置状态。外部修订改变时确认流程只发 GET，写入次数为零。
+
+联合备份恢复的 Chrome 回环显示当前和归档的调度、份数与天数。首次预览后原文件逐字节一致，确认完成时恰有两次预览、一次应用和成功的设置回读。界面与磁盘一致，当前备份启停状态保持原值。
+
+macOS arm64、Rust stable 1.100.1 的锁定离线全量重跑通过 3,374 项，35 项默认忽略。重跑覆盖通知和网关的 UTF-8 回归，另有 20 项 Pebble 回环通过。工作区全目标严格 Clippy、格式、Actionlint、差异及依赖许可、来源和禁用项检查均通过。
