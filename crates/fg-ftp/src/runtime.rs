@@ -41,6 +41,10 @@ pub struct RuntimeStatus {
     pub listen: Option<String>,
     pub tls_mode: TlsMode,
     pub active_connections: usize,
+    /// In-progress transfers on established data channels.
+    pub active_data_transfers: usize,
+    /// Established data I/O deadline expirations since this runtime was created.
+    pub data_idle_timeouts: u64,
     pub max_connections: usize,
     pub idle_timeout: u64,
     pub connection_timeout: u64,
@@ -300,11 +304,14 @@ impl FtpRuntime {
     /// Returns current runtime status.
     pub fn status(&self) -> RuntimeStatus {
         let snap = self.snapshot.load();
+        let (active_data_transfers, data_idle_timeouts) = self.sessions.data_transfers();
         RuntimeStatus {
             running: self.running.load(Ordering::Acquire),
             listen: self.bound_addr().map(|a| a.to_string()),
             tls_mode: snap.tls_mode,
             active_connections: self.active_conns.load(Ordering::Relaxed),
+            active_data_transfers,
+            data_idle_timeouts,
             max_connections: snap.effective_max_connections(),
             idle_timeout: self.timeouts.idle(&snap).as_secs(),
             connection_timeout: self.timeouts.connection(&snap).as_secs(),

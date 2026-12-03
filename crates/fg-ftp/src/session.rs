@@ -14,7 +14,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, SystemTime},
@@ -49,6 +49,8 @@ use crate::{
 pub struct SessionRegistry {
     next_id: AtomicU64,
     sessions: Mutex<HashMap<u64, (String, CancellationToken)>>,
+    active_data_transfers: AtomicUsize,
+    data_idle_timeouts: AtomicU64,
 }
 
 impl SessionRegistry {
@@ -105,6 +107,13 @@ impl SessionRegistry {
             .values()
             .filter(|(u, _)| *u == lower)
             .count()
+    }
+
+    pub(crate) fn data_transfers(&self) -> (usize, u64) {
+        (
+            self.active_data_transfers.load(Ordering::Relaxed),
+            self.data_idle_timeouts.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -1069,6 +1078,7 @@ pub async fn serve_session<S>(
                             }
                         };
 
+                        let transfer = DataTransfer::start(&ctx.sessions, idle_timeout, &cancel);
                         let mut payload = String::new();
                         for entry in &entries {
                             match cmd.as_str() {
@@ -1087,12 +1097,12 @@ pub async fn serve_session<S>(
                         }
 
                         let write_res = async {
-                            write_data(&mut data_stream, payload.as_bytes(), idle_timeout, &cancel)
-                                .await?;
-                            wait_for_data(idle_timeout, &cancel, data_stream.shutdown()).await
+                            write_data(&mut data_stream, payload.as_bytes(), &transfer).await?;
+                            transfer.wait_for_io(data_stream.shutdown()).await
                         }
                         .await;
                         drop(data_stream);
+                        drop(transfer);
                         match write_res {
                             Ok(()) => write_reply(&mut reader, 226, "Transfer complete.").await,
                             Err(_) if cancel.is_cancelled() => {
@@ -1181,15 +1191,12 @@ pub async fn serve_session<S>(
                                 continue;
                             }
                         };
-                        let xfer = stream_file_to_data(
-                            file,
-                            &mut data_stream,
-                            transfer_type,
-                            idle_timeout,
-                            &cancel,
-                        )
-                        .await;
+                        let transfer = DataTransfer::start(&ctx.sessions, idle_timeout, &cancel);
+                        let xfer =
+                            stream_file_to_data(file, &mut data_stream, transfer_type, &transfer)
+                                .await;
                         drop(data_stream);
+                        drop(transfer);
                         match xfer {
                             Ok(()) => write_reply(&mut reader, 226, "Transfer complete.").await,
                             Err(_) if cancel.is_cancelled() => {
@@ -1268,10 +1275,10 @@ pub async fn serve_session<S>(
                         } else {
                             protected.expect("protected upload data stream is established")
                         };
-                        let xfer =
-                            stream_data_to_file(&mut data_stream, file, idle_timeout, &cancel)
-                                .await;
+                        let transfer = DataTransfer::start(&ctx.sessions, idle_timeout, &cancel);
+                        let xfer = stream_data_to_file(&mut data_stream, file, &transfer).await;
                         drop(data_stream);
+                        drop(transfer);
                         match xfer {
                             Ok(()) => write_reply(&mut reader, 226, "Transfer complete.").await,
                             Err(_) if cancel.is_cancelled() => {
@@ -1662,28 +1669,59 @@ fn is_path_writable(root: &MultiRoot, vpath: &str) -> bool {
 // Bounded streaming helpers (constant memory, non-blocking Tokio executor)
 // ---------------------------------------------------------------------------
 
-async fn wait_for_data<T>(
+struct DataTransfer<'a> {
+    sessions: &'a SessionRegistry,
     idle_timeout: Duration,
-    cancel: &CancellationToken,
-    operation: impl Future<Output = io::Result<T>>,
-) -> io::Result<T> {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "session cancelled")),
-        result = tokio::time::timeout(idle_timeout, operation) => result
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "data transfer idle timeout"))?,
+    cancel: &'a CancellationToken,
+}
+
+impl<'a> DataTransfer<'a> {
+    fn start(
+        sessions: &'a SessionRegistry,
+        idle_timeout: Duration,
+        cancel: &'a CancellationToken,
+    ) -> Self {
+        sessions
+            .active_data_transfers
+            .fetch_add(1, Ordering::Relaxed);
+        Self {
+            sessions,
+            idle_timeout,
+            cancel,
+        }
+    }
+
+    async fn wait_for_io<T>(
+        &self,
+        operation: impl Future<Output = io::Result<T>>,
+    ) -> io::Result<T> {
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "session cancelled")),
+            result = tokio::time::timeout(self.idle_timeout, operation) => result.map_err(|_| {
+                self.sessions.data_idle_timeouts.fetch_add(1, Ordering::Relaxed);
+                io::Error::new(io::ErrorKind::TimedOut, "data transfer idle timeout")
+            })?,
+        }
+    }
+}
+
+impl Drop for DataTransfer<'_> {
+    fn drop(&mut self) {
+        self.sessions
+            .active_data_transfers
+            .fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 async fn write_data<W: AsyncWrite + Unpin>(
     data: &mut W,
     mut bytes: &[u8],
-    idle_timeout: Duration,
-    cancel: &CancellationToken,
+    transfer: &DataTransfer<'_>,
 ) -> io::Result<()> {
     while !bytes.is_empty() {
         // A successful partial write grants the peer another idle interval.
-        let written = wait_for_data(idle_timeout, cancel, data.write(bytes)).await?;
+        let written = transfer.wait_for_io(data.write(bytes)).await?;
         if written == 0 {
             return Err(io::Error::from(io::ErrorKind::WriteZero));
         }
@@ -1696,8 +1734,7 @@ async fn stream_file_to_data<W: AsyncWrite + Unpin>(
     mut file: cap_std::fs::File,
     data: &mut W,
     transfer_type: TransferType,
-    idle_timeout: Duration,
-    cancel: &CancellationToken,
+    transfer: &DataTransfer<'_>,
 ) -> io::Result<()> {
     let (tx, mut rx) = mpsc::channel::<io::Result<Vec<u8>>>(4);
     let reader_task = tokio::task::spawn_blocking(move || {
@@ -1722,7 +1759,7 @@ async fn stream_file_to_data<W: AsyncWrite + Unpin>(
     loop {
         let next = tokio::select! {
             biased;
-            _ = cancel.cancelled() => {
+            _ = transfer.cancel.cancelled() => {
                 write_err = Some(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
                 break;
             }
@@ -1738,7 +1775,7 @@ async fn stream_file_to_data<W: AsyncWrite + Unpin>(
                 } else {
                     chunk
                 };
-                if let Err(err) = write_data(data, &to_write, idle_timeout, cancel).await {
+                if let Err(err) = write_data(data, &to_write, transfer).await {
                     write_err = Some(err);
                     break;
                 }
@@ -1755,14 +1792,13 @@ async fn stream_file_to_data<W: AsyncWrite + Unpin>(
     if let Some(err) = write_err {
         return Err(err);
     }
-    wait_for_data(idle_timeout, cancel, data.shutdown()).await
+    transfer.wait_for_io(data.shutdown()).await
 }
 
 async fn stream_data_to_file<R: AsyncRead + Unpin>(
     data: &mut R,
     mut file: cap_std::fs::File,
-    idle_timeout: Duration,
-    cancel: &CancellationToken,
+    transfer: &DataTransfer<'_>,
 ) -> io::Result<()> {
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4);
     let writer_task = tokio::task::spawn_blocking(move || -> io::Result<()> {
@@ -1776,7 +1812,7 @@ async fn stream_data_to_file<R: AsyncRead + Unpin>(
     let mut buf = vec![0u8; limits::TRANSFER_CHUNK_BYTES];
     let mut read_err: Option<io::Error> = None;
     loop {
-        let read_res = wait_for_data(idle_timeout, cancel, data.read(&mut buf)).await;
+        let read_res = transfer.wait_for_io(data.read(&mut buf)).await;
         match read_res {
             Ok(0) => break,
             Ok(n) => {

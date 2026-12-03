@@ -1753,7 +1753,10 @@ async fn ftp_established_data_idle_timeout_releases_the_channel() {
     assert_eq!(cli.login("u", "p").await.0, 230);
 
     // One byte fits in the pipe, then a non-reading peer stalls the server.
-    for command in ["LIST", "RETR source.txt", "STOR stalled.txt"] {
+    for (previous_timeouts, command) in ["LIST", "RETR source.txt", "STOR stalled.txt"]
+        .into_iter()
+        .enumerate()
+    {
         let (code, passive) = cli.cmd("EPSV").await;
         assert_eq!(code, 229);
         let mut data = transport.connect_passive_with_capacity(parse_epsv_reply(&passive), 1);
@@ -1762,6 +1765,9 @@ async fn ftp_established_data_idle_timeout_releases_the_channel() {
             .await
             .expect("established data channel was not released");
         assert_eq!(code, 426, "{command}: {message}");
+        let status = rt.status();
+        assert_eq!(status.active_data_transfers, 0);
+        assert_eq!(status.data_idle_timeouts, previous_timeouts as u64 + 1);
         let mut tail = Vec::new();
         data.read_to_end(&mut tail).await.unwrap();
         assert_eq!(tail.len(), usize::from(!command.starts_with("STOR")));
@@ -1776,18 +1782,23 @@ async fn ftp_established_data_idle_timeout_releases_the_channel() {
     data.read_to_end(&mut downloaded).await.unwrap();
     assert_eq!(downloaded, b"test data");
     assert_eq!(cli.read_reply().await.0, 226);
+    assert_eq!(rt.status().active_data_transfers, 0);
+    assert_eq!(rt.status().data_idle_timeouts, 3);
 
     let (code, passive) = cli.cmd("EPSV").await;
     assert_eq!(code, 229);
     let mut data = transport.connect_passive_with_capacity(parse_epsv_reply(&passive), 1);
     assert_eq!(cli.cmd("RETR source.txt").await.0, 150);
     assert_eq!(data.read_u8().await.unwrap(), b't');
+    assert_eq!(rt.status().active_data_transfers, 1);
     cancel.cancel();
     let (code, _) = tokio::time::timeout(Duration::from_secs(3), cli.read_reply())
         .await
         .expect("session cancellation did not interrupt the stalled transfer");
     assert_eq!(code, 421);
     session.await.unwrap();
+    assert_eq!(rt.status().active_data_transfers, 0);
+    assert_eq!(rt.status().data_idle_timeouts, 3);
 }
 
 // ---------------------------------------------------------------------------

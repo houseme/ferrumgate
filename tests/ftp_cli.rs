@@ -145,7 +145,7 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
     let password = "Fixture-FTPS-credential";
     store.save(
         "ftp",
-        &json!({"enable": true, "tlsMode": 0, "port": address.port(), "users": [{
+        &json!({"enable": true, "tlsMode": 0, "port": address.port(), "idleTimeout": 2, "users": [{
             "name": "fixture", "password": bcrypt::hash(password, 4)?, "root": shared
         }]}),
     )?;
@@ -343,7 +343,7 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
     );
     drop(plain);
     server.kill().await?;
-    let (mut server, _admin, _stderr) = start(&directory).await?;
+    let (mut server, admin, _stderr) = start(&directory).await?;
     drop(passive_reservation);
 
     let mut roots = RootCertStore::empty();
@@ -412,6 +412,11 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
     unprotected.shutdown().await?;
     reply(&mut control, "425").await?;
     assert_eq!(std::fs::read_to_string(&file)?, "FTPS fixture body");
+    let (status, body) = get(admin, "/api/ftp/status", Some(&read)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let telemetry: Value = serde_json::from_slice(&body)?;
+    assert_eq!(telemetry["activeDataTransfers"], 0);
+    assert_eq!(telemetry["dataIdleTimeouts"], 0);
 
     let download = passive(send(&mut control, "EPSV\r\n", "229").await?)?;
     let raw = timeout(DEADLINE, TcpStream::connect(download)).await??;
@@ -425,6 +430,28 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
     timeout(DEADLINE, encrypted.read_to_end(&mut contents)).await??;
     assert_eq!(contents, b"FTPS fixture body");
     reply(&mut control, "226").await?;
+
+    let upload = passive(send(&mut control, "EPSV\r\n", "229").await?)?;
+    let raw = timeout(DEADLINE, TcpStream::connect(upload)).await??;
+    send(&mut control, "STOR stalled-tls.txt\r\n", "150").await?;
+    let mut stalled = timeout(
+        DEADLINE,
+        connector.connect(ServerName::try_from(NAME)?, raw),
+    )
+    .await??;
+    timeout(DEADLINE, stalled.write_all(b"tls-partial")).await??;
+    timeout(DEADLINE, stalled.flush()).await??;
+    timeout(Duration::from_secs(5), reply(&mut control, "426")).await??;
+    assert_eq!(
+        std::fs::read(shared.join("stalled-tls.txt"))?,
+        b"tls-partial"
+    );
+    let (status, body) = get(admin, "/api/ftp/status", Some(&read)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let telemetry: Value = serde_json::from_slice(&body)?;
+    assert_eq!(telemetry["activeDataTransfers"], 0);
+    assert_eq!(telemetry["dataIdleTimeouts"], 1);
+    drop(stalled);
     send(&mut control, "QUIT\r\n", "221").await?;
 
     save_certificate(&replacement, &replacement_key)?;
@@ -1050,7 +1077,9 @@ async fn directory_ftp_stages_control_limits_and_timeouts_until_restart() -> Res
         reply(&mut unauthenticated, "421 Authentication timeout."),
     )
     .await??;
-    wait_for_connections(admin, 0).await?;
+    let after_auth_timeout = wait_for_connections(admin, 0).await?;
+    assert_eq!(after_auth_timeout["activeDataTransfers"], 0);
+    assert_eq!(after_auth_timeout["dataIdleTimeouts"], 0);
     let mut control = BufReader::new(timeout(DEADLINE, TcpStream::connect(ftp)).await??);
     reply(&mut control, "220 ").await?;
     send(&mut control, "USER local\r\n", "331 ").await?;
@@ -1081,21 +1110,45 @@ async fn directory_ftp_stages_control_limits_and_timeouts_until_restart() -> Res
         ),
     )
     .await??;
+    let after_passive_timeout = wait_for_connections(admin, 1).await?;
+    assert_eq!(after_passive_timeout["activeDataTransfers"], 0);
+    assert_eq!(after_passive_timeout["dataIdleTimeouts"], 0);
     let passive = send(&mut replacement, "EPSV\r\n", "229 ").await?;
     let port = passive.split('|').nth(3).context("EPSV port")?.parse()?;
     let mut stalled = timeout(DEADLINE, TcpStream::connect((ftp.ip(), port))).await??;
     send(&mut replacement, "STOR stalled.txt\r\n", "150 ").await?;
     timeout(DEADLINE, stalled.write_all(b"partial")).await??;
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let (status, body) = get(admin, STATUS, Some(&read)).await?;
+            assert_eq!(status, StatusCode::OK);
+            let live: Value = serde_json::from_slice(&body)?;
+            if live["activeDataTransfers"] == 1 {
+                assert_eq!(live["activeConnections"], 1);
+                assert_eq!(live["dataIdleTimeouts"], 0);
+                break Ok::<_, anyhow::Error>(());
+            }
+            assert_eq!(live["dataIdleTimeouts"], 0);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("observe active FTP data transfer before its idle deadline")??;
     timeout(Duration::from_secs(5), reply(&mut replacement, "426 ")).await??;
     assert_eq!(timeout(DEADLINE, stalled.read(&mut [0])).await??, 0);
     assert_eq!(std::fs::read(share.join("stalled.txt"))?, b"partial");
+    let after_data_timeout = wait_for_connections(admin, 1).await?;
+    assert_eq!(after_data_timeout["activeDataTransfers"], 0);
+    assert_eq!(after_data_timeout["dataIdleTimeouts"], 1);
     send(&mut replacement, "NOOP\r\n", "200 ").await?;
     timeout(
         Duration::from_secs(5),
         reply(&mut replacement, "421 Idle timeout"),
     )
     .await??;
-    wait_for_connections(admin, 0).await?;
+    let after_control_timeout = wait_for_connections(admin, 0).await?;
+    assert_eq!(after_control_timeout["activeDataTransfers"], 0);
+    assert_eq!(after_control_timeout["dataIdleTimeouts"], 1);
     let mut after_expiry = BufReader::new(timeout(DEADLINE, TcpStream::connect(ftp)).await??);
     reply(&mut after_expiry, "220 ").await?;
     fgate.kill().await?;
