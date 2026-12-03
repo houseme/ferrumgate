@@ -5,7 +5,7 @@ use web_sys::{SubmitEvent, Url};
 
 use super::{CHANNEL_LIMIT, CHANNELS_PATH};
 use crate::api::{self, Error};
-const DRAFT_BODY_LIMIT: usize = 8 * 1024;
+pub(super) const DRAFT_BODY_LIMIT: usize = 8 * 1024;
 const NAME_LIMIT: usize = 128;
 
 #[derive(Serialize)]
@@ -23,14 +23,10 @@ struct DraftConfig {
 impl WebhookDraft {
     fn from_input(name: &str, url: &str) -> Option<Self> {
         let name = name.trim();
-        let url = url.trim();
+        let url = endpoint_input(url)?;
         if name.is_empty()
             || name.chars().count() > NAME_LIMIT
             || name.chars().any(char::is_control)
-            || url.len() >= DRAFT_BODY_LIMIT
-            || !(url.starts_with("https://") || url.starts_with("http://"))
-            || url.contains(['\\', '#'])
-            || url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
         {
             return None;
         }
@@ -80,12 +76,25 @@ fn read_draft(name: NodeRef<html::Input>, endpoint: NodeRef<html::Input>) -> Opt
     let draft = WebhookDraft::from_input(&name, &url)?;
     // Parsing checks the endpoint without loading it and preserves the input
     // text, including the path and query, for the management request.
-    let parsed = Url::new(&draft.config.url).ok()?;
-    (!parsed.hostname().is_empty()
-        && parsed.username().is_empty()
-        && parsed.password().is_empty()
-        && parsed.port() != "0")
-        .then_some(draft)
+    valid_browser_endpoint(&draft.config.url).then_some(draft)
+}
+
+pub(super) fn endpoint_input(value: &str) -> Option<&str> {
+    let url = value.trim();
+    (url.len() < DRAFT_BODY_LIMIT
+        && (url.starts_with("https://") || url.starts_with("http://"))
+        && !url.contains(['\\', '#'])
+        && !url.chars().any(|ch| ch.is_whitespace() || ch.is_control()))
+    .then_some(url)
+}
+
+pub(super) fn valid_browser_endpoint(url: &str) -> bool {
+    Url::new(url).is_ok_and(|parsed| {
+        !parsed.hostname().is_empty()
+            && parsed.username().is_empty()
+            && parsed.password().is_empty()
+            && parsed.port() != "0"
+    })
 }
 
 fn draft_error(error: &Error) -> Option<&'static str> {
