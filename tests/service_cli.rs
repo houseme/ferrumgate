@@ -125,7 +125,22 @@ fn service_cli_json_status_is_available_on_supported_service_managers() -> anyho
                 | "paused"
                 | "not-installed"
         ));
-        assert_eq!(status, serde_json::json!({"state": state}));
+        if state.ends_with("-pending") {
+            let checkpoint = status["checkpoint"]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .expect("SCM checkpoint");
+            let wait_hint_ms = status["waitHintMs"]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .expect("SCM wait hint in milliseconds");
+            assert_eq!(
+                status,
+                serde_json::json!({"state": state, "checkpoint": checkpoint, "waitHintMs": wait_hint_ms})
+            );
+        } else {
+            assert_eq!(status, serde_json::json!({"state": state}));
+        }
     } else if platform == Platform::Other {
         let result = Command::new(executable)
             .args(["service", "status", "--json"])

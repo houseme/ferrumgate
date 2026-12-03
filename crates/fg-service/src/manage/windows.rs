@@ -61,11 +61,11 @@ const FAILURE_FLAG: &str = "1";
 
 #[cfg(windows)]
 pub(crate) fn status_json(out: &mut dyn Write) -> Result<()> {
-    let state = query_scm(ServiceAccess::QUERY_STATUS, |service| {
+    let report = query_scm(ServiceAccess::QUERY_STATUS, |service| {
         let status = service
             .query_status()
             .context("read FerrumGate service status")?;
-        Ok(match status.current_state {
+        let state = match status.current_state {
             ServiceState::Stopped => "stopped",
             ServiceState::StartPending => "start-pending",
             ServiceState::StopPending => "stop-pending",
@@ -73,11 +73,29 @@ pub(crate) fn status_json(out: &mut dyn Write) -> Result<()> {
             ServiceState::ContinuePending => "continue-pending",
             ServiceState::PausePending => "pause-pending",
             ServiceState::Paused => "paused",
-        })
+        };
+        Ok(status_report(state, status.checkpoint, status.wait_hint))
     })?
-    .unwrap_or("not-installed");
-    writeln!(out, "{}", serde_json::json!({ "state": state }))?;
+    .unwrap_or_else(|| status_report("not-installed", 0, Duration::ZERO));
+    writeln!(out, "{report}")?;
     Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn status_report(state: &str, checkpoint: u32, wait_hint: Duration) -> serde_json::Value {
+    if matches!(
+        state,
+        "start-pending" | "stop-pending" | "continue-pending" | "pause-pending"
+    ) && let Ok(wait_hint_ms) = u32::try_from(wait_hint.as_millis())
+    {
+        serde_json::json!({
+            "state": state,
+            "checkpoint": checkpoint,
+            "waitHintMs": wait_hint_ms,
+        })
+    } else {
+        serde_json::json!({ "state": state })
+    }
 }
 
 #[cfg(windows)]
@@ -439,6 +457,45 @@ fn needs_stop_poll(stdout: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_reports_checkpoint_and_wait_hint_only_during_transitions() {
+        for state in [
+            "start-pending",
+            "stop-pending",
+            "continue-pending",
+            "pause-pending",
+        ] {
+            assert_eq!(
+                status_report(state, 2, Duration::from_millis(1500)),
+                serde_json::json!({"state": state, "checkpoint": 2, "waitHintMs": 1500})
+            );
+        }
+        for state in ["running", "stopped", "paused", "not-installed"] {
+            assert_eq!(
+                status_report(state, 2, Duration::from_millis(1500)),
+                serde_json::json!({"state": state})
+            );
+        }
+
+        assert_eq!(
+            status_report("start-pending", 0, Duration::ZERO),
+            serde_json::json!({"state": "start-pending", "checkpoint": 0, "waitHintMs": 0})
+        );
+        let max_wait_ms = u64::from(u32::MAX);
+        assert_eq!(
+            status_report("stop-pending", u32::MAX, Duration::from_millis(max_wait_ms)),
+            serde_json::json!({
+                "state": "stop-pending",
+                "checkpoint": u32::MAX,
+                "waitHintMs": u32::MAX,
+            })
+        );
+        assert_eq!(
+            status_report("stop-pending", 2, Duration::from_millis(max_wait_ms + 1)),
+            serde_json::json!({"state": "stop-pending"})
+        );
+    }
 
     #[test]
     fn registration_matches_exact_install_image_and_service_modes() {
