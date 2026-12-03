@@ -43,7 +43,42 @@ fn write_registration(path: &Path, contents: &str) -> Result<()> {
 }
 
 #[cfg(unix)]
-pub(crate) fn registration_status(path: &Path, expected: &[u8]) -> Result<&'static str> {
+pub(crate) fn check_registration_file(
+    path: &Path,
+    expected: &[u8],
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let state = registration_status(path, expected)?;
+    let drift: &[&str] = if state == "drifted" {
+        &["descriptor"]
+    } else {
+        &[]
+    };
+    write_registration_check(out, state, drift, json)
+}
+
+#[cfg(any(unix, windows, test))]
+pub(crate) fn write_registration_check(
+    out: &mut dyn Write,
+    state: &str,
+    drift: &[&str],
+    json: bool,
+) -> Result<()> {
+    if json {
+        writeln!(
+            out,
+            "{}",
+            serde_json::json!({ "state": state, "drift": drift })
+        )?;
+    } else {
+        writeln!(out, "{state}")?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn registration_status(path: &Path, expected: &[u8]) -> Result<&'static str> {
     use std::{io::Read, os::unix::fs::OpenOptionsExt};
 
     const MAX_REGISTRATION_BYTES: u64 = 64 * 1024;

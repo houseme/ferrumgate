@@ -123,16 +123,7 @@ fn write_registration(drift: Option<&[&str]>, json: bool, out: &mut dyn Write) -
         Some([]) => "current",
         Some(_) => "drifted",
     };
-    if json {
-        writeln!(
-            out,
-            "{}",
-            serde_json::json!({ "state": state, "drift": drift.unwrap_or_default() })
-        )?;
-    } else {
-        writeln!(out, "{state}")?;
-    }
-    Ok(())
+    super::write_registration_check(out, state, drift.unwrap_or_default(), json)
 }
 
 #[cfg(windows)]

@@ -285,7 +285,7 @@ pub fn check_registration(
     check_registration_with_format(config_dir, listen, user, registration, false, out)
 }
 
-/// Check the saved Windows SCM registration and write its state and drift fields as JSON.
+/// Compare the saved service registration and write its state and drift fields as JSON.
 pub fn check_registration_json(
     config_dir: Option<PathBuf>,
     listen: Option<SocketAddr>,
@@ -305,11 +305,6 @@ fn check_registration_with_format(
     out: &mut dyn Write,
 ) -> Result<()> {
     let platform = Platform::detect();
-    ensure!(
-        !json || platform == Platform::Windows,
-        "JSON service registration check is unavailable on {}",
-        platform.as_str()
-    );
     #[cfg(windows)]
     if platform == Platform::Windows {
         ensure!(
@@ -326,7 +321,7 @@ fn check_registration_with_format(
             config_dir.is_none() && listen.is_none(),
             "OpenWrt checks the packaged init script; omit --config-dir and --listen"
         );
-        return manage::openwrt::check_registration(registration.as_deref(), out);
+        return manage::openwrt::check_registration(registration.as_deref(), json, out);
     }
     #[cfg(unix)]
     if matches!(platform, Platform::Linux | Platform::Darwin) {
@@ -340,12 +335,15 @@ fn check_registration_with_format(
             _ => unreachable!("platform checked above"),
         };
         let descriptor = unix_descriptor(platform, &spec);
-        let status = manage::registration_status(&path, descriptor.as_bytes())?;
-        writeln!(out, "{status}")?;
-        return Ok(());
+        return manage::check_registration_file(&path, descriptor.as_bytes(), json, out);
     }
     #[cfg(not(unix))]
     let _ = (config_dir, listen, user, registration, out);
+    ensure!(
+        !json,
+        "JSON service registration check is unavailable on {}",
+        platform.as_str()
+    );
     anyhow::bail!(
         "service registration check is unavailable on {}",
         platform.as_str()

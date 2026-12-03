@@ -41,7 +41,7 @@ enum ServiceAction {
         /// Check a specified descriptor instead of the installed file (Unix only).
         #[arg(long)]
         registration: Option<PathBuf>,
-        /// Print registration state and drift fields as JSON (Windows SCM only).
+        /// Print registration state and drift fields as JSON.
         #[arg(long)]
         json: bool,
     },

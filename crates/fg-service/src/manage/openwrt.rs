@@ -23,12 +23,14 @@ const STATUS_ARGS: &[&str] = &[
 ];
 
 #[cfg(unix)]
-pub(crate) fn check_registration(path: Option<&Path>, out: &mut dyn Write) -> Result<()> {
+pub(crate) fn check_registration(
+    path: Option<&Path>,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<()> {
     let path = path.unwrap_or_else(|| Path::new("/etc/init.d/ferrumgate"));
     let expected = include_bytes!("../../../../deploy/openwrt/ferrumgate.init");
-    let status = super::registration_status(path, expected)?;
-    writeln!(out, "{status}")?;
-    Ok(())
+    super::check_registration_file(path, expected, json, out)
 }
 
 #[derive(Deserialize)]

@@ -31,7 +31,7 @@ fn service_cli_help_and_invalid_usage_are_available_without_side_effects() {
 }
 
 #[test]
-fn service_cli_documents_windows_registration_json() -> anyhow::Result<()> {
+fn service_cli_documents_registration_json() -> anyhow::Result<()> {
     let executable = env!("CARGO_BIN_EXE_fgate");
     let result = Command::new(executable)
         .args(["service", "check-registration", "--help"])
@@ -39,10 +39,9 @@ fn service_cli_documents_windows_registration_json() -> anyhow::Result<()> {
     assert!(result.status.success(), "{result:?}");
     let help = String::from_utf8(result.stdout)?;
     assert!(help.contains("--json"));
-    assert!(help.contains("Windows SCM only"));
+    assert!(help.contains("Print registration state and drift fields as JSON"));
 
-    #[cfg(not(windows))]
-    {
+    if fg_service::unit::Platform::detect() == fg_service::unit::Platform::Other {
         let fixture = tempfile::tempdir()?;
         let registration = fixture.path().join("not read");
         let result = Command::new(executable)
@@ -217,62 +216,82 @@ fn service_cli_previews_registration_without_creating_files() -> anyhow::Result<
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn service_cli_checks_registration_drift_without_service_changes() -> anyhow::Result<()> {
+    check_unix_registration(false)?;
+    check_unix_registration(true)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_unix_registration(json: bool) -> anyhow::Result<()> {
     use std::{fs, os::unix::fs::symlink};
 
     let executable = env!("CARGO_BIN_EXE_fgate");
     let fixture = tempfile::tempdir()?;
     let config = fixture.path().join("configuration");
     let registration = fixture.path().join("registration");
-    let check = |listen: &str| {
-        Command::new(executable)
-            .args(["service", "check-registration", "--listen", listen, "-c"])
-            .arg(&config)
+    let check = |listen: Option<&str>| {
+        let mut command = Command::new(executable);
+        command
+            .args(["service", "check-registration"])
             .arg("--registration")
-            .arg(&registration)
-            .output()
+            .arg(&registration);
+        if let Some(listen) = listen {
+            command.args(["--listen", listen, "-c"]).arg(&config);
+        }
+        if json {
+            command.arg("--json");
+        }
+        command.output()
     };
-    let missing = check(":16680")?;
+    let assert_state = |result: std::process::Output, state: &str| {
+        assert!(result.status.success(), "{result:?}");
+        assert!(result.stderr.is_empty(), "{result:?}");
+        if json {
+            let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+            let drift: &[&str] = if state == "drifted" {
+                &["descriptor"]
+            } else {
+                &[]
+            };
+            assert_eq!(
+                report,
+                serde_json::json!({ "state": state, "drift": drift })
+            );
+        } else {
+            assert_eq!(result.stdout, format!("{state}\n").as_bytes());
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let missing = check(Some(":16680"))?;
     if fg_service::unit::Platform::detect() == fg_service::unit::Platform::OpenWrt {
         assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+        assert!(missing.stdout.is_empty());
         assert!(
             String::from_utf8_lossy(&missing.stderr).contains("omit --config-dir and --listen")
         );
-        let check_script = || {
-            Command::new(executable)
-                .args(["service", "check-registration", "--registration"])
-                .arg(&registration)
-                .output()
-        };
-        let missing = check_script()?;
-        assert!(missing.status.success(), "{missing:?}");
-        assert_eq!(missing.stdout, b"missing\n");
+        assert_state(check(None)?, "missing")?;
 
         let packaged = include_bytes!("../deploy/openwrt/ferrumgate.init");
         fs::write(&registration, packaged)?;
-        let current = check_script()?;
-        assert!(current.status.success(), "{current:?}");
-        assert_eq!(current.stdout, b"current\n");
+        assert_state(check(None)?, "current")?;
         assert_eq!(fs::read(&registration)?, packaged);
 
         let edited = b"fixture edit\n";
         fs::write(&registration, edited)?;
-        let drifted = check_script()?;
-        assert!(drifted.status.success(), "{drifted:?}");
-        assert_eq!(drifted.stdout, b"drifted\n");
+        assert_state(check(None)?, "drifted")?;
         assert_eq!(fs::read(&registration)?, edited);
 
         let target = fixture.path().join("target");
         fs::rename(&registration, &target)?;
         symlink(&target, &registration)?;
-        let linked = check_script()?;
+        let linked = check(None)?;
         assert_eq!(linked.status.code(), Some(1), "{linked:?}");
+        assert!(linked.stdout.is_empty());
         assert!(String::from_utf8_lossy(&linked.stderr).contains("must be a regular file"));
         assert_eq!(fs::read(target)?, edited);
         assert!(!config.exists());
         return Ok(());
     }
-    assert!(missing.status.success(), "{missing:?}");
-    assert_eq!(missing.stdout, b"missing\n");
+    assert_state(missing, "missing")?;
     assert!(!registration.exists());
 
     let preview = Command::new(executable)
@@ -289,17 +308,14 @@ fn service_cli_checks_registration_drift_without_service_changes() -> anyhow::Re
     assert!(preview.status.success(), "{preview:?}");
     assert!(!preview.stdout.is_empty());
     fs::write(&registration, &preview.stdout)?;
-    for (listen, status) in [(":16680", "current\n"), (":16681", "drifted\n")] {
-        let result = check(listen)?;
-        assert!(result.status.success(), "{result:?}");
-        assert_eq!(result.stdout, status.as_bytes());
-        assert!(result.stderr.is_empty(), "{result:?}");
+    for (listen, state) in [(":16680", "current"), (":16681", "drifted")] {
+        assert_state(check(Some(listen))?, state)?;
         assert_eq!(fs::read(&registration)?, preview.stdout);
     }
 
     let oversized = vec![b'a'; 64 * 1024 + 1];
     fs::write(&registration, &oversized)?;
-    let result = check(":16680")?;
+    let result = check(Some(":16680"))?;
     assert_eq!(result.status.code(), Some(1), "{result:?}");
     assert!(result.stdout.is_empty(), "{result:?}");
     assert!(String::from_utf8_lossy(&result.stderr).contains("exceeds 64 KiB"));
@@ -308,7 +324,7 @@ fn service_cli_checks_registration_drift_without_service_changes() -> anyhow::Re
     let target = fixture.path().join("target");
     fs::rename(&registration, &target)?;
     symlink(&target, &registration)?;
-    let result = check(":16680")?;
+    let result = check(Some(":16680"))?;
     assert_eq!(result.status.code(), Some(1), "{result:?}");
     assert!(result.stdout.is_empty(), "{result:?}");
     assert!(String::from_utf8_lossy(&result.stderr).contains("must be a regular file"));

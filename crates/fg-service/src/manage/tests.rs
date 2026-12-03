@@ -261,21 +261,33 @@ fn launchd_json_enforces_output_limit_and_hides_manager_errors() {
 fn openwrt_checks_the_packaged_init_script_without_executing_it() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("ferrumgate");
-    let check = || -> Result<Vec<u8>> {
+    let check = |json| -> Result<Vec<u8>> {
         let mut out = Vec::new();
-        openwrt::check_registration(Some(&path), &mut out)?;
+        openwrt::check_registration(Some(&path), json, &mut out)?;
         Ok(out)
     };
 
-    assert_eq!(check()?, b"missing\n");
+    assert_eq!(check(false)?, b"missing\n");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&check(true)?)?,
+        serde_json::json!({"state": "missing", "drift": []}),
+    );
     let packaged = include_bytes!("../../../../deploy/openwrt/ferrumgate.init");
     std::fs::write(&path, packaged)?;
-    assert_eq!(check()?, b"current\n");
+    assert_eq!(check(false)?, b"current\n");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&check(true)?)?,
+        serde_json::json!({"state": "current", "drift": []}),
+    );
     assert_eq!(std::fs::read(&path)?, packaged);
 
     let modified = b"#!/bin/sh\necho modified\n";
     std::fs::write(&path, modified)?;
-    assert_eq!(check()?, b"drifted\n");
+    assert_eq!(check(false)?, b"drifted\n");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&check(true)?)?,
+        serde_json::json!({"state": "drifted", "drift": ["descriptor"]}),
+    );
     assert_eq!(std::fs::read(&path)?, modified);
     Ok(())
 }
