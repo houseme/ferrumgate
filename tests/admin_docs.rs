@@ -618,6 +618,7 @@ fn api_docs_exports_selected_cron_and_performance_routes() -> Result<()> {
                 "post",
                 "cron:write",
             ),
+            ("cron", "/api/cron/tasks/{key}/history", "get", "cron:read"),
             ("perf", "/api/perf/overview", "get", "perf:read"),
             ("perf", "/api/perf/rules/{key}", "put", "perf:write"),
         ] {
@@ -635,6 +636,20 @@ fn api_docs_exports_selected_cron_and_performance_routes() -> Result<()> {
             } else {
                 assert!(spec["paths"][path].is_null(), "unexpected {path}");
             }
+        }
+        if modules.contains(&"cron") {
+            let parameters = spec["paths"]["/api/cron/tasks/{key}/history"]["get"]["parameters"]
+                .as_array()
+                .context("missing Cron history query parameters")?;
+            let outcome = parameters
+                .iter()
+                .find(|parameter| parameter["name"] == "outcome")
+                .context("missing Cron history outcome filter")?;
+            assert_eq!(outcome["required"], false);
+            assert_eq!(
+                outcome["schema"]["enum"],
+                serde_json::json!(["cancelled", "skipped", "succeeded", "failed"])
+            );
         }
         assert!(spec["paths"]["/api/frp/status"].is_null());
     }
