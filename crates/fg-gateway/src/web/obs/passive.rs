@@ -97,6 +97,9 @@ fn attach_listener(hub: &ObsHub, listener: &Listener, previous: Option<&ObsHub>)
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Topology {
+    /// Wall-clock time at the start of the counter collection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sampled_at_unix_ms: Option<u64>,
     active_requests: u64,
     status_counts: StatusCounts,
     listeners: Vec<ListenerTopology>,
@@ -158,12 +161,19 @@ impl StatusCounts {
 /// Projects the bounded directory snapshot without endpoint addresses, domains,
 /// paths, or visitor details. Each total sums the same samples as its rows.
 pub(super) fn topology(hub: &ObsHub) -> impl Serialize {
+    let sampled_at_unix_ms = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| elapsed.as_millis().try_into().ok());
     let order = hub
         .listener_order
         .read()
         .unwrap_or_else(|err| err.into_inner())
         .clone();
-    let mut view = Topology::default();
+    let mut view = Topology {
+        sampled_at_unix_ms,
+        ..Topology::default()
+    };
     for key in order {
         let Some(listener) = hub.listener(&key) else {
             continue;

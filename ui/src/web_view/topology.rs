@@ -1,8 +1,10 @@
 use std::collections::HashSet;
 
 use leptos::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::spawn_local;
+use web_sys::js_sys::Date;
 
 use super::{Load, site_stats::valid_key, status};
 use crate::api::{self, Error};
@@ -10,13 +12,22 @@ use crate::api::{self, Error};
 const PATH: &str = "api/webservice/topology";
 const MAX_LISTENERS: usize = 64;
 const MAX_SITES: usize = 64;
+const LAST_FOUR_DIGIT_YEAR_UNIX_MS: u64 = 253_402_300_799_999;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot {
+    #[serde(default, deserialize_with = "read_sampled_at")]
+    sampled_at_unix_ms: Option<u64>,
     active_requests: u64,
     status_counts: Option<StatusCounts>,
     listeners: Vec<Listener>,
+}
+
+fn read_sampled_at<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)?
+        .as_u64()
+        .filter(|millis| *millis <= LAST_FOUR_DIGIT_YEAR_UNIX_MS))
 }
 
 #[derive(Deserialize)]
@@ -178,8 +189,23 @@ fn site_kind(kind: &str) -> &'static str {
 }
 
 fn show_snapshot(snapshot: &Snapshot) -> AnyView {
+    let sampled_at = snapshot
+        .sampled_at_unix_ms
+        .and_then(|millis| {
+            Date::new(&JsValue::from_f64(millis as f64))
+                .to_iso_string()
+                .as_string()
+        })
+        .map(|stamp| {
+            let datetime = stamp.clone();
+            view! { <p>"采样开始时间（UTC） "<time datetime=datetime>{stamp}</time></p> }
+        });
     if snapshot.listeners.is_empty() {
-        return status("当前暂无运行中的 Web 监听器。").into_any();
+        return view! {
+            {sampled_at}
+            {status("当前暂无运行中的 Web 监听器。")}
+        }
+        .into_any();
     }
     let active = snapshot.active_requests;
     let groups = snapshot
@@ -223,6 +249,7 @@ fn show_snapshot(snapshot: &Snapshot) -> AnyView {
         })
         .collect_view();
     view! {
+        {sampled_at}
         <p>"全局处理中请求 "{active}</p>
         <div class="configuration-table">
             <table aria-label="Web 运行拓扑计数">
@@ -278,6 +305,7 @@ mod tests {
             .unwrap();
         assert_eq!(data.active_requests, 1);
         assert_eq!(data.status_counts, None);
+        assert_eq!(data.sampled_at_unix_ms, None);
         assert_eq!(data.listeners[1].sites[0].requests, 1);
         assert_eq!(
             node_label("监听器", &data.listeners[0].key, 1),
@@ -288,6 +316,30 @@ mod tests {
             "站点（第 2 项）"
         );
         assert_eq!(site_kind("https://private.test"), "未知");
+    }
+
+    #[test]
+    fn snapshot_keeps_bounded_server_sample_time_and_ignores_invalid_values() {
+        for (value, expected) in [
+            (json!(1_796_271_845_123_u64), Some(1_796_271_845_123)),
+            (
+                json!(LAST_FOUR_DIGIT_YEAR_UNIX_MS),
+                Some(LAST_FOUR_DIGIT_YEAR_UNIX_MS),
+            ),
+            (json!(LAST_FOUR_DIGIT_YEAR_UNIX_MS + 1), None),
+            (json!(-1), None),
+            (json!(1.5), None),
+            (json!("not a timestamp"), None),
+            (json!(null), None),
+        ] {
+            let snapshot = serde_json::from_value::<Snapshot>(json!({
+                "sampledAtUnixMs": value, "activeRequests": 0, "listeners": [],
+            }))
+            .unwrap()
+            .validate()
+            .unwrap();
+            assert_eq!(snapshot.sampled_at_unix_ms, expected);
+        }
     }
 
     #[test]

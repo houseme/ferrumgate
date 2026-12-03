@@ -1565,6 +1565,8 @@ async fn protected_site_stats_reports_live_health_without_backend_details() -> R
         get(&mut primary_client, "one.test", "/private-request-fixture").await
     });
     timeout(DEADLINE, request_started.notified()).await?;
+    let wall_ms = || OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+    let before = wall_ms();
     let topology = api_response(
         &mut admin,
         Method::GET,
@@ -1577,7 +1579,14 @@ async fn protected_site_stats_reports_live_health_without_backend_details() -> R
     assert_eq!(topology.status(), StatusCode::OK);
     assert_eq!(topology.headers()[header::CACHE_CONTROL], "no-store");
     let body = topology.into_body().collect().await?.to_bytes();
-    let active: Value = serde_json::from_slice(&body)?;
+    let after = wall_ms();
+    let mut active: Value = serde_json::from_slice(&body)?;
+    let sampled = active
+        .as_object_mut()
+        .and_then(|fields| fields.remove("sampledAtUnixMs"))
+        .and_then(|field| field.as_u64())
+        .context("topology sampledAtUnixMs is missing or invalid")?;
+    assert!((before..=after).contains(&i128::from(sampled)));
     let none = json!({"2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0});
     let one = json!({"2xx": 1, "3xx": 0, "4xx": 0, "5xx": 0});
     assert_eq!(
