@@ -1,6 +1,6 @@
 use std::{collections::HashSet, sync::Arc};
 
-use leptos::prelude::*;
+use leptos::{html, prelude::*};
 use serde::Deserialize;
 use serde_json::json;
 use wasm_bindgen_futures::spawn_local;
@@ -179,6 +179,50 @@ struct FileRequest {
     name: String,
     size: Option<u64>,
     body: serde_json::Value,
+    range: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct ByteRange {
+    offset: u64,
+    length: u64,
+}
+
+impl ByteRange {
+    fn parse(offset: &str, length: &str, total: u64) -> Option<Self> {
+        fn decimal(value: &str) -> Option<u64> {
+            if value.is_empty()
+                || value.len() > 20
+                || !value.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            value.parse().ok()
+        }
+        let range = Self {
+            offset: decimal(offset)?,
+            length: decimal(length)?,
+        };
+        range.end(total)?;
+        Some(range)
+    }
+
+    fn end(self, total: u64) -> Option<u64> {
+        if !(1..=api::MAX_WEBDAV_DOWNLOAD_BYTES).contains(&self.length) {
+            return None;
+        }
+        let end = self.offset.checked_add(self.length)?;
+        (end <= total).then_some(end - 1)
+    }
+}
+
+fn range_filename(name: &str, start: u64, end: u64) -> String {
+    let suffix = format!(".bytes-{start}-{end}");
+    let mut end = name.len().min(MAX_BASENAME_BYTES - suffix.len());
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &name[..end])
 }
 
 enum MemberDetails {
@@ -332,25 +376,39 @@ impl Browse {
         root_id: &Arc<()>,
         member_id: &Arc<()>,
         child_id: Option<&Arc<()>>,
+        range: Option<ByteRange>,
     ) -> Option<FileRequest> {
         if self.pending() {
             return None;
         }
         let (file, parent) = self.verified_file(root_id, member_id, child_id)?;
+        let mut body = match parent {
+            Some(parent) => json!({"name": &file.name, "parent": parent}),
+            None => json!({"name": &file.name}),
+        };
+        if let Some(range) = range {
+            let total = file.size?;
+            let end = range.end(total)?;
+            body["offset"] = json!(range.offset);
+            body["length"] = json!(range.length);
+            return Some(FileRequest {
+                name: range_filename(&file.name, range.offset, end),
+                size: Some(range.length),
+                body,
+                range: Some(format!("bytes {}-{end}/{total}", range.offset)),
+            });
+        }
         if file
             .size
             .is_some_and(|size| size > api::MAX_WEBDAV_DOWNLOAD_BYTES)
         {
             return None;
         }
-        let body = match parent {
-            Some(parent) => json!({"name": &file.name, "parent": parent}),
-            None => json!({"name": &file.name}),
-        };
         Some(FileRequest {
             name: file.name.clone(),
             size: file.size,
             body,
+            range: None,
         })
     }
 
@@ -375,7 +433,7 @@ impl Browse {
         member_id: &Arc<()>,
         child_id: Option<&Arc<()>>,
     ) -> Option<(Arc<()>, FileRequest)> {
-        let request = self.file_request(root_id, member_id, child_id)?;
+        let request = self.file_request(root_id, member_id, child_id, None)?;
         let id = Arc::new(());
         self.checksum = Some(Checksum::Pending(id.clone()));
         Some((id, request))
@@ -532,13 +590,24 @@ impl Panel {
         });
     }
 
-    fn download(self, root_id: &Arc<()>, member_id: &Arc<()>, child_id: Option<&Arc<()>>) {
+    fn download(
+        self,
+        root_id: &Arc<()>,
+        member_id: &Arc<()>,
+        child_id: Option<&Arc<()>>,
+        range: Option<ByteRange>,
+    ) {
         let Some((id, path, request)) = self
             .0
             .try_update(|slot| {
                 let browse = slot.as_mut()?;
-                let request = browse.file_request(root_id, member_id, child_id)?;
-                let path = format!("{MOUNTS_PATH}/{}/webdav-file-download", browse.key);
+                let request = browse.file_request(root_id, member_id, child_id, range)?;
+                let action = if range.is_some() {
+                    "webdav-file-range"
+                } else {
+                    "webdav-file-download"
+                };
+                let path = format!("{MOUNTS_PATH}/{}/{action}", browse.key);
                 let id = Arc::new(());
                 browse.download = Some(Download::Pending(id.clone()));
                 Some((id, path, request))
@@ -548,7 +617,13 @@ impl Panel {
             return;
         };
         spawn_local(async move {
-            let result = api::post_webdav_download(&path, &request.body, request.size).await;
+            let result = api::post_webdav_download(
+                &path,
+                &request.body,
+                request.size,
+                request.range.as_deref(),
+            )
+            .await;
             self.0.try_update(|slot| {
                 if let Some(browse) = slot.as_mut() {
                     browse.finish_download(&id, || api::save_blob(&result?, &request.name));
@@ -593,6 +668,15 @@ impl Panel {
         let root_id = root_id.clone();
         let member_id = member_id.clone();
         let child_id = child_id.cloned();
+        let range_action = file.size.filter(|size| *size != 0).map(|total| {
+            self.range_view(
+                total,
+                root_id.clone(),
+                member_id.clone(),
+                child_id.clone(),
+                pending,
+            )
+        });
         let action = if file
             .size
             .is_some_and(|size| size > api::MAX_WEBDAV_DOWNLOAD_BYTES)
@@ -612,13 +696,59 @@ impl Panel {
                 <button type="button" class="quiet" disabled=move || pending.get()
                     on:click=move |_| {
                         if !pending.get_untracked() {
-                            self.download(&root_id, &member_id, child_id.as_ref());
+                            self.download(&root_id, &member_id, child_id.as_ref(), None);
                         }
                     }>"下载此文件"</button>
             }
             .into_any()
         };
-        view! { {file_details(file)}{action} }
+        view! { {file_details(file)}{action}{range_action} }
+    }
+
+    fn range_view(
+        self,
+        total: u64,
+        root_id: Arc<()>,
+        member_id: Arc<()>,
+        child_id: Option<Arc<()>>,
+        pending: Memo<bool>,
+    ) -> impl IntoView + use<> {
+        let offset = NodeRef::<html::Input>::new();
+        let length = NodeRef::<html::Input>::new();
+        let invalid = RwSignal::new(false);
+        let submit =
+            move |event: leptos::ev::SubmitEvent| {
+                event.prevent_default();
+                if pending.get_untracked() {
+                    return;
+                }
+                let range = offset.get_untracked().zip(length.get_untracked()).and_then(
+                    |(offset, length)| ByteRange::parse(&offset.value(), &length.value(), total),
+                );
+                invalid.set(range.is_none());
+                if let Some(range) = range {
+                    self.download(&root_id, &member_id, child_id.as_ref(), Some(range));
+                }
+            };
+        view! {
+            <details>
+                <summary>"下载指定字节范围"</summary>
+                <p class="help">"按文件大小指定一段，最多 1 MiB。服务端须能核对本次读取的文件版本。"</p>
+                <form class="configuration-toolbar" on:submit=submit>
+                    <label>"字节偏移（从 0 开始）"
+                        <input type="text" inputmode="numeric" maxlength="20" value="0" required
+                            node_ref=offset disabled=move || pending.get()/>
+                    </label>
+                    <label>"字节数"
+                        <input type="text" inputmode="numeric" maxlength="7" required
+                            value=total.min(api::MAX_WEBDAV_DOWNLOAD_BYTES).to_string()
+                            node_ref=length disabled=move || pending.get()/>
+                    </label>
+                    <button type="submit" class="quiet" disabled=move || pending.get()>"下载此范围"</button>
+                </form>
+                {move || invalid.get().then(|| status("请输入文件范围内的整数偏移和字节数，每段最多 1 MiB。"))}
+            </details>
+        }
     }
 
     pub(super) fn view(self, pending: Memo<bool>) -> impl IntoView {
@@ -638,7 +768,8 @@ impl Panel {
                 let download = browse.download.as_ref().map(|state| status(match state {
                     Download::Pending(_) => "正在读取下载内容…",
                     Download::Finished(Ok(())) => "已交给浏览器保存。",
-                    Download::Finished(Err(Error::Http(413))) => "文件超过 1 MiB 下载上限。",
+                    Download::Finished(Err(Error::Http(413))) => "请求超过 1 MiB 下载上限。",
+                    Download::Finished(Err(Error::Http(416))) => "文件大小或范围已变化，请重新读取文件元数据。",
                     Download::Finished(Err(error)) => notice(error),
                 }));
                 Some(view! {
@@ -960,8 +1091,23 @@ mod tests {
             json!({"name": "报告.txt", "parent": "团队 资料"})
         );
         assert_eq!(request.size, Some(12));
-        assert!(browse.file_request(&id, &parent, Some(&file)).is_none());
+        assert!(
+            browse
+                .file_request(&id, &parent, Some(&file), None)
+                .is_none()
+        );
         browse.finish_checksum(&checksum, Err(Error::BadResponse));
+        let range = ByteRange::parse("3", "4", 12).unwrap();
+        let request = browse
+            .file_request(&id, &parent, Some(&file), Some(range))
+            .unwrap();
+        assert_eq!(
+            request.body,
+            json!({"name": "报告.txt", "parent": "团队 资料", "offset": 3, "length": 4})
+        );
+        assert_eq!(request.size, Some(4));
+        assert_eq!(request.range.as_deref(), Some("bytes 3-6/12"));
+        assert_eq!(request.name, "报告.txt.bytes-3-6");
         assert!(
             browse
                 .verified_file(&Arc::new(()), &parent, Some(&file))
@@ -973,12 +1119,44 @@ mod tests {
         assert!(browse.begin_child_file(&id, &parent, "报告.txt").is_none());
         let (new_file, _) = browse.begin_child_file(&id, &reopened, "报告.txt").unwrap();
         assert!(browse.verified_file(&id, &reopened, Some(&file)).is_none());
+        assert!(
+            browse
+                .file_request(&id, &reopened, Some(&file), Some(range))
+                .is_none()
+        );
         browse.finish_child_file(&parent, &file, Err(Error::Http(403)));
         assert!(browse.pending());
         assert!(matches!(browse.root, Some(Ok(_))));
         browse.finish_child_file(&reopened, &new_file, Err(Error::Http(403)));
         assert!(matches!(browse.root, Some(Err(Error::Http(403)))));
         assert!(browse.member.is_none());
+    }
+
+    #[test]
+    fn file_ranges_require_bounded_decimal_input_and_a_known_file_size() {
+        for (offset, length, size) in [
+            ("", "1", 10),
+            (" 0", "1", 10),
+            ("+0", "1", 10),
+            ("1.5", "1", 10),
+            ("0", "0", 10),
+            ("0", "1048577", 2_000_000),
+            ("10", "1", 10),
+            ("9", "2", 10),
+            ("18446744073709551615", "1", u64::MAX),
+        ] {
+            assert!(ByteRange::parse(offset, length, size).is_none());
+        }
+        assert_eq!(ByteRange::parse("9", "1", 10).unwrap().end(10), Some(9));
+        assert_eq!(
+            ByteRange::parse("5000000", "1048576", 10_000_000)
+                .unwrap()
+                .end(10_000_000),
+            Some(6_048_575)
+        );
+        let filename = range_filename(&"界".repeat(85), 9, 9);
+        assert!(filename.len() <= MAX_BASENAME_BYTES);
+        assert!(filename.ends_with(".bytes-9-9"));
     }
 
     #[test]
@@ -1011,6 +1189,25 @@ mod tests {
         assert!(
             browse
                 .verified_file(&id, &member, Some(&Arc::new(())))
+                .is_none()
+        );
+        let range = ByteRange::parse("1", "1", 12).unwrap();
+        let request = browse
+            .file_request(&id, &member, None, Some(range))
+            .unwrap();
+        assert_eq!(request.body, json!({"name":"a.txt","offset":1,"length":1}));
+        assert_eq!(request.range.as_deref(), Some("bytes 1-1/12"));
+        assert!(
+            browse
+                .file_request(
+                    &id,
+                    &member,
+                    None,
+                    Some(ByteRange {
+                        offset: 12,
+                        length: 1
+                    })
+                )
                 .is_none()
         );
 

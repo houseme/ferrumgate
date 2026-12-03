@@ -289,10 +289,12 @@ pub(crate) async fn post_webdav_download(
     path: &str,
     data: &impl Serialize,
     expected_size: Option<u64>,
+    expected_range: Option<&str>,
 ) -> Result<web_sys::Blob, Error> {
     let response = checked("POST", path, Some(encode(data)?), None).await?;
     let headers = response.headers();
     let get = |name| headers.get(name).map_err(|_| Error::BadResponse);
+    check_webdav_download_range(expected_range, get("x-ferrumgate-file-range")?.as_deref())?;
     let length = webdav_download_length(
         response.status(),
         get("Content-Type")?.as_deref(),
@@ -309,6 +311,17 @@ pub(crate) async fn post_webdav_download(
         return Err(Error::BadResponse);
     }
     Ok(blob)
+}
+
+fn check_webdav_download_range(
+    expected: Option<&str>,
+    received: Option<&str>,
+) -> Result<(), Error> {
+    if expected == received {
+        Ok(())
+    } else {
+        Err(Error::BadResponse)
+    }
 }
 
 fn webdav_download_length(
@@ -969,7 +982,23 @@ async fn json<T: DeserializeOwned>(response: &Response) -> Result<T, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BackupPassword, webdav_download_length};
+    use super::{BackupPassword, check_webdav_download_range, webdav_download_length};
+
+    #[test]
+    fn webdav_range_response_must_echo_the_exact_requested_extent_and_total() {
+        let expected = Some("bytes 4-7/120");
+        assert!(check_webdav_download_range(expected, expected).is_ok());
+        for received in [
+            None,
+            Some("bytes 5-8/120"),
+            Some("bytes 4-7/121"),
+            Some("bytes 4-7/120, bytes 4-7/120"),
+        ] {
+            assert!(check_webdav_download_range(expected, received).is_err());
+        }
+        assert!(check_webdav_download_range(None, Some("bytes 0-0/1")).is_err());
+        assert!(check_webdav_download_range(None, None).is_ok());
+    }
 
     #[test]
     fn webdav_download_requires_a_bounded_matching_octet_stream() {
