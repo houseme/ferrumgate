@@ -65,6 +65,10 @@ impl Module {
             Loaded::Found(config) => validate::normalize(config),
             Loaded::Missing => FileConfig::default(),
         };
+        anyhow::ensure!(
+            config.settings.program_sha256.is_none(),
+            "Tailscale programSha256 requires the supervised startup daemon"
+        );
         for problem in validate::validate(&config) {
             tracing::warn!(
                 field = %problem.field,

@@ -708,6 +708,13 @@ async fn settings_save(state: Arc<RoutesState>, body: Bytes) -> Response {
     let Ok(settings) = serde_json::from_slice::<ProgramSettings>(&body) else {
         return decode_error();
     };
+    if settings.program_sha256.is_some() {
+        return Failure::Api(
+            StatusCode::BAD_REQUEST,
+            "Tailscale programSha256 requires the supervised startup daemon".into(),
+        )
+        .into_response();
+    }
     match mutate(Arc::clone(&state), move |config| {
         config.settings = settings;
         *config = validate::normalize(std::mem::take(config));

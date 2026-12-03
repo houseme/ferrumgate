@@ -84,8 +84,13 @@ pub(super) fn mount(
                     "enabledCount": enabled_count,
                 });
                 if let Some(instance) = managed {
-                    let mut process = json!(instance.status());
+                    let sample = instance.status();
+                    let pinned = instance.program_pin_configured();
+                    let verified = pinned && sample.running && sample.pid.is_some();
+                    let mut process = json!(sample);
                     process["paused"] = json!(instance.paused());
+                    process["programPinConfigured"] = json!(pinned);
+                    process["runningProgramVerified"] = json!(verified);
                     status["instance"] = process;
                 }
                 Json(status)

@@ -114,6 +114,7 @@ async fn managed_tailscale_runs_userspace_and_preserves_private_state() -> Resul
 
     use anyhow::Context as _;
     use hyper::header;
+    use sha2::{Digest, Sha256};
     use tokio::{io::AsyncReadExt as _, net::UnixStream, process::Command, time::timeout};
 
     const DEADLINE: Duration = Duration::from_secs(10);
@@ -132,6 +133,7 @@ async fn managed_tailscale_runs_userspace_and_preserves_private_state() -> Resul
             .await?
             .success()
     );
+    let digest = hex::encode(Sha256::digest(std::fs::read(&binary)?));
     let (accounts, _) = AccountManager::open(store.clone(), Some("Fixture-tailscale$321"))?;
     accounts.change_credentials("Fixture-tailscale$321", "operator", "Managed-Tailscale$321")?;
     let session = accounts
@@ -152,7 +154,7 @@ async fn managed_tailscale_runs_userspace_and_preserves_private_state() -> Resul
         "tailscale",
         &json!({
             "manageInstance": true,
-            "settings": {"programPath": binary},
+            "settings": {"programPath": binary, "programSha256": digest},
             "instances": [{
                 "key": "012345abcdef", "name": "fixture", "enable": true
             }]
@@ -166,11 +168,34 @@ async fn managed_tailscale_runs_userspace_and_preserves_private_state() -> Resul
     let socket = state_dir.join("tailscaled.sock");
 
     let (mut child, admin) = start(&store).await?;
+    let snapshot = std::fs::read_dir(store.dir())?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".tailscaled-program-")
+        })
+        .context("verified Tailscale executable snapshot")?
+        .path();
+    let snapshot_program = snapshot.join("tailscaled");
+    assert_eq!(snapshot.metadata()?.permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        snapshot_program.metadata()?.permissions().mode() & 0o777,
+        0o500
+    );
+    assert_eq!(
+        hex::encode(Sha256::digest(std::fs::read(&snapshot_program)?)),
+        digest
+    );
     let (code, restricted) = request(admin, Method::GET, STATUS, Some(&read)).await?;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(restricted["runtimeAvailable"], true);
     assert_eq!(restricted["instance"]["running"], false);
     assert_eq!(restricted["instance"]["paused"], false);
+    assert_eq!(restricted["instance"]["programPinConfigured"], true);
+    assert_eq!(restricted["instance"]["runningProgramVerified"], false);
     assert!(!socket.exists());
 
     let pause = |bearer, body| {
@@ -222,7 +247,11 @@ async fn managed_tailscale_runs_userspace_and_preserves_private_state() -> Resul
     let (code, running) = request(admin, Method::GET, STATUS, Some(&read)).await?;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(running["instance"]["running"], true);
+    assert_eq!(running["instance"]["programPinConfigured"], true);
+    assert_eq!(running["instance"]["runningProgramVerified"], true);
     assert!(!running.to_string().contains("fixture-private-state"));
+    assert!(!running.to_string().contains(&digest));
+    assert!(!running.to_string().contains(".tailscaled-program-"));
     let pid = running["instance"]["pid"]
         .as_u64()
         .context("managed tailscaled pid")?;
@@ -239,6 +268,7 @@ async fn managed_tailscale_runs_userspace_and_preserves_private_state() -> Resul
             assert_eq!(code, StatusCode::OK);
             assert_eq!(paused["instance"]["paused"], true);
             if paused["instance"]["running"] == false {
+                assert_eq!(paused["instance"]["runningProgramVerified"], false);
                 return Ok::<_, anyhow::Error>(());
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -261,6 +291,7 @@ async fn managed_tailscale_runs_userspace_and_preserves_private_state() -> Resul
             .is_err()
     );
 
+    std::fs::write(&binary, b"replaced startup executable")?;
     let (code, body) = set_outbound(false).await?;
     assert_eq!(code, StatusCode::OK, "{body}");
     let mut connection = timeout(DEADLINE, connect()).await?;
@@ -271,6 +302,7 @@ async fn managed_tailscale_runs_userspace_and_preserves_private_state() -> Resul
     assert_eq!(code, StatusCode::OK);
     assert_eq!(restarted["instance"]["paused"], false);
     assert_eq!(restarted["instance"]["running"], true);
+    assert_eq!(restarted["instance"]["runningProgramVerified"], true);
     let restarted_pid = restarted["instance"]["pid"]
         .as_u64()
         .context("resumed tailscaled pid")?;
@@ -282,6 +314,7 @@ async fn managed_tailscale_runs_userspace_and_preserves_private_state() -> Resul
             .success()
     );
     assert!(timeout(DEADLINE, child.wait()).await??.success());
+    assert!(!snapshot.exists());
     assert_eq!(timeout(DEADLINE, connection.read(&mut ready)).await??, 0);
     assert_eq!(std::fs::read(&state)?, b"fixture-private-state");
     for pid in [pid, restarted_pid] {

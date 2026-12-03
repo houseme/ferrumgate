@@ -24,7 +24,7 @@ use std::{
 
 use anyhow::{Result, anyhow, bail};
 use fg_config::ConfigStore;
-use fg_proc::{LogHandle, Owner, Proc, Spec, Supervisor, install::TAILSCALE};
+use fg_proc::{LogHandle, Owner, Proc, ResolvedFrom, Spec, Supervisor, install::TAILSCALE};
 use serde_json::{Value, json};
 use tokio::{
     sync::{Notify, RwLock},
@@ -161,6 +161,19 @@ impl Runtime {
         args::control_socket(instance, &self.effective_state_dir(instance))
     }
 
+    fn resolve_program(
+        &self,
+        settings: &ProgramSettings,
+        name: &str,
+    ) -> Option<(ResolvedFrom, PathBuf)> {
+        if settings.program_sha256.is_some() {
+            return None;
+        }
+        let path = settings.program_path.trim();
+        self.proc
+            .resolve((!path.is_empty()).then(|| Path::new(path)), name)
+    }
+
     async fn start_instance(
         &self,
         instance: &Instance,
@@ -186,10 +199,7 @@ impl Runtime {
         // Login: `tailscale up` is one-shot and bounded; without an auth
         // key it may wait for the browser login — the daemon keeps
         // running and the status endpoint surfaces the login link.
-        let cli_exe = self.proc.resolve(
-            configured_path(&self.config.read().await.settings),
-            CLI_PROGRAM,
-        );
+        let cli_exe = self.resolve_program(&self.config.read().await.settings, CLI_PROGRAM);
         match cli_exe {
             Some((_, cli_exe)) => {
                 let outcome = run_cli(
@@ -229,12 +239,8 @@ impl Runtime {
     pub async fn apply(&self) {
         let config = self.config.read().await.clone();
         let blocked = self.blocked_reasons(&config).await;
-        let daemon = self
-            .proc
-            .resolve(configured_path(&config.settings), DAEMON_PROGRAM);
-        let cli = self
-            .proc
-            .resolve(configured_path(&config.settings), CLI_PROGRAM);
+        let daemon = self.resolve_program(&config.settings, DAEMON_PROGRAM);
+        let cli = self.resolve_program(&config.settings, CLI_PROGRAM);
         let epoch = self.epoch.load(Ordering::SeqCst);
         let mut handles = self.handles.lock().await;
         let mut live: HashSet<&str> = HashSet::new();
@@ -415,11 +421,7 @@ impl Runtime {
     /// config may have dropped it already (deletion, reset).
     async fn logout_instance(&self, instance: &Instance) -> Result<()> {
         let cli_exe = self
-            .proc
-            .resolve(
-                configured_path(&self.config.read().await.settings),
-                CLI_PROGRAM,
-            )
+            .resolve_program(&self.config.read().await.settings, CLI_PROGRAM)
             .map(|(_, exe)| exe)
             .ok_or_else(|| anyhow!("找不到程序 tailscale"))?;
         let dir = self.effective_state_dir(instance);
@@ -510,11 +512,7 @@ impl Runtime {
         // running, unmanaged instances always (a successful query proves
         // the system daemon is alive).
         let cli_exe = self
-            .proc
-            .resolve(
-                configured_path(&self.config.read().await.settings),
-                CLI_PROGRAM,
-            )
+            .resolve_program(&self.config.read().await.settings, CLI_PROGRAM)
             .map(|(_, exe)| exe);
         let should_query =
             cli_exe.is_some() && ((managed && state.running) || (!managed && blocked.is_none()));
@@ -647,15 +645,6 @@ fn snapshot_of(config: &FileConfig, handles: &BTreeMap<String, Handle>) -> Vec<I
 async fn futures_all(tasks: Vec<tokio::task::JoinHandle<()>>) {
     for task in tasks {
         let _ = task.await;
-    }
-}
-
-fn configured_path(settings: &ProgramSettings) -> Option<&Path> {
-    let path = settings.program_path.trim();
-    if path.is_empty() {
-        None
-    } else {
-        Some(Path::new(path))
     }
 }
 

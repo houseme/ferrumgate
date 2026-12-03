@@ -3,7 +3,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use fg_config::ConfigStore;
 use fg_core::settings::Settings;
-use fg_proc::{ManagedProcess, ProcessStatus};
+use fg_proc::{ManagedProcess, PinnedExecutable, ProcessStatus};
 use tokio::sync::watch;
 
 use crate::FileConfig;
@@ -12,6 +12,7 @@ use crate::FileConfig;
 pub struct ManagedInstance {
     process: ManagedProcess,
     paused: watch::Sender<bool>,
+    program_snapshot: Option<PinnedExecutable>,
     #[cfg(unix)]
     _state_lease: std::fs::File,
 }
@@ -66,9 +67,18 @@ impl ManagedInstance {
                     .all(|byte| { byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') }),
             "invalid managed Tailscale instance key",
         );
-        let executable =
-            trusted_executable(Path::new(config.settings.program_path.trim()), store.dir())
-                .context("validate managed Tailscale programPath")?;
+        let configured = Path::new(config.settings.program_path.trim());
+        let program_snapshot = config
+            .settings
+            .program_sha256
+            .as_deref()
+            .map(|digest| PinnedExecutable::prepare(configured, store.dir(), "tailscaled", digest))
+            .transpose()?;
+        let executable = match &program_snapshot {
+            Some(snapshot) => snapshot.path().to_path_buf(),
+            None => trusted_executable(configured, store.dir())
+                .context("validate managed Tailscale programPath")?,
+        };
         let owner = store.dir().metadata()?.uid();
         let base = store.data_dir(MODULE_ID)?;
         let state_dir = base.join(&instance.key);
@@ -115,6 +125,7 @@ impl ManagedInstance {
         Ok(Self {
             process: ManagedProcess::new(spec),
             paused: watch::channel(false).0,
+            program_snapshot,
             _state_lease: lease,
         })
     }
@@ -126,6 +137,11 @@ impl ManagedInstance {
 
     pub fn status(&self) -> ProcessStatus {
         self.process.status()
+    }
+
+    /// Whether this process retains a verified copy for the startup program pin.
+    pub fn program_pin_configured(&self) -> bool {
+        self.program_snapshot.is_some()
     }
 
     /// Reports the requested pause state for the current fgate process.
@@ -199,6 +215,31 @@ mod tests {
 
     use super::*;
     use crate::{CONFIG_NAME, TailscaleInventory, args::STATE_FILE};
+
+    #[test]
+    fn managed_program_pin_rejects_mismatch_before_creating_state() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        let program = store.dir().join("tailscaled");
+        fs::write(&program, b"fixture")?;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+        let mut config: FileConfig = serde_json::from_value(serde_json::json!({
+            "manageInstance": true,
+            "settings": {"programPath": program, "programSha256": "0".repeat(64)},
+            "instances": [{"key": "fixture", "enable": true}],
+        }))?;
+        let Err(error) = ManagedInstance::prepare(&store, config.clone()) else {
+            panic!("accepted a Tailscale executable with a different digest");
+        };
+        assert!(error.to_string().contains("does not match programSha256"));
+        assert!(!store.dir().join(CONFIG_NAME).exists());
+        assert_eq!(fs::read_dir(store.dir())?.count(), 1);
+
+        config.settings.program_sha256 = None;
+        let unpinned = ManagedInstance::prepare(&store, config)?;
+        assert!(!unpinned.program_pin_configured());
+        Ok(())
+    }
 
     #[test]
     fn managed_state_rejects_concurrent_and_linked_access() -> Result<()> {
