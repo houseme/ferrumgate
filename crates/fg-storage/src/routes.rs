@@ -12,6 +12,7 @@
 //! - `POST /api/storage/mounts/{key}/webdav-list-child` (read-only members of one child collection)
 //! - `POST /api/storage/mounts/{key}/webdav-file-stat` (metadata for one root or child file)
 //! - `POST /api/storage/mounts/{key}/webdav-file-download` (bounded attachment for one root or child file)
+//! - `POST /api/storage/mounts/{key}/webdav-file-sha256` (bounded checksum for one root or child file)
 //! - `POST /api/storage/mounts/test`
 //! - `POST /api/storage/mounts-delete`
 //! - `PUT /api/storage/mounts-enable`
@@ -162,6 +163,7 @@ pub(crate) fn mount_admin(
     );
     let remote = manager.clone();
     let remote_budget = budget.clone();
+    let download_outbound = outbound.clone();
     let router = router.modeled_upload_route(
         Method::POST,
         "/api/storage/mounts/{key}/webdav-file-download",
@@ -183,9 +185,38 @@ pub(crate) fn mount_admin(
             managed_webdav(
                 remote,
                 remote_budget,
-                outbound,
+                download_outbound,
                 path,
                 WebDavOperation::FileDownload(file),
+            )
+            .await
+        },
+    );
+    let remote = manager.clone();
+    let remote_budget = budget.clone();
+    let router = router.modeled_upload_route(
+        Method::POST,
+        "/api/storage/mounts/{key}/webdav-file-sha256",
+        "Compute SHA-256 for one verified file of at most 1 MiB from a read-only HTTPS WebDAV root or named child directory",
+        1024,
+        RouteModels::default()
+            .request::<WebDavFile>()
+            .response::<WebDavFileDigest>()
+            .response_header("Cache-Control", "Prevents caching the digest receipt")
+            .error_response(StatusCode::PAYLOAD_TOO_LARGE, "File exceeds 1 MiB"),
+        move |path: Result<Path<String>, PathRejection>,
+              uri: Uri,
+              headers: HeaderMap,
+              ApiJson(file): ApiJson<WebDavFile>| async move {
+            if uri.query().is_some() || headers.contains_key(RANGE) || !file.valid_names() {
+                return bad_request("WebDAV checksum requires valid file and parent names without a query or range");
+            }
+            managed_webdav(
+                remote,
+                remote_budget,
+                outbound,
+                path,
+                WebDavOperation::FileSha256(file),
             )
             .await
         },
@@ -703,12 +734,20 @@ struct WebDavFileMetadata {
     entry: crate::fs::webdav::ManagedDavFile,
 }
 
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct WebDavFileDigest {
+    name: String,
+    size: usize,
+    sha256: String,
+}
+
 #[derive(Clone)]
 enum WebDavOperation {
     Check,
     List(Option<String>),
     FileStat(WebDavFile),
     FileDownload(WebDavFile),
+    FileSha256(WebDavFile),
 }
 
 async fn managed_webdav(
@@ -790,6 +829,27 @@ async fn managed_webdav(
                 headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
                 Ok(response)
             }
+            WebDavOperation::FileSha256(file) => {
+                use std::fmt::Write as _;
+
+                use sha2::{Digest, Sha256};
+
+                let bytes =
+                    download_managed_file(&mount, file.parent.as_deref(), &file.name).await?;
+                let mut sha256 = String::with_capacity(64);
+                for byte in Sha256::digest(&bytes) {
+                    write!(sha256, "{byte:02x}").expect("writing to a String cannot fail");
+                }
+                Ok((
+                    [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+                    Json(WebDavFileDigest {
+                        name: file.name.clone(),
+                        size: bytes.len(),
+                        sha256,
+                    }),
+                )
+                    .into_response())
+            }
         }
     };
     tokio::select! {
@@ -797,9 +857,12 @@ async fn managed_webdav(
         _ = policy.wait_for(|settings| settings.restrict_outbound) => restricted(),
         result = tokio::time::timeout(Duration::from_secs(5), request) => match result {
             Ok(Ok(response)) => response,
-            Ok(Err(FsError::TooLarge { .. })) if matches!(operation, WebDavOperation::FileDownload(_)) => {
-                fg_admin::ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "WebDAV file exceeds the 1 MiB download limit")
-                    .into_response()
+            Ok(Err(FsError::TooLarge { .. })) if matches!(operation, WebDavOperation::FileDownload(_) | WebDavOperation::FileSha256(_)) => {
+                let message = match operation {
+                    WebDavOperation::FileSha256(_) => "WebDAV file exceeds the 1 MiB checksum limit",
+                    _ => "WebDAV file exceeds the 1 MiB download limit",
+                };
+                fg_admin::ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, message).into_response()
             }
             Ok(Err(error)) => fs_error_response(error),
             Err(_) => {
@@ -809,6 +872,7 @@ async fn managed_webdav(
                     WebDavOperation::List(Some(_)) => "WebDAV child listing timed out",
                     WebDavOperation::FileStat(_) => "WebDAV file metadata timed out",
                     WebDavOperation::FileDownload(_) => "WebDAV file download timed out",
+                    WebDavOperation::FileSha256(_) => "WebDAV file checksum timed out",
                 };
                 fg_admin::ApiError::new(StatusCode::GATEWAY_TIMEOUT, message).into_response()
             }

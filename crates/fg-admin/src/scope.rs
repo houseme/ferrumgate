@@ -316,7 +316,10 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
                 !key.is_empty()
                     && matches!(
                         action,
-                        "webdav-list-child" | "webdav-file-stat" | "webdav-file-download"
+                        "webdav-list-child"
+                            | "webdav-file-stat"
+                            | "webdav-file-download"
+                            | "webdav-file-sha256"
                     )
             })
     {

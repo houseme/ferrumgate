@@ -176,6 +176,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
     const CHILD: &str = "/api/storage/mounts/dav/webdav-list-child";
     const STAT: &str = "/api/storage/mounts/dav/webdav-file-stat";
     const DOWNLOAD: &str = "/api/storage/mounts/dav/webdav-file-download";
+    const SHA256: &str = "/api/storage/mounts/dav/webdav-file-sha256";
     const ROOT_XML: &str = r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
     const FILE_XML: &str = r#"<D:response><D:href>/dav/report%20%26%20notes.txt</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>19</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#;
     const DIR_XML: &str = r#"<D:response><D:href>sub/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#;
@@ -764,41 +765,49 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
         assert!(traffic.try_recv().is_err());
     }
 
-    assert_eq!(child(DOWNLOAD, FILE).await?.0, StatusCode::FORBIDDEN);
-    set_restricted(false).await?;
-    for (auth, expected) in [
-        (None, StatusCode::UNAUTHORIZED),
-        (Some(reader.as_str()), StatusCode::FORBIDDEN),
-        (Some(writer.as_str()), StatusCode::FORBIDDEN),
-    ] {
-        assert_eq!(
-            request(admin, Method::POST, DOWNLOAD, auth, None, Some(CHILD_FILE))
-                .await?
-                .0,
-            expected
-        );
+    for path in [DOWNLOAD, SHA256] {
+        assert_eq!(child(path, FILE).await?.0, StatusCode::FORBIDDEN);
     }
-    assert_eq!(
-        request_with_credentials(
-            admin,
-            Method::POST,
-            DOWNLOAD,
-            Some((header::COOKIE, &cookie)),
-            Some("bytes=0-3"),
-            Some(FILE),
-        )
-        .await?
-        .0,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        child(DOWNLOAD, r#"{"name":"report.txt","parent":"sub/other"}"#)
+    set_restricted(false).await?;
+    let download_query = format!("{DOWNLOAD}?path=other");
+    let sha256_query = format!("{SHA256}?path=other");
+    for (path, query) in [
+        (DOWNLOAD, download_query.as_str()),
+        (SHA256, sha256_query.as_str()),
+    ] {
+        for (auth, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(reader.as_str()), StatusCode::FORBIDDEN),
+            (Some(writer.as_str()), StatusCode::FORBIDDEN),
+        ] {
+            assert_eq!(
+                request(admin, Method::POST, path, auth, None, Some(CHILD_FILE))
+                    .await?
+                    .0,
+                expected
+            );
+        }
+        assert_eq!(
+            request_with_credentials(
+                admin,
+                Method::POST,
+                path,
+                Some((header::COOKIE, &cookie)),
+                Some("bytes=0-3"),
+                Some(FILE),
+            )
             .await?
             .0,
-        StatusCode::BAD_REQUEST
-    );
-    let query = format!("{DOWNLOAD}?path=other");
-    assert_eq!(child(&query, FILE).await?.0, StatusCode::BAD_REQUEST);
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            child(path, r#"{"name":"report.txt","parent":"sub/other"}"#)
+                .await?
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(child(query, FILE).await?.0, StatusCode::BAD_REQUEST);
+    }
     assert!(traffic.try_recv().is_err());
 
     for (file, success) in [
@@ -819,6 +828,29 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
         );
         assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(traffic.try_recv()?, (success, true));
+        assert_eq!(traffic.try_recv()?, (success, true));
+        assert!(traffic.try_recv().is_err());
+    }
+
+    for (file, success) in [(CHILD_FILE, DOWNLOAD_CHILD), (FILE, DOWNLOAD_TAG)] {
+        mode.store(success, Ordering::Relaxed);
+        let (status, headers, body) = child(SHA256, file).await?;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(
+            headers[header::CONTENT_TYPE].to_str()?.split(';').next(),
+            Some("application/json")
+        );
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert!(!headers.contains_key(header::CONTENT_DISPOSITION));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({
+                "name": "report & notes.txt",
+                "size": 19,
+                "sha256": "5174af1fa8d8d4e0b7c95b5b311e007e7c5b1c56730c743b51d8ef99361f95d8"
+            })
+        );
         assert_eq!(traffic.try_recv()?, (success, true));
         assert_eq!(traffic.try_recv()?, (success, true));
         assert!(traffic.try_recv().is_err());
@@ -850,26 +882,53 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
         assert!(traffic.try_recv().is_err());
     }
 
-    mode.store(DOWNLOAD_HOLD, Ordering::Relaxed);
-    let download_inflight = async {
-        let (status, headers, _) = child(DOWNLOAD, FILE).await?;
-        anyhow::ensure!(
-            status == StatusCode::FORBIDDEN && !headers.contains_key(header::CONTENT_DISPOSITION),
-            "file download was not cancelled"
-        );
-        Ok::<_, anyhow::Error>(())
-    };
-    let restrict_after_get = async {
-        for _ in 0..2 {
-            assert_eq!(
-                timeout(DEADLINE, traffic.recv()).await?,
-                Some((DOWNLOAD_HOLD, true))
-            );
+    for (failure, expected, requests) in [
+        (DOWNLOAD_LARGE_STAT, StatusCode::PAYLOAD_TOO_LARGE, 1),
+        (DOWNLOAD_LARGE_BODY, StatusCode::PAYLOAD_TOO_LARGE, 2),
+        (DOWNLOAD_TAG_CHANGED, StatusCode::BAD_GATEWAY, 2),
+    ] {
+        mode.store(failure, Ordering::Relaxed);
+        let (status, headers, body) = child(SHA256, FILE).await?;
+        assert_eq!(status, expected, "{failure}: {body:?}");
+        assert!(!headers.contains_key(header::CONTENT_DISPOSITION));
+        let error = serde_json::from_slice::<Value>(&body)?;
+        assert!(error.get("sha256").is_none());
+        assert!(!std::str::from_utf8(&body)?.contains("report"));
+        for _ in 0..requests {
+            assert_eq!(traffic.try_recv()?, (failure, true));
         }
-        set_restricted(true).await
-    };
-    tokio::try_join!(download_inflight, restrict_after_get)?;
-    assert!(traffic.try_recv().is_err());
+        assert!(traffic.try_recv().is_err());
+    }
+
+    for path in [DOWNLOAD, SHA256] {
+        set_restricted(false).await?;
+        mode.store(DOWNLOAD_HOLD, Ordering::Relaxed);
+        let read_inflight = async {
+            let (status, headers, body) = child(path, FILE).await?;
+            anyhow::ensure!(
+                status == StatusCode::FORBIDDEN
+                    && !headers.contains_key(header::CONTENT_DISPOSITION),
+                "file read was not cancelled"
+            );
+            let error = serde_json::from_slice::<Value>(&body)?;
+            anyhow::ensure!(
+                error.get("sha256").is_none(),
+                "checksum was returned after cancellation"
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        let restrict_after_get = async {
+            for _ in 0..2 {
+                assert_eq!(
+                    timeout(DEADLINE, traffic.recv()).await?,
+                    Some((DOWNLOAD_HOLD, true))
+                );
+            }
+            set_restricted(true).await
+        };
+        tokio::try_join!(read_inflight, restrict_after_get)?;
+        assert!(traffic.try_recv().is_err());
+    }
 
     fgate.kill().await?;
     server.abort();
