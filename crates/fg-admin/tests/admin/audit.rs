@@ -224,7 +224,8 @@ async fn audit_offsets_cross_rotated_files_after_all_filters() -> Result<()> {
             Category::Change
         },
         module: "fixture".into(),
-        method: "PUT".into(),
+        method: ["GET", "GET", "PUT", "GET", "GET", "PUT", "FOO", "GET"][usize::from(sequence)]
+            .into(),
         path: format!("/api/fixture/{sequence:02}"),
         status: [101, 204, 501, 503, 303, 401, 999, 504][usize::from(sequence)],
         detail: format!("page-{sequence:02}"),
@@ -274,6 +275,21 @@ async fn audit_offsets_cross_rotated_files_after_all_filters() -> Result<()> {
     assert_eq!(
         status_class["schema"]["enum"],
         json!(["1xx", "2xx", "3xx", "4xx", "5xx", "unknown"])
+    );
+    let method = document["paths"]["/api/audit"]["get"]["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|parameter| parameter["name"] == "method")
+        .context("OpenAPI audit method parameter")?;
+    assert_eq!(method["in"], "query");
+    assert_eq!(method["required"], false);
+    assert_eq!(
+        method["schema"]["enum"],
+        json!([
+            "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT",
+            "unknown"
+        ])
     );
     let server = Server::start(router.router).await?;
     let filters = "/api/audit?category=change&q=PAGE-sample&from=2026-12-02T00%3A00%3A01Z&to=2026-12-02T00%3A00%3A07Z&limit=2";
@@ -343,6 +359,47 @@ async fn audit_offsets_cross_rotated_files_after_all_filters() -> Result<()> {
         assert_eq!(status, StatusCode::OK, "{class}");
         assert_eq!(page["total"], 1, "{class}");
         assert_eq!(page["entries"][0]["detail"], detail, "{class}");
+    }
+    for (suffix, total, expected) in [
+        ("&method=GET", 3, &["page-07", "page-03"][..]),
+        ("&method=GET&offset=2", 3, &["page-01"][..]),
+        ("&method=GET&statusClass=5xx&offset=1", 2, &["page-03"][..]),
+        ("&method=PUT&statusClass=5xx", 1, &["page-02"][..]),
+        ("&method=POST", 0, &[][..]),
+    ] {
+        let (status, _, page) = server
+            .call("GET", &format!("{filters}{suffix}"), &auth, Body::empty())
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{suffix}");
+        assert_eq!(page["total"], total, "{suffix}");
+        let details = page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["detail"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(details, expected, "{suffix}");
+    }
+    let (status, _, page) = server
+        .call("GET", "/api/audit?method=unknown", &auth, Body::empty())
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["entries"][0]["detail"], "page-06");
+    for invalid in ["get", "", "FOO", "GET&method=POST"] {
+        assert_eq!(
+            server
+                .call(
+                    "GET",
+                    &format!("/api/audit?method={invalid}"),
+                    &auth,
+                    Body::empty(),
+                )
+                .await?
+                .0,
+            StatusCode::BAD_REQUEST,
+            "{invalid}",
+        );
     }
     for invalid in [
         "-1",

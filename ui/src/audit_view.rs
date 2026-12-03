@@ -11,6 +11,10 @@ use crate::{
 
 const AUDIT_PAGE_SIZE: usize = 15;
 const MAX_QUERY_CHARS: usize = 128;
+const HTTP_METHODS: [&str; 9] = [
+    "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT",
+];
+const UNKNOWN_METHOD: &str = "unknown";
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -117,10 +121,17 @@ struct AuditPage {
 }
 
 impl AuditPage {
-    fn fits(&self, offset: usize, status_class: Option<StatusClass>) -> bool {
+    fn fits(&self, offset: usize, filters: &AuditFilters) -> bool {
         self.entries.len() == self.total.saturating_sub(offset).min(AUDIT_PAGE_SIZE)
-            && status_class
-                .is_none_or(|class| self.entries.iter().all(|row| class.matches(row.status)))
+            && self.entries.iter().all(|row| {
+                filters
+                    .status_class
+                    .is_none_or(|class| class.matches(row.status))
+                    && filters.method.is_none_or(|method| match method {
+                        UNKNOWN_METHOD => !HTTP_METHODS.contains(&row.method.as_str()),
+                        selected => selected == row.method,
+                    })
+            })
     }
 }
 
@@ -156,6 +167,7 @@ fn display_path(path: &str) -> String {
 struct AuditFilters {
     category: Option<Category>,
     status_class: Option<StatusClass>,
+    method: Option<&'static str>,
     text: String,
     from: String,
     to: String,
@@ -171,6 +183,10 @@ impl AuditFilters {
         if let Some(class) = self.status_class {
             path.push_str("&statusClass=");
             path.push_str(class.query_value());
+        }
+        if let Some(method) = self.method {
+            path.push_str("&method=");
+            path.push_str(method);
         }
         let text = self.text.trim();
         if !text.is_empty() {
@@ -272,7 +288,7 @@ fn request_page(state: RwSignal<AuditState>, filters: AuditFilters, offset: usiz
         let result = api::get::<AuditPage>(&filters.path(offset))
             .await
             .and_then(|page| {
-                if page.fits(offset, filters.status_class) {
+                if page.fits(offset, &filters) {
                     Ok(page)
                 } else {
                     Err(Error::BadResponse)
@@ -375,6 +391,23 @@ pub fn AuditView() -> impl IntoView {
                             <option value=class.query_value()>{class.label()}</option>
                         }).collect_view()}
                     </select>
+                    <label for="audit-method">"请求方法"</label>
+                    <select id="audit-method" disabled=busy
+                        on:change=move |event| {
+                            let value = event_target_value(&event);
+                            filters.update(|filters| {
+                                filters.method = HTTP_METHODS
+                                    .into_iter()
+                                    .chain([UNKNOWN_METHOD])
+                                    .find(|method| *method == value);
+                            });
+                        }>
+                        <option value="">"全部方法"</option>
+                        {HTTP_METHODS.into_iter().map(|method| view! {
+                            <option value=method>{method}</option>
+                        }).collect_view()}
+                        <option value=UNKNOWN_METHOD>"未记录或非标准方法"</option>
+                    </select>
                     <label for="audit-from">"起始日期（UTC）"</label>
                     <input id="audit-from" type="date" min="0001-01-01" max="9999-12-31"
                         disabled=busy
@@ -453,6 +486,14 @@ fn audit_table(
     if let Some(class) = snapshot.filters.status_class {
         summary.push_str(" · ");
         summary.push_str(class.label());
+    }
+    if let Some(method) = snapshot.filters.method {
+        summary.push_str(" · ");
+        summary.push_str(if method == UNKNOWN_METHOD {
+            "未记录或非标准方法"
+        } else {
+            method
+        });
     }
     let offset = snapshot.offset;
     let outside = offset > 0 && offset >= result.total;
@@ -624,18 +665,19 @@ mod tests {
 
     #[test]
     fn audit_page_accepts_an_empty_offset_after_rotation() {
+        let filters = AuditFilters::default();
         let page = AuditPage {
             entries: Vec::new(),
             total: 9,
         };
-        assert!(page.fits(15, None));
-        assert!(!page.fits(0, None));
+        assert!(page.fits(15, &filters));
+        assert!(!page.fits(0, &filters));
         assert!(
             AuditPage {
                 entries: Vec::new(),
                 total: 0
             }
-            .fits(0, None)
+            .fits(0, &filters)
         );
     }
 
@@ -667,11 +709,54 @@ mod tests {
             }))
             .unwrap()
         };
-        assert!(page(101).fits(0, Some(StatusClass::Informational)));
-        assert!(!page(101).fits(0, Some(StatusClass::Success)));
-        assert!(!page(200).fits(0, Some(StatusClass::ServerError)));
-        assert!(page(503).fits(0, Some(StatusClass::ServerError)));
-        assert!(page(0).fits(0, Some(StatusClass::Unknown)));
-        assert!(page(600).fits(0, Some(StatusClass::Unknown)));
+        let fits = |status, class| {
+            page(status).fits(
+                0,
+                &AuditFilters {
+                    status_class: Some(class),
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(fits(101, StatusClass::Informational));
+        assert!(!fits(101, StatusClass::Success));
+        assert!(!fits(200, StatusClass::ServerError));
+        assert!(fits(503, StatusClass::ServerError));
+        assert!(fits(0, StatusClass::Unknown));
+        assert!(fits(600, StatusClass::Unknown));
+    }
+
+    #[test]
+    fn audit_method_selection_composes_with_status_and_rejects_unfiltered_rows() {
+        let mut filters = AuditFilters {
+            status_class: Some(StatusClass::ServerError),
+            method: Some("POST"),
+            ..Default::default()
+        };
+        assert_eq!(
+            filters.path(15),
+            "api/audit?limit=15&offset=15&statusClass=5xx&method=POST"
+        );
+        let page = |method, status| {
+            serde_json::from_value::<AuditPage>(serde_json::json!({
+                "total": 1,
+                "entries": [{
+                    "time": "2026-12-01T00:00:00Z",
+                    "actor": "admin",
+                    "ip": "127.0.0.1",
+                    "category": "change",
+                    "method": method,
+                    "status": status
+                }]
+            }))
+            .unwrap()
+        };
+        assert!(page("POST", 503).fits(0, &filters));
+        assert!(!page("GET", 503).fits(0, &filters));
+        assert!(!page("POST", 200).fits(0, &filters));
+        filters.method = Some(UNKNOWN_METHOD);
+        assert!(page("", 503).fits(0, &filters));
+        assert!(page("CUSTOM", 503).fits(0, &filters));
+        assert!(!page("POST", 503).fits(0, &filters));
     }
 }

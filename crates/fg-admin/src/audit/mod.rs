@@ -96,6 +96,39 @@ impl StatusClass {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "UPPERCASE")]
+enum AuditMethod {
+    Get,
+    Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Options,
+    Trace,
+    Connect,
+    #[serde(rename = "unknown")]
+    Unknown,
+}
+
+impl AuditMethod {
+    fn of(method: &str) -> Self {
+        match method {
+            "GET" => Self::Get,
+            "HEAD" => Self::Head,
+            "POST" => Self::Post,
+            "PUT" => Self::Put,
+            "PATCH" => Self::Patch,
+            "DELETE" => Self::Delete,
+            "OPTIONS" => Self::Options,
+            "TRACE" => Self::Trace,
+            "CONNECT" => Self::Connect,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
@@ -256,7 +289,7 @@ impl AuditLog {
     /// Returns matching entries newest-first across the rotation chain.
     /// Call from a blocking context.
     pub fn search(&self, query: &Query) -> Result<Page> {
-        self.search_at(query, 0, None, || false)
+        self.search_at(query, 0, None, None, || false)
     }
 
     fn search_at(
@@ -264,6 +297,7 @@ impl AuditLog {
         query: &Query,
         offset: usize,
         status_class: Option<StatusClass>,
+        method: Option<AuditMethod>,
         cancelled: impl Fn() -> bool,
     ) -> Result<Page> {
         let text = query
@@ -297,6 +331,7 @@ impl AuditLog {
                     continue;
                 };
                 if status_class.is_none_or(|class| StatusClass::of(entry.status) == class)
+                    && method.is_none_or(|method| AuditMethod::of(&entry.method) == method)
                     && matches(&entry, query, text.as_deref())
                 {
                     if total >= offset && entries.len() < query.limit {
@@ -334,6 +369,7 @@ pub(crate) fn mount_query(router: ApiRouter, audit: Arc<AuditLog>) -> ApiRouter 
             let RawQuery(request) = query.map_err(|_| INVALID)?;
             let offset = request.offset;
             let status_class = request.status_class;
+            let method = request.method;
             let query = request.into_query()?;
             let permit = budget.clone().try_acquire_owned().map_err(|_| BUSY)?;
             let audit = audit.clone();
@@ -342,7 +378,7 @@ pub(crate) fn mount_query(router: ApiRouter, audit: Arc<AuditLog>) -> ApiRouter 
             let (worker, request) = oneshot::channel::<()>();
             let result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                audit.search_at(&query, offset, status_class, || worker.is_closed())
+                audit.search_at(&query, offset, status_class, method, || worker.is_closed())
             })
             .await;
             drop(request);
@@ -371,6 +407,9 @@ struct AuditQuery {
     /// HTTP status class. Unknown includes absent and nonstandard status codes.
     #[schemars(with = "StatusClass")]
     status_class: Option<StatusClass>,
+    /// Exact HTTP method. Unknown includes absent and nonstandard methods.
+    #[schemars(with = "AuditMethod")]
+    method: Option<AuditMethod>,
     /// Number of matching newest-first entries to skip, defaulting to zero.
     offset: usize,
 }
@@ -626,6 +665,7 @@ mod tests {
         assert_eq!(StatusClass::of(legacy.status), StatusClass::Unknown);
         assert_eq!(StatusClass::of(99), StatusClass::Unknown);
         assert_eq!(StatusClass::of(600), StatusClass::Unknown);
+        assert_eq!(AuditMethod::of(&legacy.method), AuditMethod::Unknown);
     }
 
     #[test]
@@ -642,7 +682,7 @@ mod tests {
         let request = Cell::new(Some(request));
         let checks = Cell::new(0);
         let error = audit
-            .search_at(&query(), 0, None, || {
+            .search_at(&query(), 0, None, None, || {
                 checks.set(checks.get() + 1);
                 if checks.get() == 4 {
                     drop(request.take());
