@@ -77,7 +77,7 @@ pub(crate) fn request_header_edits(lines: &[String]) -> Result<Vec<HeaderEdit>, 
                 | "trailer"
                 | "transfer-encoding"
                 | "upgrade"
-        ) || HeaderValue::from_str(&edit.value).is_err()
+        ) || HeaderValue::from_bytes(edit.value.as_bytes()).is_err()
         {
             return Err(format!("invalid location header {}", edit.name));
         }
@@ -301,6 +301,21 @@ fn matches_prefix(cleaned: &str, prefix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_location_headers_preserve_utf8_and_reject_controls() {
+        let value = "服务状态";
+        let edits = request_header_edits(&[format!("X-Label: {value}")]).unwrap();
+        let mut output = hyper::HeaderMap::new();
+        crate::web::proxy::headers::apply(&mut output, &edits);
+        assert_eq!(output["x-label"].as_bytes(), value.as_bytes());
+
+        assert!(request_header_edits(&["X-Label: ok\r\nX-New: value".into()]).is_err());
+        let invalid = parse_edits(&["X-Label: ok\r\nX-New: value".into()]).unwrap();
+        crate::web::proxy::headers::apply(&mut output, &invalid);
+        assert_eq!(output["x-label"].as_bytes(), value.as_bytes());
+        assert!(!output.contains_key("x-new"));
+    }
 
     #[test]
     fn location_config_rejects_noncanonical_and_duplicate_prefixes() {

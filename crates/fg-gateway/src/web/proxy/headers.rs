@@ -55,7 +55,7 @@ pub fn apply(headers: &mut HeaderMap, edits: &[HeaderEdit]) {
     for edit in edits {
         if edit.value.is_empty() {
             headers.remove(&edit.name);
-        } else if let Ok(value) = HeaderValue::from_str(edit.value.as_str()) {
+        } else if let Ok(value) = HeaderValue::from_bytes(edit.value.as_bytes()) {
             headers.insert(edit.name.clone(), value);
         }
         // Values with invalid characters are dropped silently; validate
