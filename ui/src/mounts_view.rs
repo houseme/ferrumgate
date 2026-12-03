@@ -7,6 +7,7 @@ use wasm_bindgen_futures::spawn_local;
 mod digest;
 mod transfer;
 mod upload;
+mod webdav;
 
 use crate::{
     api::{self, Error},
@@ -52,6 +53,7 @@ struct Mount {
     enable: bool,
     kind: Driver,
     read_only: bool,
+    skip_verify: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -806,12 +808,15 @@ pub fn MountsView(administrator: bool) -> impl IntoView {
         Action::new_local(|_: &()| async { api::get::<SavedMountList>(SAVED_MOUNTS_PATH).await });
     let selected = RwSignal::new(None::<Selection>);
     let comparison = RwSignal::new(ComparisonLoad::Idle);
-    let root_panel = administrator.then(RootPanel::new);
+    let panels = administrator.then(|| (RootPanel::new(), webdav::Panel::new()));
+    let root_panel = panels.map(|(root, _)| root);
+    let webdav_panel = panels.map(|(_, webdav)| webdav);
     let pending = Memo::new(move |_| {
         mounts.pending().get()
             || saved_mounts.pending().get()
             || selected.with(saved_pending)
             || comparison.with(|state| matches!(state, ComparisonLoad::Loading))
+            || webdav_panel.is_some_and(webdav::Panel::pending)
             || root_panel.is_some_and(|root| {
                 root.read
                     .with(|read| read.as_ref().is_some_and(|item| item.outcome.is_none()))
@@ -848,6 +853,9 @@ pub fn MountsView(administrator: bool) -> impl IntoView {
                         if !pending.get_untracked() {
                             selected.set(None);
                             comparison.set(ComparisonLoad::Idle);
+                            if let Some(webdav) = webdav_panel {
+                                webdav.clear();
+                            }
                             if let Some(root) = root_panel {
                                 root.read.set(None);
                                 root.entry.set(None);
@@ -885,7 +893,7 @@ pub fn MountsView(administrator: bool) -> impl IntoView {
                             <p class="list-empty" role="status">"暂无存储挂载。"</p>
                         }.into_any(),
                         Some(Ok(list)) => query.with(|query| {
-                            mount_table(&list.mounts, query, page, selected, comparison, pending, root_panel)
+                            mount_table(&list.mounts, query, page, selected, comparison, pending, panels)
                         }),
                     })
                 }}
@@ -893,6 +901,7 @@ pub fn MountsView(administrator: bool) -> impl IntoView {
             {move || root_panel.and_then(|root| {
                 root.read.with(|item| item.as_ref().map(|item| root_read_view(item, root, pending)))
             })}
+            {move || webdav_panel.map(|webdav| webdav.view(pending))}
             <section class="module-panel configuration-panel" aria-labelledby="saved-mounts-heading"
                 aria-busy=move || if saved_mounts.pending().get() { "true" } else { "false" }>
                 <div class="overview-heading">
@@ -962,7 +971,7 @@ fn mount_table(
     selected: RwSignal<Option<Selection>>,
     comparison: RwSignal<ComparisonLoad>,
     pending: Memo<bool>,
-    root_panel: Option<RootPanel>,
+    panels: Option<(RootPanel, webdav::Panel)>,
 ) -> AnyView {
     let matched = filter_sorted(mounts, query, Mount::fields, |_, _| Ordering::Equal);
     if matched.is_empty() {
@@ -981,7 +990,7 @@ fn mount_table(
             let saved = mount.saved_path().map(|path| {
                 saved_mount_button(path, &mount.key, &name, selected, comparison, pending)
             });
-            let root = root_panel.map(|root| {
+            let root = panels.map(|(root, webdav)| {
                 let button = |operation| {
                     mount.root_path(operation).map(|path| {
                         root_read_button(
@@ -995,7 +1004,7 @@ fn mount_table(
                         )
                     })
                 };
-                view! { <td>{button(RootOperation::Stat)}{button(RootOperation::List)}</td> }
+                view! { <td>{button(RootOperation::Stat)}{button(RootOperation::List)}{webdav.button(mount, pending)}</td> }
             });
             view! {
                 <tr>
@@ -1016,7 +1025,7 @@ fn mount_table(
                     <th scope="col">"名称"</th><th scope="col">"分组"</th><th scope="col">"挂载类型"</th>
                     <th scope="col">"当前启停"</th><th scope="col">"当前策略"</th>
                     <th scope="col">"已保存设置"</th>
-                    {root_panel.is_some().then(|| view! { <th scope="col">"根目录"</th> })}
+                    {panels.is_some().then(|| view! { <th scope="col">"根目录"</th> })}
                 </tr></thead>
                 <tbody>{rows}</tbody>
             </table>
@@ -2652,6 +2661,7 @@ mod tests {
             enable: true,
             kind: Driver::Local,
             read_only: true,
+            skip_verify: Some(false),
         };
         assert_eq!(
             mount.saved_path().as_deref(),
