@@ -6,7 +6,7 @@ use std::{
 };
 
 use leptos::{html, prelude::*};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{AbortController, File, SubmitEvent};
 
@@ -36,13 +36,43 @@ struct BackupStatus {
     running: bool,
     target: Option<BackupTarget>,
     schedule: Option<String>,
-    next_run_at: Option<String>,
+    #[serde(default)]
+    next_run_at: BackupDeadline,
     last_run: Option<BackupRun>,
 }
 
 impl BackupStatus {
     fn local_idle(&self) -> bool {
         self.target == Some(BackupTarget::Local) && !self.running
+    }
+
+    fn deadline(&self) -> &BackupDeadline {
+        if self.enabled {
+            &self.next_run_at
+        } else {
+            &BackupDeadline::Disabled
+        }
+    }
+}
+
+#[derive(Default)]
+enum BackupDeadline {
+    #[default]
+    Unavailable,
+    Unarmed,
+    Armed(String),
+    Disabled,
+}
+
+impl<'de> Deserialize<'de> for BackupDeadline {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if value.is_null() {
+            return Ok(Self::Unarmed);
+        }
+        api::read_utc_timestamp(value)
+            .map(|timestamp| timestamp.map_or(Self::Unavailable, Self::Armed))
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -796,13 +826,18 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
                     }
                 >"刷新备份"</button>
             </div>
-            {move || status.value().with(|value| match value.as_ref() {
-                None => view! { <p class="help" role="status">"正在读取备份状态…"</p> }.into_any(),
-                Some(Err(error)) => view! {
-                    <p class="help" role="status">{read_notice(error)}</p>
-                }.into_any(),
-                Some(Ok(status)) => status_details(status, manual_running()).into_any(),
-            })}
+            {move || {
+                if status.pending().get() {
+                    return view! { <p class="help" role="status">"正在读取备份状态…"</p> }.into_any();
+                }
+                status.value().with(|value| match value.as_ref() {
+                    None => ().into_any(),
+                    Some(Err(error)) => view! {
+                        <p class="help" role="status">{read_notice(error)}</p>
+                    }.into_any(),
+                    Some(Ok(status)) => status_details(status, manual_running()).into_any(),
+                })
+            }}
 
             {administrator.then(|| view! {
                 <section class="module-panel configuration-panel" aria-labelledby="backup-run-heading"
@@ -990,10 +1025,16 @@ fn status_details(status: &BackupStatus, manual_running: bool) -> impl IntoView 
     } else {
         "空闲"
     };
-    let next = status
-        .next_run_at
-        .clone()
-        .unwrap_or_else(|| "未安排".into());
+    let next = match status.deadline() {
+        BackupDeadline::Armed(at) => {
+            let text = at.clone();
+            let datetime = text.clone();
+            view! { <time datetime=datetime>{text}</time> }.into_any()
+        }
+        BackupDeadline::Disabled => "计划已停用".into_any(),
+        BackupDeadline::Unarmed => "尚未排定".into_any(),
+        BackupDeadline::Unavailable => "时间不可用".into_any(),
+    };
     let last = status
         .last_run
         .as_ref()
@@ -1003,7 +1044,7 @@ fn status_details(status: &BackupStatus, manual_running: bool) -> impl IntoView 
             <div><dt>"生效的备份计划"</dt><dd>{enabled}</dd></div>
             <div><dt>"运行状态"</dt><dd>{running}</dd></div>
             <div><dt>"Cron 表达式（UTC）"</dt><dd><code>{schedule}</code></dd></div>
-            <div><dt>"下次运行"</dt><dd>{next}</dd></div>
+            <div><dt>"下次计划运行（读取时，UTC）"</dt><dd>{next}</dd></div>
             <div><dt>"最近一次"</dt><dd>{last}</dd></div>
         </dl>
     }
@@ -2277,6 +2318,42 @@ mod tests {
         assert!(saved.local_retention_policy().is_none());
         saved.target = None;
         assert!(saved.local_retention_policy().is_none());
+    }
+
+    #[test]
+    fn backup_deadline_requires_an_enabled_status_and_a_valid_utc_timestamp() {
+        let status = |enabled, next_run_at| {
+            serde_json::from_value::<BackupStatus>(serde_json::json!({
+                "enabled": enabled,
+                "running": false,
+                "nextRunAt": next_run_at
+            }))
+            .unwrap()
+        };
+        for valid in ["2026-12-02T12:34:56Z", "2028-02-29T12:34:56.1234+00:00"] {
+            let snapshot = status(true, serde_json::json!(valid));
+            assert!(
+                matches!(snapshot.deadline(), BackupDeadline::Armed(timestamp) if timestamp == valid)
+            );
+            let disabled = status(false, serde_json::json!(valid));
+            assert!(matches!(disabled.deadline(), BackupDeadline::Disabled));
+        }
+        let unarmed = status(true, serde_json::Value::Null);
+        assert!(matches!(unarmed.deadline(), BackupDeadline::Unarmed));
+        let legacy: BackupStatus =
+            serde_json::from_str(r#"{"enabled":true,"running":false}"#).unwrap();
+        assert!(matches!(legacy.deadline(), BackupDeadline::Unavailable));
+        for invalid in [
+            serde_json::json!("2026-02-29T01:00:00Z"),
+            serde_json::json!("2026-12-02T00:00:00+01:00"),
+            serde_json::json!(""),
+            serde_json::json!(1764662400_u64),
+        ] {
+            assert!(matches!(
+                status(true, invalid).deadline(),
+                BackupDeadline::Unavailable
+            ));
+        }
     }
 
     #[test]
