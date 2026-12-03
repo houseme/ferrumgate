@@ -122,6 +122,7 @@ async fn managed_easytier_pauses_and_drains_local_peer_under_outbound_policy() -
     use std::{os::unix::fs::PermissionsExt as _, process::Stdio, time::Duration};
 
     use anyhow::Context as _;
+    use sha2::{Digest, Sha256};
     use tokio::{io::AsyncReadExt as _, net::TcpListener, process::Command, time::timeout};
 
     const DEADLINE: Duration = Duration::from_secs(10);
@@ -140,6 +141,7 @@ async fn managed_easytier_pauses_and_drains_local_peer_under_outbound_policy() -
             .await?
             .success()
     );
+    let digest = hex::encode(Sha256::digest(std::fs::read(&binary)?));
     let peer = TcpListener::bind("127.0.0.1:0").await?;
     let (accounts, _) = AccountManager::open(store.clone(), Some("Fixture-easytier$321"))?;
     accounts.change_credentials("Fixture-easytier$321", "operator", "Managed-EasyTier$321")?;
@@ -161,7 +163,7 @@ async fn managed_easytier_pauses_and_drains_local_peer_under_outbound_policy() -
         "easytier",
         &json!({
             "manageInstance": true,
-            "settings": {"programPath": binary},
+            "settings": {"programPath": binary, "programSha256": digest},
             "instances": [{
                 "key": "012345abcdef", "name": "fixture", "enable": true, "virtualIp": "none",
                 "networkName": "fixture-mesh", "networkSecret": "fixture-mesh-secret",
@@ -172,11 +174,34 @@ async fn managed_easytier_pauses_and_drains_local_peer_under_outbound_policy() -
     let original = store.load_raw("easytier")?;
 
     let (mut child, admin) = start(&store).await?;
+    let snapshot = std::fs::read_dir(store.dir())?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".easytier-core-program-")
+        })
+        .context("verified EasyTier executable snapshot")?
+        .path();
+    let snapshot_program = snapshot.join("easytier-core");
+    assert_eq!(snapshot.metadata()?.permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        snapshot_program.metadata()?.permissions().mode() & 0o777,
+        0o500
+    );
+    assert_eq!(
+        hex::encode(Sha256::digest(std::fs::read(&snapshot_program)?)),
+        digest
+    );
     let (code, restricted) = request(admin, Method::GET, STATUS, Some(&read)).await?;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(restricted["runtimeAvailable"], true);
     assert_eq!(restricted["instance"]["running"], false);
     assert_eq!(restricted["instance"]["paused"], false);
+    assert_eq!(restricted["instance"]["programPinConfigured"], true);
+    assert_eq!(restricted["instance"]["runningProgramVerified"], false);
     assert!(
         timeout(Duration::from_millis(100), peer.accept())
             .await
@@ -227,7 +252,11 @@ async fn managed_easytier_pauses_and_drains_local_peer_under_outbound_policy() -
     let (code, running) = request(admin, Method::GET, STATUS, Some(&read)).await?;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(running["instance"]["running"], true);
+    assert_eq!(running["instance"]["programPinConfigured"], true);
+    assert_eq!(running["instance"]["runningProgramVerified"], true);
     assert!(!running.to_string().contains("fixture-mesh-secret"));
+    assert!(!running.to_string().contains(&digest));
+    assert!(!running.to_string().contains(".easytier-core-program-"));
     let pid = running["instance"]["pid"]
         .as_u64()
         .context("managed EasyTier pid")?;
@@ -248,6 +277,7 @@ async fn managed_easytier_pauses_and_drains_local_peer_under_outbound_policy() -
             assert_eq!(status["instance"]["paused"], true);
             if status["instance"]["pid"].is_null() {
                 assert_eq!(status["instance"]["running"], false);
+                assert_eq!(status["instance"]["runningProgramVerified"], false);
                 return Ok::<_, anyhow::Error>(());
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -275,6 +305,7 @@ async fn managed_easytier_pauses_and_drains_local_peer_under_outbound_policy() -
             .is_err()
     );
 
+    std::fs::write(&binary, b"replaced startup executable")?;
     policy(false).await?;
     let (mut socket, _) = timeout(DEADLINE, peer.accept()).await??;
     timeout(DEADLINE, socket.read_exact(&mut ready)).await??;
@@ -283,6 +314,7 @@ async fn managed_easytier_pauses_and_drains_local_peer_under_outbound_policy() -
     assert_eq!(code, StatusCode::OK);
     assert_eq!(resumed["instance"]["running"], true);
     assert_eq!(resumed["instance"]["paused"], false);
+    assert_eq!(resumed["instance"]["runningProgramVerified"], true);
     let resumed_pid = resumed["instance"]["pid"]
         .as_u64()
         .context("resumed EasyTier pid")?;
@@ -297,6 +329,7 @@ async fn managed_easytier_pauses_and_drains_local_peer_under_outbound_policy() -
             .success()
     );
     assert!(timeout(DEADLINE, child.wait()).await??.success());
+    assert!(!snapshot.exists());
     assert_eq!(timeout(DEADLINE, socket.read(&mut ready)).await??, 0);
     assert!(
         !Command::new("kill")

@@ -26,7 +26,7 @@ use std::{
 
 use anyhow::{Result, anyhow, bail};
 use fg_config::ConfigStore;
-use fg_proc::{LogHandle, Owner, Proc, Spec, Supervisor, install::EASYTIER};
+use fg_proc::{LogHandle, Owner, Proc, Spec, Supervisor, install::EASYTIER, resolve::ResolvedFrom};
 use serde_json::{Value, json};
 use tokio::{
     net::TcpListener,
@@ -159,6 +159,19 @@ impl Runtime {
         Ok(base.join(sanitize_key(key)))
     }
 
+    fn resolve_program(
+        &self,
+        settings: &ProgramSettings,
+        name: &str,
+    ) -> Option<(ResolvedFrom, PathBuf)> {
+        if settings.program_sha256.is_some() {
+            return None;
+        }
+        let path = settings.program_path.trim();
+        self.proc
+            .resolve((!path.is_empty()).then(|| Path::new(path)), name)
+    }
+
     async fn alloc_portal(&self) -> Result<u16> {
         let listener = TcpListener::bind(args::portal_address(0)).await?;
         let port = listener.local_addr()?.port();
@@ -199,9 +212,7 @@ impl Runtime {
     pub async fn apply(&self) {
         let config = self.config.read().await.clone();
         let blocked = blocked_reasons(&config);
-        let resolved = self
-            .proc
-            .resolve(configured_path(&config.settings), CORE_PROGRAM);
+        let resolved = self.resolve_program(&config.settings, CORE_PROGRAM);
         let epoch = self.epoch.load(Ordering::SeqCst);
         let mut handles = self.handles.lock().await;
         let mut live: HashSet<&str> = HashSet::new();
@@ -363,10 +374,7 @@ impl Runtime {
         });
         if supervisor.is_some() && state.running {
             let config = self.config.read().await.clone();
-            match self
-                .proc
-                .resolve(configured_path(&config.settings), CLI_PROGRAM)
-            {
+            match self.resolve_program(&config.settings, CLI_PROGRAM) {
                 Some((_, cli_exe)) => {
                     let node = run_cli(&cli_exe, &args::cli_args(portal, "node")).await;
                     let peers = run_cli(&cli_exe, &args::cli_args(portal, "peer")).await;
@@ -479,15 +487,6 @@ fn snapshot_of(config: &FileConfig, handles: &BTreeMap<String, Handle>) -> Vec<I
             }
         })
         .collect()
-}
-
-fn configured_path(settings: &ProgramSettings) -> Option<&Path> {
-    let path = settings.program_path.trim();
-    if path.is_empty() {
-        None
-    } else {
-        Some(Path::new(path))
-    }
 }
 
 fn instance_fingerprint(

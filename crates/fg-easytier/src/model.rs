@@ -72,6 +72,9 @@ pub struct FileConfig {
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct ProgramSettings {
     pub program_path: String,
+    /// Optional SHA-256 of the explicit startup-managed userspace program.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program_sha256: Option<String>,
     pub download_proxy: String,
 }
 

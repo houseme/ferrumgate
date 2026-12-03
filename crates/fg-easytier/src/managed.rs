@@ -8,21 +8,32 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 use fg_config::ConfigStore;
 use fg_core::settings::Settings;
-use fg_proc::{ManagedProcess, Owner, ProcessStatus, Spec, resolve::trusted_executable};
+use fg_proc::{
+    ManagedProcess, Owner, PinnedExecutable, ProcessStatus, Spec, resolve::trusted_executable,
+};
 use tokio::sync::watch;
 
-use crate::{ExitNodeRole, FileConfig, MODULE_ID, VipMode, args::PORTAL_WHITELIST, model};
+use crate::{
+    ExitNodeRole, FileConfig, MODULE_ID, VipMode, args::PORTAL_WHITELIST, model,
+    runtime::CORE_PROGRAM,
+};
 
 /// The startup-configured userspace peer and its process-local pause intent.
 pub struct ManagedInstance {
     process: ManagedProcess,
     paused: watch::Sender<bool>,
+    program_snapshot: Option<PinnedExecutable>,
 }
 
 impl ManagedInstance {
     /// Current supervisor state, including the actual child PID when running.
     pub fn status(&self) -> ProcessStatus {
         self.process.status()
+    }
+
+    /// Whether this process retains a verified copy for the startup program pin.
+    pub fn program_pin_configured(&self) -> bool {
+        self.program_snapshot.is_some()
     }
 
     /// Requested pause state for the current FerrumGate process.
@@ -145,8 +156,18 @@ pub(crate) fn prepare(store: &ConfigStore, config: FileConfig) -> Result<Managed
             )
         })
         .collect::<Result<BTreeSet<_>>>()?;
-    let exe = trusted_executable(Path::new(config.settings.program_path.trim()), store.dir())
-        .context("validate managed EasyTier programPath")?;
+    let configured = Path::new(config.settings.program_path.trim());
+    let program_snapshot = config
+        .settings
+        .program_sha256
+        .as_deref()
+        .map(|digest| PinnedExecutable::prepare(configured, store.dir(), CORE_PROGRAM, digest))
+        .transpose()?;
+    let exe = match &program_snapshot {
+        Some(snapshot) => snapshot.path().to_path_buf(),
+        None => trusted_executable(configured, store.dir())
+            .context("validate managed EasyTier programPath")?,
+    };
     let base = store.data_dir(MODULE_ID)?;
     let state_dir = base.join(&instance.key);
     for directory in [&base, &state_dir] {
@@ -195,6 +216,7 @@ pub(crate) fn prepare(store: &ConfigStore, config: FileConfig) -> Result<Managed
     Ok(ManagedInstance {
         process: ManagedProcess::new(spec),
         paused: watch::channel(false).0,
+        program_snapshot,
     })
 }
 
@@ -216,6 +238,46 @@ fn local_peer(peer: &str) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::local_peer;
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_program_pin_rejects_a_wrong_digest_and_is_optional() -> anyhow::Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+
+        use fg_config::ConfigStore;
+
+        use crate::{FileConfig, Instance, ProgramSettings, VipMode};
+
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        let binary = directory.path().join("fixture");
+        fs::write(&binary, b"fixture program")?;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+        let mut configuration = FileConfig {
+            manage_instance: true,
+            settings: ProgramSettings {
+                program_path: binary.to_string_lossy().into_owned(),
+                program_sha256: Some("0".repeat(64)),
+                ..ProgramSettings::default()
+            },
+            instances: vec![Instance {
+                key: "fixture".into(),
+                enable: true,
+                virtual_ip: VipMode::None,
+                network_name: "fixture-mesh".into(),
+                network_secret: "fixture-mesh-secret".into(),
+                peers: vec!["tcp://127.0.0.1:11010".into()],
+                ..Instance::default()
+            }],
+        };
+        let Err(error) = super::prepare(&store, configuration.clone()) else {
+            anyhow::bail!("unexpected success for a mismatched EasyTier pin");
+        };
+        assert!(error.to_string().contains("does not match programSha256"));
+        configuration.settings.program_sha256 = None;
+        assert!(!super::prepare(&store, configuration)?.program_pin_configured());
+        Ok(())
+    }
 
     #[test]
     fn managed_peers_accept_only_local_tcp_socket_addresses() {

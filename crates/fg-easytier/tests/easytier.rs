@@ -170,6 +170,7 @@ async fn harness() -> Harness {
                 settings: fg_easytier::ProgramSettings {
                     program_path: String::new(),
                     download_proxy: String::new(),
+                    program_sha256: None,
                 },
                 instances: vec![],
             },
@@ -604,6 +605,21 @@ async fn easytier_routes_contract_and_secret_masking() {
     assert_eq!(status, hyper::StatusCode::OK);
     let (_, settings) = harness.send("GET", "/api/easytier/settings", None).await;
     assert_eq!(settings["programPath"], "/opt/easytier-core");
+    assert!(settings.get("programSha256").is_none());
+    let (status, _) = harness
+        .send(
+            "PUT",
+            "/api/easytier/settings",
+            Some(json!({
+                "programPath": "/opt/other-easytier-core",
+                "programSha256": "0".repeat(64),
+                "downloadProxy": "",
+            })),
+        )
+        .await;
+    assert_eq!(status, hyper::StatusCode::BAD_REQUEST);
+    let (_, saved) = harness.send("GET", "/api/easytier/settings", None).await;
+    assert_eq!(saved, settings);
     let (status, _) = harness
         .send(
             "PUT",
