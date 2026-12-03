@@ -296,6 +296,13 @@ jobs:
               --out dist/artifacts \
               --admin-ui-dir "$RUNNER_TEMP/release-admin-ui"
           done
+      # Verify the release archive layouts using temporary fixture trust.
+      - name: Verify packaged macOS archive layouts with fixture trust
+        env:
+          FGATE_TEST_RELEASE_DIST: ${{ github.workspace }}/dist
+        run: >-
+          cargo test --locked --no-default-features --test release_verify_cli
+          packaged_macos_releases_support_signed_layout_inspection -- --ignored --exact
       - name: Upload unsigned macOS release artifacts
         id: upload-archives
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

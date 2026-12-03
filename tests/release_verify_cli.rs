@@ -7,6 +7,24 @@ use fg_release_sig::{KeyId, SecretKey, sha256_reader};
 #[test]
 #[ignore = "requires the Linux and Windows outputs of the native release packaging job"]
 fn packaged_linux_and_windows_releases_support_signed_layout_inspection() -> Result<()> {
+    verify_packaged_release_layouts(&[
+        ("linux", "amd64", "fgate", "elf"),
+        ("windows", "amd64", "fgate.exe", "pe"),
+    ])
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires the AMD64 and ARM64 outputs of the macOS release packaging job"]
+fn packaged_macos_releases_support_signed_layout_inspection() -> Result<()> {
+    verify_packaged_release_layouts(&[
+        ("darwin", "amd64", "fgate", "mach-o"),
+        ("darwin", "arm64", "fgate", "mach-o"),
+    ])
+}
+
+#[cfg(unix)]
+fn verify_packaged_release_layouts(targets: &[(&str, &str, &str, &str)]) -> Result<()> {
     use std::{env, fmt::Write as _, path::PathBuf};
 
     use anyhow::Context as _;
@@ -24,8 +42,8 @@ fn packaged_linux_and_windows_releases_support_signed_layout_inspection() -> Res
 
     let mut manifest = String::new();
     let mut cases = Vec::new();
-    for (os, executable, format) in [("linux", "fgate", "elf"), ("windows", "fgate.exe", "pe")] {
-        let name = format!("fgate_{version}_{os}_amd64.tar.gz");
+    for &(os, architecture, executable, format) in targets {
+        let name = format!("fgate_{version}_{os}_{architecture}.tar.gz");
         fg_release_sig::artifact_name_key(&name)?;
         let archive = dist.join("artifacts").join(&name);
         let digest = sha256_reader(
@@ -33,12 +51,12 @@ fn packaged_linux_and_windows_releases_support_signed_layout_inspection() -> Res
         )?;
         let binary_bytes = fs::metadata(
             dist.join("bin")
-                .join(format!("{os}-amd64"))
+                .join(format!("{os}-{architecture}"))
                 .join(executable),
         )?
         .len();
         writeln!(manifest, "{digest}  {name}")?;
-        cases.push((name, archive, format, binary_bytes));
+        cases.push((name, archive, digest, format, architecture, binary_bytes));
     }
     fs::write(&checksums, &manifest)?;
     fs::write(
@@ -50,11 +68,11 @@ fn packaged_linux_and_windows_releases_support_signed_layout_inspection() -> Res
         )?,
     )?;
 
-    for (name, archive, format, binary_bytes) in cases {
+    for (name, archive, digest, format, architecture, binary_bytes) in cases {
         let output = Command::new(env!("CARGO_BIN_EXE_fgate"))
             .arg("verify-release")
             .arg(archive)
-            .arg("--inspect-layout")
+            .args(["--inspect-layout", "--json"])
             .arg("--checksums")
             .arg(&checksums)
             .arg("--signature")
@@ -63,21 +81,29 @@ fn packaged_linux_and_windows_releases_support_signed_layout_inspection() -> Res
             .arg(&public)
             .output()?;
         assert!(output.status.success(), "{name}: {output:?}");
-        let stdout = std::str::from_utf8(&output.stdout)?;
-        let report = stdout
-            .lines()
-            .find_map(|line| line.strip_prefix("Layout "))
-            .with_context(|| format!("missing layout report for {name}"))?;
-        let report: serde_json::Value = serde_json::from_str(report)?;
-        assert_eq!(report["binaryBytes"], binary_bytes, "{name}");
-        assert_eq!(report["binaryFormat"], format, "{name}");
-        assert_eq!(report["binaryArchitecture"], "amd64", "{name}");
-        // Both archives have the executable, LICENSE and README. The Linux
-        // archive may also carry the validated management UI.
-        assert!(
-            report["memberCount"]
-                .as_u64()
-                .is_some_and(|count| count >= 3),
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .with_context(|| format!("read layout report for {name}"))?;
+        // The executable, LICENSE and README are mandatory. Unix archives may
+        // also carry the validated management UI.
+        let member_count = report["artifacts"][0]["layout"]["memberCount"]
+            .as_u64()
+            .filter(|&count| count >= 3)
+            .with_context(|| format!("missing archive members for {name}"))?;
+        assert_eq!(
+            report,
+            serde_json::json!({
+                "signingKeyId": KeyId([76; 8]).to_string(),
+                "artifacts": [{
+                    "filename": name,
+                    "sha256": digest,
+                    "layout": {
+                        "binaryBytes": binary_bytes,
+                        "binaryFormat": format,
+                        "binaryArchitecture": architecture,
+                        "memberCount": member_count
+                    }
+                }]
+            }),
             "{name}"
         );
     }
