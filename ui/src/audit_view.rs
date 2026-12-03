@@ -1,7 +1,8 @@
-use std::cmp::Ordering;
+use std::{cmp::Ordering, net::IpAddr};
 
 use leptos::prelude::*;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
+use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::{
@@ -11,12 +12,13 @@ use crate::{
 
 const AUDIT_PAGE_SIZE: usize = 15;
 const MAX_QUERY_CHARS: usize = 128;
+const MAX_EXPORT_ACTOR_BYTES: usize = 256;
 const HTTP_METHODS: [&str; 9] = [
     "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT",
 ];
 const UNKNOWN_METHOD: &str = "unknown";
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Category {
     Login,
@@ -102,7 +104,8 @@ impl StatusClass {
 
 #[derive(Deserialize)]
 struct Entry {
-    time: String,
+    #[serde(default, deserialize_with = "api::read_utc_timestamp")]
+    time: Option<String>,
     actor: String,
     ip: String,
     category: Category,
@@ -146,6 +149,93 @@ struct AuditState {
     snapshot: Option<Snapshot>,
     loading: bool,
     error: Option<&'static str>,
+    export_failed: bool,
+}
+
+impl AuditState {
+    fn export_rows(&self, query: &str) -> Option<(usize, Vec<&Entry>)> {
+        if self.loading || self.error.is_some() {
+            return None;
+        }
+        let snapshot = self.snapshot.as_ref()?;
+        if snapshot.page.entries.len() > AUDIT_PAGE_SIZE {
+            return None;
+        }
+        let rows = matching_rows(&snapshot.page.entries, query);
+        (!rows.is_empty()).then_some((snapshot.offset / AUDIT_PAGE_SIZE + 1, rows))
+    }
+}
+
+#[derive(Serialize)]
+struct AuditExport<'a> {
+    page: usize,
+    entries: Vec<AuditExportEntry<'a>>,
+}
+
+#[derive(Serialize)]
+struct AuditExportEntry<'a> {
+    time: Option<&'a str>,
+    actor: Option<&'a str>,
+    category: Category,
+    ip: Option<IpAddr>,
+    method: Option<&'a str>,
+    path: Option<&'a str>,
+    status: Option<u16>,
+}
+
+impl<'a> From<&'a Entry> for AuditExportEntry<'a> {
+    fn from(entry: &'a Entry) -> Self {
+        Self {
+            time: entry.time.as_deref(),
+            actor: (!entry.actor.is_empty()
+                && entry.actor.len() <= MAX_EXPORT_ACTOR_BYTES
+                && !entry.actor.chars().any(char::is_control))
+            .then_some(entry.actor.as_str()),
+            category: entry.category,
+            ip: entry.ip.parse().ok(),
+            method: HTTP_METHODS
+                .contains(&entry.method.as_str())
+                .then_some(entry.method.as_str()),
+            path: (!entry.path.is_empty()).then_some(entry.path.as_str()),
+            status: (entry.status != 0).then_some(entry.status),
+        }
+    }
+}
+
+fn matching_rows<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
+    list::filter_sorted(
+        entries,
+        query,
+        |entry| {
+            [
+                entry.actor.as_str(),
+                entry.ip.as_str(),
+                entry.path.as_str(),
+                entry.category.label(),
+            ]
+        },
+        |_, _| Ordering::Equal,
+    )
+}
+
+fn export_json(state: &AuditState, query: &str) -> Option<Result<String, serde_json::Error>> {
+    let (page, rows) = state.export_rows(query)?;
+    Some(serde_json::to_string_pretty(&AuditExport {
+        page,
+        entries: rows.into_iter().map(AuditExportEntry::from).collect(),
+    }))
+}
+
+fn download_page(state: RwSignal<AuditState>, query: &str) {
+    let Some(json) = state.with_untracked(|state| export_json(state, query)) else {
+        return;
+    };
+    let saved = json.is_ok_and(|json| {
+        let parts = web_sys::js_sys::Array::of1(&JsValue::from_str(&json));
+        web_sys::Blob::new_with_str_sequence(parts.as_ref())
+            .is_ok_and(|blob| api::save_blob(&blob, "ferrumgate-audit-page.json").is_ok())
+    });
+    let _ = state.try_update(|state| state.export_failed = !saved);
 }
 
 fn decode_path<'de, D: Deserializer<'de>>(decoder: D) -> Result<String, D::Error> {
@@ -279,6 +369,7 @@ fn request_page(state: RwSignal<AuditState>, filters: AuditFilters, offset: usiz
         }
         state.loading = true;
         state.error = None;
+        state.export_failed = false;
         true
     }) != Some(true)
     {
@@ -341,8 +432,22 @@ pub fn AuditView() -> impl IntoView {
                 <div class="list-toolbar">
                     <label for="audit-filter">"筛选本页审计记录"</label>
                     <input id="audit-filter" type="search" maxlength="128"
-                        on:input=move |event| local_query.set(event_target_value(&event))/>
+                        on:input=move |event| {
+                            local_query.set(event_target_value(&event));
+                            state.update(|state| state.export_failed = false);
+                        }/>
+                    <button type="button" class="quiet"
+                        disabled=move || {
+                            let query = local_query.get();
+                            state.with(|state| state.export_rows(&query).is_none())
+                        }
+                        on:click=move |_| download_page(state, &local_query.get_untracked())>
+                        "下载本页 JSON"
+                    </button>
                 </div>
+                {move || state.with(|state| state.export_failed).then(|| view! {
+                    <p class="list-empty" role="status">"无法下载本页审计记录。"</p>
+                })}
                 <form class="list-toolbar" on:submit=move |event: leptos::ev::SubmitEvent| {
                     event.prevent_default();
                     let chosen = filters.get_untracked();
@@ -457,19 +562,7 @@ fn audit_table(
     query: &str,
 ) -> impl IntoView + use<> {
     let result = &snapshot.page;
-    let matching = list::filter_sorted(
-        &result.entries,
-        query,
-        |entry| {
-            [
-                entry.actor.as_str(),
-                entry.ip.as_str(),
-                entry.path.as_str(),
-                entry.category.label(),
-            ]
-        },
-        |_, _| Ordering::Equal,
-    );
+    let matching = matching_rows(&result.entries, query);
     let mut summary = match snapshot.filters.category {
         Some(category) => format!(
             "本页 {} 条{}记录，共 {} 条",
@@ -511,7 +604,7 @@ fn audit_table(
             let status = (entry.status != 0).then(|| entry.status.to_string());
             view! {
                 <tr>
-                    <td>{entry.time.clone()}</td>
+                    <td>{entry.time.clone().unwrap_or_else(|| "—".to_owned())}</td>
                     <td>{entry.actor.clone()}</td>
                     <td>{entry.category.label()}</td>
                     <td>{entry.ip.clone()}</td>
@@ -589,6 +682,87 @@ mod tests {
         let path = display_path(&format!("/api/{}", "页".repeat(300)));
         assert_eq!(path.chars().count(), 257);
         assert!(path.ends_with('…'));
+    }
+
+    #[test]
+    fn audit_export_uses_the_visible_page_and_projects_only_displayed_fields() {
+        let page: AuditPage = serde_json::from_value(serde_json::json!({
+            "total": 17,
+            "entries": [
+                {"time":"2026-12-01T00:00:00Z","actor":"operator","ip":"127.0.0.1",
+                 "category":"change","method":"POST","status":503,
+                 "path":"/api/example?q=private#anchor","detail":"private detail","via":"private proxy"},
+                {"time":"2026-12-01T00:00:01Z","actor":"other","ip":"127.0.0.2",
+                 "category":"access","method":"POST","status":503,"path":"/api/other"}
+            ]
+        }))
+        .unwrap();
+        let filters = AuditFilters {
+            status_class: Some(StatusClass::ServerError),
+            method: Some("POST"),
+            ..Default::default()
+        };
+        assert!(page.fits(15, &filters));
+        let state = AuditState {
+            snapshot: Some(Snapshot {
+                filters,
+                offset: 15,
+                page,
+            }),
+            ..Default::default()
+        };
+        let json = export_json(&state, "OPERATOR").unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+            serde_json::json!({
+                "page":2,
+                "entries":[{
+                    "time":"2026-12-01T00:00:00Z","actor":"operator","ip":"127.0.0.1",
+                    "category":"change","method":"POST","status":503,"path":"/api/example"
+                }]
+            })
+        );
+        assert!(export_json(&state, "unmatched").is_none());
+    }
+
+    #[test]
+    fn audit_export_rejects_unavailable_pages_and_omits_unusable_values() {
+        let page: AuditPage = serde_json::from_value(serde_json::json!({
+            "total": 1,
+            "entries": [{
+                "time": "not a UTC timestamp",
+                "actor": "name\nprivate",
+                "ip": "invalid IP",
+                "category": "legacy",
+                "method": "CUSTOM",
+                "path": "https://fixture.invalid/api/example"
+            }]
+        }))
+        .unwrap();
+        let mut state = AuditState {
+            snapshot: Some(Snapshot {
+                filters: AuditFilters::default(),
+                offset: 0,
+                page,
+            }),
+            ..Default::default()
+        };
+        let json = export_json(&state, "").unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()["entries"][0],
+            serde_json::json!({
+                "time":null,"actor":null,"ip":null,"category":"unknown",
+                "method":null,"status":null,"path":null
+            })
+        );
+        state.loading = true;
+        assert!(export_json(&state, "").is_none());
+        state.loading = false;
+        state.error = Some("read failed");
+        assert!(export_json(&state, "").is_none());
+        state.error = None;
+        state.snapshot = None;
+        assert!(export_json(&state, "").is_none());
     }
 
     #[test]

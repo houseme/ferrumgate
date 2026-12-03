@@ -1,3 +1,6 @@
+use std::time::Duration;
+
+use leptos::prelude::set_timeout_with_handle;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -240,6 +243,47 @@ pub(crate) async fn post_with_signal<T: DeserializeOwned>(
 }
 
 pub(crate) const MAX_WEBDAV_DOWNLOAD_BYTES: u64 = 1024 * 1024;
+
+/// Downloads a local blob under a filename chosen by the caller.
+pub(crate) fn save_blob(blob: &web_sys::Blob, name: &str) -> Result<(), Error> {
+    let document = web_sys::window()
+        .and_then(|window| window.document())
+        .ok_or(Error::Connection)?;
+    let anchor = document
+        .create_element("a")
+        .map_err(|_| Error::Connection)?
+        .dyn_into::<web_sys::HtmlElement>()
+        .map_err(|_| Error::Connection)?;
+    let url = Url::create_object_url_with_blob(blob).map_err(|_| Error::Connection)?;
+    let save = || {
+        let revoke = url.clone();
+        set_timeout_with_handle(
+            move || {
+                let _ = Url::revoke_object_url(&revoke);
+            },
+            Duration::from_secs(1),
+        )
+        .map_err(|_| Error::Connection)?;
+        anchor
+            .set_attribute("href", &url)
+            .and_then(|_| anchor.set_attribute("download", name))
+            .map_err(|_| Error::Connection)?;
+        anchor.set_hidden(true);
+        document
+            .body()
+            .ok_or(Error::Connection)?
+            .append_child(&anchor)
+            .map_err(|_| Error::Connection)?;
+        anchor.click();
+        anchor.remove();
+        Ok(())
+    };
+    let result = save();
+    if result.is_err() {
+        let _ = Url::revoke_object_url(&url);
+    }
+    result
+}
 
 pub(crate) async fn post_webdav_download(
     path: &str,

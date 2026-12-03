@@ -1,9 +1,8 @@
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc};
 
 use leptos::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
-use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use super::{Driver, MAX_BASENAME_BYTES, MOUNTS_PATH, Mount, valid_mount_key};
@@ -468,7 +467,7 @@ impl Panel {
             let result = api::post_webdav_download(&path, &request, size).await;
             self.0.try_update(|slot| {
                 if let Some(browse) = slot.as_mut() {
-                    browse.finish_download(&id, || save_file(&result?, &name));
+                    browse.finish_download(&id, || api::save_blob(&result?, &name));
                 }
             });
         });
@@ -663,46 +662,6 @@ impl Panel {
         };
         view! { <h3>{heading}" · "<bdi>{name}</bdi></h3>{details} }
     }
-}
-
-fn save_file(blob: &web_sys::Blob, name: &str) -> Result<(), Error> {
-    let document = web_sys::window()
-        .and_then(|window| window.document())
-        .ok_or(Error::Connection)?;
-    let anchor = document
-        .create_element("a")
-        .map_err(|_| Error::Connection)?
-        .dyn_into::<web_sys::HtmlElement>()
-        .map_err(|_| Error::Connection)?;
-    let url = web_sys::Url::create_object_url_with_blob(blob).map_err(|_| Error::Connection)?;
-    let save = || {
-        let revoke = url.clone();
-        set_timeout_with_handle(
-            move || {
-                let _ = web_sys::Url::revoke_object_url(&revoke);
-            },
-            Duration::from_secs(1),
-        )
-        .map_err(|_| Error::Connection)?;
-        anchor
-            .set_attribute("href", &url)
-            .and_then(|_| anchor.set_attribute("download", name))
-            .map_err(|_| Error::Connection)?;
-        anchor.set_hidden(true);
-        document
-            .body()
-            .ok_or(Error::Connection)?
-            .append_child(&anchor)
-            .map_err(|_| Error::Connection)?;
-        anchor.click();
-        anchor.remove();
-        Ok(())
-    };
-    let result = save();
-    if result.is_err() {
-        let _ = web_sys::Url::revoke_object_url(&url);
-    }
-    result
 }
 
 fn file_details(file: &FileEntry) -> impl IntoView + use<> {
