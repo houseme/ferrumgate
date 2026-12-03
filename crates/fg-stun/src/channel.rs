@@ -144,6 +144,8 @@ pub struct Channel {
     state: ChannelState,
     /// Start of the last binding round.
     last_attempt: Option<SystemTime>,
+    /// Completion of the last successful binding round.
+    last_binding_at: Option<SystemTime>,
     /// Start of the last reachability check.
     last_check: Option<SystemTime>,
     /// Consecutive failed binding rounds.
@@ -158,6 +160,7 @@ impl Channel {
         Self {
             state: ChannelState::Binding,
             last_attempt: None,
+            last_binding_at: None,
             last_check: None,
             failures: 0,
             check_failures: 0,
@@ -172,6 +175,10 @@ impl Channel {
     /// Consecutive failed binding rounds since the last success.
     pub fn failures(&self) -> u32 {
         self.failures
+    }
+
+    pub(crate) fn last_binding_at(&self) -> Option<SystemTime> {
+        self.last_binding_at
     }
 
     /// Records the start of a binding round; a `Lost` channel resumes as
@@ -207,6 +214,7 @@ impl Channel {
     /// straight to `Ready`.
     pub fn on_mapped(&mut self, addr: SocketAddr, now: SystemTime, timing: &Timings) -> Transition {
         self.failures = 0;
+        self.last_binding_at = Some(now);
         match self.state.clone() {
             ChannelState::Binding | ChannelState::Lost { .. } => {
                 self.check_failures = 0;
@@ -383,6 +391,7 @@ mod tests {
         // Fresh channels immediately want a binding.
         assert_eq!(channel.tick(epoch(), &timing), vec![Action::SendBinding]);
         channel.mark_attempt(epoch());
+        assert_eq!(channel.last_binding_at(), None);
         // Learning a mapping moves to the check phase.
         let transition = channel.on_mapped(addr(1000), after(100), &timing);
         assert_eq!(transition, Transition::Mapped { addr: addr(1000) });
@@ -395,6 +404,7 @@ mod tests {
         let transition = channel.on_check(true, after(300), &timing);
         assert_eq!(transition, Transition::Ready { addr: addr(1000) });
         assert_eq!(channel.state().as_str(), "ready");
+        assert_eq!(channel.last_binding_at(), Some(after(100)));
         // A different endpoint later means the mapping changed and must be
         // re-checked (the notification travels with the transition).
         let transition = channel.on_mapped(addr(2000), after(500), &timing);
@@ -416,6 +426,10 @@ mod tests {
             Transition::None
         );
         assert_eq!(channel.state().as_str(), "ready");
+        assert_eq!(channel.state().since(), Some(after(500)));
+        assert_eq!(channel.last_binding_at(), Some(after(3600)));
+        channel.on_timeout(after(4000), &timing);
+        assert_eq!(channel.last_binding_at(), Some(after(3600)));
     }
 
     #[test]

@@ -112,7 +112,7 @@ async fn update_policy(admin: SocketAddr, cookie: &str, restricted: bool) -> Res
     Ok(())
 }
 
-async fn await_mapping(admin: SocketAddr, bearer: &str, mapping: Option<&str>) -> Result<()> {
+async fn await_mapping(admin: SocketAddr, bearer: &str, mapping: Option<&str>) -> Result<Value> {
     timeout(DEADLINE, async {
         loop {
             let (status, response) = call(
@@ -128,7 +128,7 @@ async fn await_mapping(admin: SocketAddr, bearer: &str, mapping: Option<&str>) -
             if status["publicAddr"].as_str() == mapping
                 && (mapping.is_some() || status["state"] == "stopped")
             {
-                return Ok::<_, anyhow::Error>(());
+                return Ok::<_, anyhow::Error>(status.clone());
             }
             sleep(Duration::from_millis(20)).await;
         }
@@ -260,7 +260,9 @@ async fn directory_tcp_stun_uses_its_outbound_source_and_follows_live_policy() -
         let response = message::encode_binding_response(tx, source);
         timeout(DEADLINE, stream.write_all(&response)).await??;
         let mapped = source.to_string();
-        await_mapping(admin, &bearer, Some(&mapped)).await?;
+        let observed = await_mapping(admin, &bearer, Some(&mapped)).await?;
+        assert_eq!(observed["lastBindingAt"], observed["since"]);
+        assert!(observed["lastBindingAt"].is_string());
         let (status, rules) = call(
             admin,
             Method::GET,
@@ -275,7 +277,12 @@ async fn directory_tcp_stun_uses_its_outbound_source_and_follows_live_policy() -
         assert_eq!(rules[0]["status"]["publicAddr"], mapped);
 
         update_policy(admin, &cookie, true).await?;
-        await_mapping(admin, &bearer, None).await?;
+        assert!(
+            await_mapping(admin, &bearer, None)
+                .await?
+                .get("lastBindingAt")
+                .is_none()
+        );
         assert_eq!(timeout(DEADLINE, stream.read(&mut [0])).await??, 0);
         assert!(
             timeout(Duration::from_millis(100), peer.accept())
@@ -420,7 +427,9 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
         source,
     )
     .await?;
-    await_mapping(admin, &bearer, Some(mapping)).await?;
+    let first_binding = await_mapping(admin, &bearer, Some(mapping)).await?;
+    assert!(first_binding["lastBindingAt"].is_string());
+    assert_eq!(first_binding["lastBindingAt"], first_binding["since"]);
     let lease = await_gateway_mapping(admin, &bearer, "active").await?;
     assert_eq!(lease["backend"], "natpmp");
     assert_eq!(lease["externalPort"], 4002);
@@ -449,6 +458,18 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
         source,
     )
     .await?;
+    timeout(DEADLINE, async {
+        loop {
+            let observed = await_mapping(admin, &bearer, Some(mapping)).await?;
+            assert_eq!(observed["since"], first_binding["since"]);
+            assert!(observed["lastBindingAt"].is_string());
+            if observed["lastBindingAt"] != first_binding["lastBindingAt"] {
+                return Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
     let (size, return_peer) = timeout(DEADLINE, async {
         loop {
             second.send_to(&payload, source).await?;
@@ -470,7 +491,12 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
     assert_stun_selfcheck(admin, &cookie, "1").await?;
 
     update_policy(admin, &cookie, true).await?;
-    await_mapping(admin, &bearer, None).await?;
+    assert!(
+        await_mapping(admin, &bearer, None)
+            .await?
+            .get("lastBindingAt")
+            .is_none()
+    );
     assert!(await_gateway_mapping(admin, &bearer, "stopped").await?["expiresAt"].is_null());
     UdpSocket::bind(source).await?;
     target_task.abort();

@@ -16,10 +16,13 @@ const STATE_LABELS: [&str; ChannelState::Unknown as usize + 1] = [
     "已丢失映射",
     "未知",
 ];
+const PROTOCOL_LABELS: [&str; Protocol::Unknown as usize + 1] = ["TCP", "UDP", "未提供"];
 
 #[derive(Deserialize)]
 struct Rule {
     enable: bool,
+    #[serde(default)]
+    protocol: Protocol,
     status: Status,
 }
 
@@ -28,9 +31,22 @@ struct Rule {
 struct Status {
     state: ChannelState,
     nat_consistent: Option<bool>,
+    #[serde(default, deserialize_with = "api::read_utc_timestamp")]
+    last_binding_at: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[repr(usize)]
+enum Protocol {
+    Tcp,
+    Udp,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[repr(usize)]
 enum ChannelState {
@@ -46,10 +62,17 @@ enum ChannelState {
 }
 
 #[derive(Default)]
+struct ProtocolSummary {
+    rules: usize,
+    last_binding_at: Option<String>,
+}
+
+#[derive(Default)]
 struct Summary {
     rules: usize,
     enabled: usize,
     states: [usize; STATE_LABELS.len()],
+    protocols: [ProtocolSummary; PROTOCOL_LABELS.len()],
     nat_consistent: usize,
     nat_inconsistent: usize,
 }
@@ -66,6 +89,22 @@ impl Summary {
         for rule in rules {
             summary.enabled += usize::from(rule.enable);
             summary.states[rule.status.state as usize] += 1;
+            let protocol = &mut summary.protocols[rule.protocol as usize];
+            protocol.rules += 1;
+            if rule.enable
+                && rule.protocol != Protocol::Unknown
+                && !matches!(
+                    rule.status.state,
+                    ChannelState::Disabled | ChannelState::Stopped
+                )
+                && let Some(at) = rule.status.last_binding_at
+                && protocol
+                    .last_binding_at
+                    .as_ref()
+                    .is_none_or(|last| timestamp_key(&at) > timestamp_key(last))
+            {
+                protocol.last_binding_at = Some(at);
+            }
             match rule.status.nat_consistent {
                 Some(true) => summary.nat_consistent += 1,
                 Some(false) => summary.nat_inconsistent += 1,
@@ -74,6 +113,17 @@ impl Summary {
         }
         Ok(summary)
     }
+}
+
+fn timestamp_key(value: &str) -> (&str, &str) {
+    let utc = value
+        .strip_suffix('Z')
+        .or_else(|| value.strip_suffix("+00:00"))
+        .unwrap_or(value);
+    utc.split_once('.')
+        .map_or((utc, ""), |(seconds, fraction)| {
+            (seconds, fraction.trim_end_matches('0'))
+        })
 }
 
 fn notice(error: &Error) -> &'static str {
@@ -151,6 +201,29 @@ fn details(summary: &Summary, read_at: &str) -> impl IntoView + use<> {
             }
         })
         .collect_view();
+    let protocols = PROTOCOL_LABELS
+        .into_iter()
+        .zip(&summary.protocols)
+        .filter(|(_, protocol)| protocol.rules != 0)
+        .map(|(label, protocol)| {
+            let last_binding = protocol.last_binding_at.clone();
+            let rules = protocol.rules;
+            view! {
+                <tr>
+                    <th scope="row">{label}</th>
+                    <td>{rules}</td>
+                    <td>
+                        {match last_binding {
+                            Some(at) => view! {
+                                <time datetime=at.clone()>{at.replace('T', " ")}</time>
+                            }.into_any(),
+                            None => "未提供".into_any(),
+                        }}
+                    </td>
+                </tr>
+            }
+        })
+        .collect_view();
     view! {
         <dl class="metrics system-details">
             <div><dt>"规则总数"</dt><dd>{rules}</dd></div>
@@ -167,6 +240,16 @@ fn details(summary: &Summary, read_at: &str) -> impl IntoView + use<> {
                     <table aria-label="STUN 通道状态">
                         <thead><tr><th scope="col">"状态"</th><th scope="col">"规则数"</th></tr></thead>
                         <tbody>{states}</tbody>
+                    </table>
+                </div>
+                <div class="configuration-table">
+                    <table aria-label="STUN 协议观测">
+                        <thead><tr>
+                            <th scope="col">"配置协议"</th>
+                            <th scope="col">"规则数"</th>
+                            <th scope="col">"最近成功绑定（UTC）"</th>
+                        </tr></thead>
+                        <tbody>{protocols}</tbody>
                     </table>
                 </div>
             }.into_any()
@@ -199,5 +282,35 @@ mod tests {
         assert_eq!(report.states, [1, 1, 0, 0, 0, 1, 0, 1]);
         assert_eq!(report.nat_consistent, 1);
         assert_eq!(report.nat_inconsistent, 1);
+    }
+
+    #[test]
+    fn groups_transport_and_keeps_latest_valid_binding_per_protocol() {
+        let rules = serde_json::from_str(
+            r#"[
+                {"enable":true,"protocol":"tcp","status":{"state":"ready","lastBindingAt":"2026-12-03T09:00:00.1Z"}},
+                {"enable":true,"protocol":"tcp","status":{"state":"lost","lastBindingAt":"2026-12-03T09:00:00.2+00:00"}},
+                {"enable":true,"protocol":"tcp","status":{"state":"ready","lastBindingAt":"2026-12-03T09:00:00Z"}},
+                {"enable":false,"protocol":"tcp","status":{"state":"disabled","lastBindingAt":"2026-12-04T09:00:00Z"}},
+                {"enable":true,"protocol":"udp","status":{"state":"mapped","lastBindingAt":"2026-02-30T09:00:00Z"}},
+                {"enable":true,"protocol":"udp","status":{"state":"stopped","lastBindingAt":"2026-12-03T09:00:00Z"}},
+                {"enable":true,"protocol":"other","status":{"state":"ready","lastBindingAt":"2026-12-03T09:00:00Z"}},
+                {"enable":true,"status":{"state":"ready"}}
+            ]"#,
+        )
+        .unwrap();
+        let report = Summary::from_rules(rules).unwrap();
+        assert_eq!(report.protocols[Protocol::Tcp as usize].rules, 4);
+        assert_eq!(
+            report.protocols[Protocol::Tcp as usize]
+                .last_binding_at
+                .as_deref(),
+            Some("2026-12-03T09:00:00.2+00:00")
+        );
+        for protocol in [Protocol::Udp, Protocol::Unknown] {
+            let summary = &report.protocols[protocol as usize];
+            assert_eq!(summary.rules, 2);
+            assert_eq!(summary.last_binding_at, None);
+        }
     }
 }

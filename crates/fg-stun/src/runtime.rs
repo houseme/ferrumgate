@@ -107,6 +107,8 @@ pub struct EntryStatus {
     pub public_addr: Option<SocketAddr>,
     /// When the current mapping was learned.
     pub since: Option<SystemTime>,
+    /// When the active channel last received a successful binding response.
+    pub last_binding_at: Option<SystemTime>,
     pub last_error: Option<String>,
     /// Whether several STUN servers agreed on the mapping (`None` when the
     /// probe could not compare at least two endpoints).
@@ -145,6 +147,7 @@ struct EntryView {
     local_addr: Option<SocketAddr>,
     public_addr: Option<SocketAddr>,
     since: Option<SystemTime>,
+    last_binding_at: Option<SystemTime>,
     last_error: Option<String>,
     nat_consistent: Option<bool>,
     gateway_mapping: GatewayMapping,
@@ -157,6 +160,7 @@ impl EntryView {
             local_addr: None,
             public_addr: None,
             since: None,
+            last_binding_at: None,
             last_error: None,
             nat_consistent: None,
             gateway_mapping: GatewayMapping::Waiting,
@@ -600,6 +604,7 @@ impl Runtime {
             view.state = state.as_str();
             view.public_addr = state.mapped();
             view.since = state.since();
+            view.last_binding_at = channel.last_binding_at();
         });
     }
 
@@ -777,6 +782,7 @@ impl Runtime {
                     local_addr: view.local_addr,
                     public_addr: view.public_addr,
                     since: view.since,
+                    last_binding_at: view.last_binding_at,
                     last_error: view.last_error.clone(),
                     nat_consistent: view.nat_consistent,
                     firewall: self.firewall_status(&handle.key),
@@ -1647,12 +1653,8 @@ mod tests {
             loop_id: 1,
             view: Mutex::new(EntryView {
                 state,
-                local_addr: None,
-                public_addr: None,
-                since: None,
-                last_error: None,
                 nat_consistent: Some(true),
-                gateway_mapping: GatewayMapping::Waiting,
+                ..EntryView::binding()
             }),
             notify: Arc::new(EntryNotify {
                 webhook: WebhookConfig::default(),

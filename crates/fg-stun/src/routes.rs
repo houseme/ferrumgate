@@ -27,9 +27,9 @@
 //! | GET | `/api/stun/netinterfaces` | — | `[{name, ip, loopback}]` |
 //!
 //! The channel status lives in the read-only `status` field of each listed
-//! rule (public endpoint, state, NAT consistency, firewall text, last
-//! error) — there is no separate status or module-metrics endpoint; the
-//! metrics go through the global `GET /api/metrics`. Every mutation runs
+//! rule (public endpoint, state, last successful binding, NAT consistency,
+//! firewall text and last error). Metrics go through the global
+//! `GET /api/metrics`. Every mutation runs
 //! normalize → validate → apply → persist → on_change; validation problems
 //! are returned as `400` with the collected list. Batch bodies carry at
 //! most 500 keys and all must exist before anything is saved. Rule keys
@@ -94,6 +94,9 @@ pub struct StatusView {
     pub local_addr: Option<String>,
     pub public_addr: Option<String>,
     pub since: Option<String>,
+    /// Latest successful binding for the observed channel, including unchanged mappings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_binding_at: Option<String>,
     pub nat_consistent: Option<bool>,
     pub firewall: String,
     pub last_error: Option<String>,
@@ -171,6 +174,10 @@ pub(crate) fn snapshot_rule_view(
             local_addr: entry.local_addr.map(|addr| addr.to_string()),
             public_addr: entry.public_addr.map(|addr| addr.to_string()),
             since: entry.since.and_then(rfc3339),
+            last_binding_at: entry
+                .last_binding_at
+                .filter(|_| rule.enable && entry.protocol == rule.protocol)
+                .and_then(rfc3339),
             nat_consistent: entry.nat_consistent,
             firewall: entry.firewall.clone(),
             last_error: entry.last_error.clone(),
@@ -181,6 +188,7 @@ pub(crate) fn snapshot_rule_view(
             local_addr: None,
             public_addr: None,
             since: None,
+            last_binding_at: None,
             nat_consistent: None,
             firewall: firewall(),
             last_error: None,
