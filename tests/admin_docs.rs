@@ -117,6 +117,11 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         })
         .context("missing audit paging anchor parameter")?;
     assert_eq!(anchor["required"], false);
+    let logs = &spec["paths"]["/api/logs"]["get"];
+    assert_eq!(
+        logs["responses"]["200"]["headers"]["x-ferrumgate-logs-has-more"]["schema"]["type"],
+        "string"
+    );
     let module = audit["parameters"]
         .as_array()
         .and_then(|parameters| {
@@ -381,7 +386,16 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         file_range["responses"]["200"]["headers"]["x-ferrumgate-file-range"]["schema"]["type"],
         "string"
     );
-    for status in ["413", "416", "501"] {
+    assert_eq!(
+        file_range["responses"]["200"]["headers"]["x-ferrumgate-file-revision"]["schema"]["type"],
+        "string"
+    );
+    assert!(
+        file_range["requestBody"]["content"]["application/json"]["schema"]["properties"]
+            ["expectedRevision"]
+            .is_object()
+    );
+    for status in ["409", "413", "416", "501"] {
         assert!(file_range["responses"][status].is_object(), "{status}");
     }
     let file_hash = &spec["paths"]["/api/storage/mounts/{key}/webdav-file-sha256"]["post"];
@@ -1027,6 +1041,12 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             assert!(markdown.contains(verify_archive_path));
             assert_eq!(verify_archive["x-token-allowed"], false);
             assert_eq!(verify_archive["x-upload-max-bytes"], 1024);
+            assert!(verify_archive["responses"]["409"].is_object());
+            assert!(
+                verify_archive["requestBody"]["content"]["application/json"]["schema"]["properties"]
+                    ["expectedBytes"]
+                    .is_object()
+            );
             let receipt = &verify_archive["responses"]["200"]["content"]["application/json"]["schema"]
                 ["properties"];
             assert_eq!(receipt["matches"]["type"], "boolean");
