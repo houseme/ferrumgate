@@ -7,6 +7,7 @@ use crate::{
     list::{DEFAULT_PAGE_SIZE, filter_sorted, paginate},
 };
 
+mod secondary_port;
 mod site_stats;
 mod topology;
 mod upstream_ca;
@@ -26,9 +27,11 @@ struct Listener {
     key: String,
     name: String,
     enable: bool,
+    network: Option<String>,
     listen_ip: String,
     port: u16,
     tls: bool,
+    auto_firewall: Option<bool>,
 }
 
 impl Listener {
@@ -282,6 +285,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
     let selected = RwSignal::new(None::<(String, String, bool)>);
     let statistics_site = RwSignal::new(None::<(String, String)>);
     let ca_site = RwSignal::new(None::<(String, String)>);
+    let port_selection = RwSignal::new(None::<secondary_port::Selection>);
     let listener_query = RwSignal::new(String::new());
     let site_query = RwSignal::new(String::new());
     let listener_page = RwSignal::new(1_usize);
@@ -354,6 +358,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                         if !busy.get_untracked() {
                             statistics_site.set(None);
                             ca_site.set(None);
+                            port_selection.set(None);
                             load(listeners, busy, LISTENERS_PATH.to_owned());
                         }
                     }>"刷新监听器"</button>
@@ -391,6 +396,21 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                             let protocol = if listener.tls { "HTTPS" } else { "HTTP" };
                             let address = listener.address();
                             let enabled = listener.enable;
+                            let port_action = administrator
+                                .then(|| secondary_port::Selection::new(listener, rows))
+                                .flatten()
+                                .map(|target| {
+                                    let label = format!("更改 {name} 的次级回环端口");
+                                    view! {
+                                        <button type="button" class="quiet" aria-label=label
+                                            disabled=move || busy.get()
+                                            on:click=move |_| {
+                                                if !busy.get_untracked() {
+                                                    port_selection.set(Some(target.clone()));
+                                                }
+                                            }>"更改次级回环端口"</button>
+                                    }
+                                });
                             view! {
                                 <tr>
                                     <th scope="row">
@@ -420,6 +440,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                                     <td>{address}</td>
                                     <td>{protocol}</td>
                                     <td>{enabled_badge(listener.enable)}</td>
+                                    {administrator.then(|| view! { <td>{port_action}</td> })}
                                 </tr>
                             }
                         }).collect_view();
@@ -427,13 +448,18 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                             <div class="configuration-table">
                                 <table>
                                     <thead><tr><th scope="col">"名称"</th><th scope="col">"地址"</th>
-                                        <th scope="col">"协议"</th><th scope="col">"状态"</th></tr></thead>
+                                        <th scope="col">"协议"</th><th scope="col">"状态"</th>
+                                        {administrator.then(|| view! { <th scope="col">"操作"</th> })}
+                                    </tr></thead>
                                     <tbody>{rendered}</tbody>
                                 </table>
                             </div>
                             {page_controls("监听器分页", page.number, page.count, move |next| listener_page.set(next))}
                         }.into_any()
                     }
+                })}
+                {move || port_selection.get().map(|target| view! {
+                    <secondary_port::SecondaryPort target listeners busy selection=port_selection/>
                 })}
             </section>
             <section class="module-panel configuration-panel">

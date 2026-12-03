@@ -224,21 +224,46 @@ pub(crate) async fn post<T: DeserializeOwned>(
 }
 
 const PROTOCOL_LISTENER_PREVIEW: &str = "x-ferrumgate-protoroute-preview";
+const WEB_LISTENER_PREVIEW: &str = "x-ferrumgate-web-listener-preview";
 
 pub(crate) async fn preview_protocol_listener(
     path: &str,
     port: u16,
     live: bool,
 ) -> Result<Option<String>, Error> {
-    let body = encode(&protocol_listener_body(port, live))?;
-    let response = checked("POST", path, Some(body), None).await?;
+    preview_listener_port(
+        path,
+        &protocol_listener_body(port, live),
+        PROTOCOL_LISTENER_PREVIEW,
+    )
+    .await
+}
+
+pub(crate) async fn preview_web_listener_port(
+    path: &str,
+    port: u16,
+) -> Result<Option<String>, Error> {
+    preview_listener_port(
+        path,
+        &serde_json::json!({"port": port}),
+        WEB_LISTENER_PREVIEW,
+    )
+    .await
+}
+
+async fn preview_listener_port(
+    path: &str,
+    data: &impl Serialize,
+    header: &str,
+) -> Result<Option<String>, Error> {
+    let response = checked("POST", path, Some(encode(data)?), None).await?;
     let findings = json::<Vec<serde::de::IgnoredAny>>(&response).await?;
     if !findings.is_empty() {
         return Ok(None);
     }
     let receipt = response
         .headers()
-        .get(PROTOCOL_LISTENER_PREVIEW)
+        .get(header)
         .map_err(|_| Error::BadResponse)?
         .filter(|value| {
             value.len() == 43
@@ -256,24 +281,43 @@ pub(crate) async fn stage_protocol_listener(
     live: bool,
     receipt: String,
 ) -> Result<(), Error> {
-    #[derive(Deserialize)]
-    struct Saved {
-        ok: bool,
-    }
-
     let body = RequestBody::Json(
         protocol_listener_body(port, live).to_string(),
         None,
         Some(RequestHeader::ProtocolListenerPreview(receipt)),
     );
     let response = checked("POST", path, Some(body), None).await?;
+    listener_port_saved(response, if live { "live" } else { "restart" }).await
+}
+
+pub(crate) async fn stage_web_listener_port(
+    path: &str,
+    port: u16,
+    receipt: String,
+) -> Result<(), Error> {
+    let body = RequestBody::Json(
+        serde_json::json!({"port": port}).to_string(),
+        None,
+        Some(RequestHeader::WebListenerPreview(receipt)),
+    );
+    let response = checked("PUT", path, Some(body), None).await?;
+    if response.status() != 200 {
+        return Err(Error::BadResponse);
+    }
+    listener_port_saved(response, "restart").await
+}
+
+async fn listener_port_saved(response: Response, expected_activation: &str) -> Result<(), Error> {
+    #[derive(Deserialize)]
+    struct Saved {
+        ok: bool,
+    }
+
     let activation = response
         .headers()
         .get("x-ferrumgate-activation")
         .map_err(|_| Error::BadResponse)?;
-    if !json::<Saved>(&response).await?.ok
-        || activation.as_deref() != Some(if live { "live" } else { "restart" })
-    {
+    if !json::<Saved>(&response).await?.ok || activation.as_deref() != Some(expected_activation) {
         return Err(Error::BadResponse);
     }
     Ok(())
@@ -662,6 +706,7 @@ enum RequestHeader {
     ArtifactProof(String),
     BackupPassword(BackupPassword),
     ProtocolListenerPreview(String),
+    WebListenerPreview(String),
 }
 
 fn encode(value: &impl Serialize) -> Result<RequestBody, Error> {
@@ -741,15 +786,19 @@ async fn fetch(
             .map_err(|_| Error::BadResponse)?;
     }
     if let Some(header) = header {
+        if matches!(
+            header,
+            RequestHeader::ProtocolListenerPreview(_) | RequestHeader::WebListenerPreview(_)
+        ) {
+            headers
+                .set("x-gately-confirm", "1")
+                .map_err(|_| Error::BadResponse)?;
+        }
         let (name, value) = match header {
             RequestHeader::ArtifactProof(value) => (ARTIFACT_PROOF, value),
             RequestHeader::BackupPassword(BackupPassword(value)) => (BACKUP_PASSWORD, value),
-            RequestHeader::ProtocolListenerPreview(value) => {
-                headers
-                    .set("x-gately-confirm", "1")
-                    .map_err(|_| Error::BadResponse)?;
-                (PROTOCOL_LISTENER_PREVIEW, value)
-            }
+            RequestHeader::ProtocolListenerPreview(value) => (PROTOCOL_LISTENER_PREVIEW, value),
+            RequestHeader::WebListenerPreview(value) => (WEB_LISTENER_PREVIEW, value),
         };
         headers.set(name, &value).map_err(|_| Error::BadResponse)?;
     }
