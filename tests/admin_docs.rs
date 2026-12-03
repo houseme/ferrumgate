@@ -324,6 +324,7 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
     for path in [
         "/api/storage/mounts/{key}/webdav-list-child",
         "/api/storage/mounts/{key}/webdav-file-stat",
+        "/api/storage/mounts/{key}/webdav-file-download",
     ] {
         let operation = &spec["paths"][path]["post"];
         assert!(markdown.contains(path));
@@ -335,6 +336,13 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         ["content"]["application/json"]["schema"];
     assert_eq!(file_stat["required"], serde_json::json!(["name"]));
     assert!(file_stat["properties"]["parent"].is_object());
+    let file_download = &spec["paths"]["/api/storage/mounts/{key}/webdav-file-download"]["post"];
+    assert_eq!(file_download["x-stream"], false);
+    assert_eq!(
+        file_download["responses"]["200"]["content"]["application/octet-stream"]["schema"]["format"],
+        "binary"
+    );
+    assert!(file_download["responses"]["413"].is_object());
     for path in [
         "/api/docker/security/container-start/{id}",
         "/api/docker/security/container-stop/{id}",
@@ -996,6 +1004,16 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             } else {
                 assert!(route.is_null(), "unexpected {path}");
             }
+        }
+        let delivery_summary = "/api/notify/channels/{key}/delivery-summary";
+        if modules.contains(&"notify") {
+            assert!(markdown.contains(delivery_summary));
+            assert_eq!(
+                spec["paths"][delivery_summary]["get"]["x-required-scope"],
+                "notify:read"
+            );
+        } else {
+            assert!(spec["paths"][delivery_summary].is_null());
         }
         assert!(spec["paths"]["/api/storage/mounts"].is_null());
         assert!(spec["paths"]["/api/backup/secrets"].is_null());
