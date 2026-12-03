@@ -282,15 +282,34 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
                                     _ => (StatusCode::OK, Bytes::from_static(br#"[{"Id":"one","Names":["/fixture"],"Image":"local/fixture","State":"running","Command":"serve --password=container-secret-fixture","Labels":{"secret":"label-secret-fixture"}},{"Id":"two","State":"exited"}]"#)),
                                 }
                             }
-                            "/containers/0123456789ab/json" => {
+                            path if path
+                                .strip_prefix("/containers/")
+                                .and_then(|path| path.strip_suffix("/json"))
+                                .is_some_and(|id| matches!(id, "0123456789ab" | CONTAINER_ID)) =>
+                            {
                                 assert!(req.uri().query().is_none());
                                 match container_mode.load(Ordering::Relaxed) {
                                     1 => (StatusCode::NOT_FOUND, Bytes::from_static(br#"{"message":"engine-private-error"}"#)),
                                     2 => (StatusCode::OK, Bytes::from(vec![b' '; 4 * 1024 * 1024 + 1])),
                                     3 => (StatusCode::OK, Bytes::from_static(br#"{"Id":"9876543210abcdef9876543210abcdef9876543210abcdef9876543210abcdef","State":{"Status":"running"}}"#)),
+                                    mode @ 4..=6 => (StatusCode::OK, Bytes::from(serde_json::to_vec(&match mode {
+                                        4 => json!({
+                                            "Id":CONTAINER_ID,"State":{"Status":"running"},
+                                            "Image":"secret-fixture-registry/image:tag",
+                                            "Created":"2026-02-30T00:00:00Z"
+                                        }),
+                                        5 => json!({
+                                            "Id":CONTAINER_ID,"State":{"Status":"running"},
+                                            "Image":{"untrusted":"secret-fixture-object"},
+                                            "Created":"9999-12-31T23:59:59-01:00"
+                                        }),
+                                        _ => json!({"Id":CONTAINER_ID,"State":{"Status":"running"}}),
+                                    }).unwrap())),
                                     _ => (StatusCode::OK, Bytes::from(serde_json::to_vec(&json!({
                                         "Id": CONTAINER_ID,
                                         "Name": "/fixture",
+                                        "Image": format!("sha256:{}", IMAGE_ID[7..].to_ascii_uppercase()),
+                                        "Created": "2026-11-27T23:30:00.123456789-01:00",
                                         "Path": "/secret-fixture-executable",
                                         "Args": ["secret-fixture-arg"],
                                         "State": {
@@ -784,8 +803,9 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         assert_eq!(result[0]["labels"], json!({}));
     }
 
-    for credential in [&reader, &writer] {
-        let (status, body) = call(address, Method::GET, DETAIL, Some(credential)).await?;
+    let full_detail = format!("{CONTAINERS}/{CONTAINER_ID}");
+    for (detail_path, credential) in [(DETAIL, &reader), (full_detail.as_str(), &writer)] {
+        let (status, body) = call(address, Method::GET, detail_path, Some(credential)).await?;
         assert_eq!(status, StatusCode::OK);
         assert!(!String::from_utf8_lossy(&body).contains("secret-fixture"));
         assert_eq!(
@@ -793,6 +813,8 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
             json!({
                 "id": CONTAINER_ID,
                 "name": "/fixture",
+                "imageId": IMAGE_ID,
+                "createdAt": "2026-11-28T00:30:00.123456789Z",
                 "state": {
                     "status": "running",
                     "running": true,
@@ -816,6 +838,19 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         let (status, body) = call(address, Method::GET, DETAIL, Some(&reader)).await?;
         assert_eq!(status, expected);
         assert!(!String::from_utf8_lossy(&body).contains("engine-private-error"));
+    }
+    for mode in 4..=6 {
+        container_mode.store(mode, Ordering::Relaxed);
+        let (status, body) = call(address, Method::GET, &full_detail, Some(&reader)).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!String::from_utf8_lossy(&body).contains("secret-fixture"));
+        let detail: Value = serde_json::from_slice(&body)?;
+        assert_eq!(detail["id"], CONTAINER_ID);
+        assert_eq!(detail["state"]["status"], "running");
+        assert!(
+            detail.get("imageId").is_none() && detail.get("createdAt").is_none(),
+            "{detail}"
+        );
     }
 
     container_mode.store(0, Ordering::Relaxed);

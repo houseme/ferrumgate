@@ -234,6 +234,10 @@ fn process_snapshot(rows: Vec<ContainerProcess>) -> Result<ContainerSnapshot, Er
 #[serde(rename_all = "camelCase")]
 struct ContainerDetails {
     id: String,
+    #[serde(default, deserialize_with = "read_image_digest")]
+    image_id: Option<String>,
+    #[serde(default, deserialize_with = "api::read_utc_timestamp")]
+    created_at: Option<String>,
     state: ContainerDetailState,
     restart_count: u64,
     resources: ResourceLimits,
@@ -1781,23 +1785,40 @@ fn bytes_label(bytes: u64) -> String {
 fn details_view(details: &ContainerDetails, summary: Option<&Container>) -> impl IntoView + use<> {
     let id = details.id.clone();
     let same_container = summary.filter(|row| row.id.eq_ignore_ascii_case(&id));
-    let image = same_container
-        .and_then(|row| row.image_id.clone())
+    let (image_label, image) = details
+        .image_id
+        .clone()
+        .map(|digest| ("镜像 ID", digest))
+        .or_else(|| {
+            same_container
+                .and_then(|row| row.image_id.clone())
+                .map(|digest| ("镜像 ID（来自容器清单）", digest))
+        })
         .map_or_else(
-            || "未提供".into_any(),
-            |digest| view! { <code>{digest}</code> }.into_any(),
+            || ("镜像 ID", "未提供".into_any()),
+            |(label, digest)| (label, view! { <code>{digest}</code> }.into_any()),
         );
-    let created = same_container
-        .and_then(|row| row.created)
-        .and_then(docker_unix_date)
+    let (created_label, created) = details
+        .created_at
+        .clone()
+        .map(|datetime| ("创建时间（UTC）", datetime))
+        .or_else(|| {
+            same_container
+                .and_then(|row| row.created)
+                .and_then(docker_unix_date)
+                .map(|datetime| ("创建时间（UTC，来自容器清单）", datetime))
+        })
         .map_or_else(
-            || "未提供".into_any(),
-            |datetime| {
-                let label = datetime.clone();
-                view! { <time datetime=datetime>{label}</time> }.into_any()
+            || ("创建时间（UTC）", "未提供".into_any()),
+            |(label, datetime)| {
+                let text = datetime.clone();
+                (
+                    label,
+                    view! { <time datetime=datetime>{text}</time> }.into_any(),
+                )
             },
         );
-    let ports = summary.and_then(|row| row.ports.as_ref());
+    let ports = same_container.and_then(|row| row.ports.as_ref());
     let state = container_state_label(&details.state.status);
     let restarts = details.restart_count;
     let exit_code = matches!(details.state.status.as_str(), "exited" | "dead")
@@ -1841,8 +1862,8 @@ fn details_view(details: &ContainerDetails, summary: Option<&Container>) -> impl
     view! {
         <dl class="perf-readings">
             <div><dt>"容器 ID"</dt><dd style="overflow-wrap:anywhere"><code>{id}</code></dd></div>
-            <div><dt>"镜像 ID（来自容器清单）"</dt><dd style="overflow-wrap:anywhere">{image}</dd></div>
-            <div><dt>"创建时间（UTC）"</dt><dd style="overflow-wrap:anywhere">{created}</dd></div>
+            <div><dt>{image_label}</dt><dd style="overflow-wrap:anywhere">{image}</dd></div>
+            <div><dt>{created_label}</dt><dd style="overflow-wrap:anywhere">{created}</dd></div>
             <div><dt>"状态"</dt><dd>{state}</dd></div>
             <div><dt>"健康检查"</dt><dd>{health}</dd></div>
             {failures.map(|count| view! { <div><dt>"健康检查连续失败次数"</dt><dd>{count}</dd></div> })}
@@ -1947,6 +1968,32 @@ fn processes_view(rows: &[ContainerProcess]) -> AnyView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn container_detail_identity_accepts_validated_inspect_metadata_and_legacy_replies() {
+        let mut reply = serde_json::json!({
+            "id": "a".repeat(64),
+            "state": {"status": "running", "oomKilled": false, "exitCode": 0},
+            "restartCount": 0,
+            "resources": {}
+        });
+        let legacy: ContainerDetails = serde_json::from_value(reply.clone()).unwrap();
+        assert!(legacy.image_id.is_none() && legacy.created_at.is_none());
+
+        reply["imageId"] = serde_json::json!(format!("sha256:{}", "A".repeat(64)));
+        reply["createdAt"] = serde_json::json!("2026-11-28T00:00:00.123456789Z");
+        let detail: ContainerDetails = serde_json::from_value(reply.clone()).unwrap();
+        assert_eq!(detail.image_id, Some(format!("sha256:{}", "a".repeat(64))));
+        assert_eq!(
+            detail.created_at.as_deref(),
+            Some("2026-11-28T00:00:00.123456789Z")
+        );
+
+        reply["imageId"] = serde_json::json!("private.example/directory:tag");
+        reply["createdAt"] = serde_json::json!("2026-02-30T00:00:00Z");
+        let invalid: ContainerDetails = serde_json::from_value(reply).unwrap();
+        assert!(invalid.image_id.is_none() && invalid.created_at.is_none());
+    }
 
     #[test]
     fn container_identity_projection_keeps_only_canonical_image_ids_and_optional_time() {

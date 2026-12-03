@@ -12,6 +12,7 @@ use fg_admin::{ApiError, ApiRouter, RouteModels};
 use fg_config::{ConfigStore, Loaded};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::Value;
+use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use tokio::{sync::Semaphore, time::timeout};
 
 use crate::{
@@ -257,6 +258,20 @@ struct ContainerDetails {
     id: String,
     #[serde(default, alias = "Name", skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    #[serde(
+        default,
+        alias = "Image",
+        deserialize_with = "inspect_image_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    image_id: Option<String>,
+    #[serde(
+        default,
+        alias = "Created",
+        deserialize_with = "inspect_created_at",
+        skip_serializing_if = "Option::is_none"
+    )]
+    created_at: Option<String>,
     #[serde(alias = "State")]
     state: InspectionState,
     #[serde(default, alias = "RestartCount")]
@@ -265,6 +280,26 @@ struct ContainerDetails {
     resources: ResourceLimits,
     #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
     stop_available: bool,
+}
+
+fn inspect_image_id<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(Value::deserialize(value)?
+        .as_str()
+        .and_then(|id| parse_image_digest(id).ok())
+        .map(|digest| format!("sha256:{}", digest.to_ascii_lowercase())))
+}
+
+fn inspect_created_at<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(Value::deserialize(value)?
+        .as_str()
+        .filter(|value| value.len() <= 35)
+        .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok())
+        .and_then(|value| value.checked_to_offset(UtcOffset::UTC))
+        .and_then(|value| value.format(&Rfc3339).ok()))
 }
 
 #[derive(Deserialize, Serialize)]
