@@ -907,6 +907,63 @@ fn openwrt_keep_d_preserves_config_dir() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires a local Docker daemon with the pinned Alpine packager image cached"]
+fn openwrt_packager_reads_back_ipk_and_apk_payloads() -> anyhow::Result<()> {
+    use xtask::package::openwrt::package_filenames;
+
+    let temp = TempDir::new()?;
+    let binary = temp.path().join("fgate");
+    let bundle = temp.path().join("management-ui");
+    let stage = temp.path().join("stage");
+    let arch = find_openwrt_arch("openwrt-arm64").expect("OpenWrt ARM64 target");
+    std::fs::write(&binary, openwrt_elf_header(2, 1, 183))?;
+    write_admin_ui_fixture(&bundle);
+    let version = stage_openwrt_tree(&binary, "v0.5.4", arch, &stage, Some(&bundle))?;
+    let names = package_filenames(&version, arch);
+
+    for (label, marker, failure) in [
+        ("valid", None, None),
+        (
+            "bad-ipk",
+            Some("tar -czf /tmp/pkg/data.tar.gz"),
+            Some("OpenWrt ipk payload differs from the staged files"),
+        ),
+        (
+            "bad-apk",
+            Some("apk mkpkg --info"),
+            Some("OpenWrt apk payload differs from the staged files"),
+        ),
+    ] {
+        let output = temp.path().join(label);
+        std::fs::create_dir(&output)?;
+        let mut args = docker_packager_args(&stage, &output, &version, arch);
+        args.insert(1, "--pull=never".to_owned());
+        if let Some(marker) = marker {
+            let script = args.last_mut().expect("packager shell script");
+            assert!(script.contains(marker));
+            // Keep the archive structurally valid while changing the staged program bytes.
+            *script = script.replacen(
+                marker,
+                &format!("printf 'different program' > /tmp/pkg/data/usr/bin/fgate\n{marker}"),
+                1,
+            );
+        }
+        let result = Command::new("docker").args(args).output()?;
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        if let Some(failure) = failure {
+            assert!(!result.status.success(), "{label} unexpectedly passed");
+            assert!(stderr.contains(failure), "{label}: {stderr}");
+        } else {
+            assert!(result.status.success(), "{label}: {stderr}");
+            assert!(std::fs::metadata(output.join(&names.ipk))?.len() > 0);
+            assert!(std::fs::metadata(output.join(&names.apk))?.len() > 0);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn openwrt_cli_stages_the_published_management_ui_and_rejects_partial_updates() -> anyhow::Result<()>
 {
     use std::os::unix::fs::PermissionsExt;

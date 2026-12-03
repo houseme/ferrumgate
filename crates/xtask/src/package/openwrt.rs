@@ -377,6 +377,8 @@ pub fn docker_packager_args(
     vec![
         "run".to_string(),
         "--rm".to_string(),
+        "--network".to_string(),
+        "none".to_string(),
         "--user".to_string(),
         "0:0".to_string(),
         "-v".to_string(),
@@ -413,6 +415,33 @@ apk mkpkg --info "name:ferrumgate" --info "version:${PKG_VER}" --info "arch:noar
     --script "post-install:/work/stage/apk/post-install" \
     --files /tmp/pkg/data \
     --output "/work/out/${APK_NAME}"
+
+# Read back the emitted packages before either archive can be published.
+readback=/tmp/pkg/readback
+mkdir -p "$readback/envelope" "$readback/control" "$readback/ipk" "$readback/apk"
+ipk="/work/out/${IPK_NAME}"
+test "$(tar -tzf "$ipk")" = "$(printf '%s\n' debian-binary control.tar.gz data.tar.gz)"
+tar -xzf "$ipk" -C "$readback/envelope" debian-binary control.tar.gz data.tar.gz
+cmp /tmp/pkg/debian-binary "$readback/envelope/debian-binary"
+tar -xzf "$readback/envelope/control.tar.gz" -C "$readback/control"
+tar -xzf "$readback/envelope/data.tar.gz" -C "$readback/ipk"
+diff -qr --no-dereference /work/stage/control "$readback/control"
+
+# The APK is unsigned at this point. Extraction reads files without installation.
+apk extract --allow-untrusted --destination "$readback/apk" "/work/out/${APK_NAME}"
+for format in ipk apk; do
+    payload="$readback/$format"
+    if ! diff -qr --no-dereference /work/stage/rootfs "$payload"; then
+        printf 'OpenWrt %s payload differs from the staged files\n' "$format" >&2
+        exit 1
+    fi
+    for executable in usr/bin/fgate etc/init.d/ferrumgate; do
+        if [ ! -f "$payload/$executable" ] || [ ! -x "$payload/$executable" ]; then
+            printf 'OpenWrt %s payload is missing executable %s\n' "$format" "$executable" >&2
+            exit 1
+        fi
+    done
+done
 "#;
 
 /// Executes the pinned Alpine container packager to build `.ipk` and `.apk`.
