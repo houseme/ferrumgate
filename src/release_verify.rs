@@ -1,13 +1,19 @@
 use std::{
     fs::{File, Metadata},
-    io::Read,
+    io::{self, Read, Seek},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
 use clap::Args;
-use fg_admin::update::{MAX_CHECKSUMS_BODY, MAX_SIGNATURE_BODY};
+use fg_admin::update::{
+    MAX_CHECKSUMS_BODY, MAX_SIGNATURE_BODY, MAX_UPGRADE_ARCHIVE,
+    upgrade::download::inspect_release_tar_gz,
+};
 use fg_release_sig::ChecksumEntry;
+
+const LAYOUT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Args)]
 pub(super) struct VerifyReleaseArgs {
@@ -17,6 +23,9 @@ pub(super) struct VerifyReleaseArgs {
     /// Verify every artifact listed in the signed checksums in this local directory.
     #[arg(long, value_name = "DIR")]
     directory: Option<PathBuf>,
+    /// Also inspect a single verified .tar.gz archive and report its executable layout.
+    #[arg(long, conflicts_with = "directory")]
+    inspect_layout: bool,
     /// Signed checksums.txt file.
     #[arg(long)]
     checksums: PathBuf,
@@ -61,11 +70,19 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
             .iter()
             .find(|entry| entry.filename == name)
             .with_context(|| format!("artifact {name:?} is missing from the signed checksums"))?;
-        read_regular(path, |file, metadata| {
-            verify_digest(file, metadata.len(), entry)
+        let layout = read_regular(path, |file, metadata| {
+            let size = metadata.len();
+            if args.inspect_layout {
+                return inspect_verified_layout(file, size, entry).map(Some);
+            }
+            verify_digest(file, size, entry)?;
+            Ok(None)
         })?;
         let digest = &entry.sha256;
         println!("Verified {name:?} (minisign key {key_id}, SHA-256 {digest})");
+        if let Some(layout) = layout {
+            println!("Layout {layout}");
+        }
     } else {
         // Remove trailing separators and `.` so no-follow checks apply to the
         // selected directory itself even if the input used those suffixes.
@@ -81,6 +98,35 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn inspect_verified_layout(file: &mut File, size: u64, entry: &ChecksumEntry) -> Result<String> {
+    ensure!(
+        entry.filename.ends_with(".tar.gz"),
+        "--inspect-layout requires a .tar.gz release artifact"
+    );
+    ensure!(
+        size <= MAX_UPGRADE_ARCHIVE,
+        "release archive exceeds {MAX_UPGRADE_ARCHIVE} bytes"
+    );
+
+    // Inspect the same private bytes that passed the signed digest check.
+    // Holding the original descriptor alone cannot prevent in-place writes.
+    let mut snapshot = tempfile::tempfile().context("create a private archive snapshot")?;
+    ensure!(
+        io::copy(&mut file.take(size + 1), &mut snapshot)? == size,
+        "release artifact length changed while reading"
+    );
+    snapshot.rewind()?;
+    verify_digest(&mut snapshot, size, entry)?;
+    snapshot.rewind()?;
+
+    let started = Instant::now();
+    let layout = inspect_release_tar_gz(snapshot, &entry.filename, || {
+        started.elapsed() >= LAYOUT_TIMEOUT
+    })
+    .context("inspect release archive layout")?;
+    Ok(serde_json::to_string(&layout)?)
 }
 
 fn verify_digest(file: &mut File, size: u64, entry: &ChecksumEntry) -> Result<()> {

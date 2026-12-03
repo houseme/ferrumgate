@@ -416,7 +416,7 @@ fn extract_binary_from_tar_gz(archive: &[u8]) -> Result<Vec<u8>> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub(super) enum ExecutableFormat {
+pub enum ExecutableFormat {
     Elf,
     MachO,
     Pe,
@@ -424,27 +424,32 @@ pub(super) enum ExecutableFormat {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum ExecutableArchitecture {
+pub enum ExecutableArchitecture {
     Amd64,
     Arm64,
     Arm,
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ReleaseExecutable {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ReleaseExecutable {
+    #[serde(rename = "binaryFormat")]
     pub format: ExecutableFormat,
+    #[serde(rename = "binaryArchitecture")]
     pub architecture: ExecutableArchitecture,
 }
 
-pub(super) struct ReleaseLayout {
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseLayout {
     pub member_count: usize,
     pub binary_bytes: u64,
+    #[serde(flatten)]
     pub executable: ReleaseExecutable,
 }
 
 /// Check the release archive layout without retaining member data or extracting files.
-pub(super) fn inspect_release_tar_gz(
+pub fn inspect_release_tar_gz(
     input: impl Read,
     artifact: &str,
     cancelled: impl Fn() -> bool,

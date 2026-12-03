@@ -4,6 +4,118 @@ use anyhow::Result;
 use fg_release_sig::{KeyId, SecretKey, sha256_reader};
 
 #[test]
+fn inspects_only_a_digest_verified_release_archive() -> Result<()> {
+    // Gzipped USTAR fixtures containing README.md and a root executable header.
+    let elf = hex::decode(concat!(
+        "1f8b08000000000000034b4b4f2c4965a02d300002735353300d04e8b48121121b226e666e6ac0a0",
+        "6040637781416971496211d04a7ad8350841bdab8f1b1323239ccfc4603780ae1905f40641ae8e2e",
+        "beae7ab92934b40394a9cd4c4c70e67f60018096ffcd8d0c8d47f33f3d405a66454969512ad740bb",
+        "63148c8251300a46017d0100fe15c7c8000c0000",
+    ))?;
+    let pe = hex::decode(concat!(
+        "1f8b08000000000000034b4b4f2c49d54bad4865a01d300002735353300d04e8b421121b2a6e6e6a",
+        "6cc0a060404337c1416971496211d04a7ad83508816f14f97a1ba8607f802b03434a1b238ad80706",
+        "26066e262a183e0a0882205747175f57bddc141ada01cad4662626b8f23fa80440cfff4686c6a3f9",
+        "9f1e202db3a2a4b428956ba0dd310a46c1281805a380be000057ccfc05000c0000",
+    ))?;
+    let scratch = tempfile::tempdir()?;
+    let checksums = scratch.path().join("checksums.txt");
+    let signature = scratch.path().join(fg_release_sig::SIGNATURE_FILE);
+    let public = scratch.path().join("trusted.pub");
+    let key = SecretKey::from_seed(KeyId([64; 8]), [19; 32]);
+    fs::write(&public, key.public_key().to_pub_file("test trust"))?;
+    let signed_fixture = |name: &str, contents: &[u8]| -> Result<_> {
+        let path = scratch.path().join(name);
+        fs::write(&path, contents)?;
+        let digest = sha256_reader(contents)?;
+        let manifest = format!("{digest}  {name}\n");
+        fs::write(&checksums, &manifest)?;
+        fs::write(
+            &signature,
+            key.sign(manifest.as_bytes(), "fixture signature", "layout fixture")?,
+        )?;
+        Ok(path)
+    };
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fgate"));
+        command
+            .current_dir(scratch.path())
+            .arg("verify-release")
+            .arg("--checksums")
+            .arg(&checksums)
+            .arg("--signature")
+            .arg(&signature)
+            .arg("--public-key")
+            .arg(&public);
+        command
+    };
+    let inspect = |path: &Path| command().arg(path).arg("--inspect-layout").output();
+    let linux = "fgate_v1.0.0_linux_amd64.tar.gz";
+    let windows = "fgate_v1.0.0_windows_amd64.tar.gz";
+    for (name, contents, format, binary_bytes) in
+        [(linux, &elf, "elf", 64), (windows, &pe, "pe", 512)]
+    {
+        let path = signed_fixture(name, contents)?;
+        let default = command().arg(&path).output()?;
+        assert!(default.status.success(), "{default:?}");
+        let checked = inspect(&path)?;
+        assert!(checked.status.success(), "{checked:?}");
+        let stdout = std::str::from_utf8(&checked.stdout)?;
+        let layout = stdout
+            .strip_prefix(std::str::from_utf8(&default.stdout)?)
+            .and_then(|report| report.strip_prefix("Layout "))
+            .expect("unchanged verification output followed by an archive layout");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(layout)?,
+            serde_json::json!({
+                "memberCount": 2,
+                "binaryBytes": binary_bytes,
+                "binaryFormat": format,
+                "binaryArchitecture": "amd64"
+            })
+        );
+        assert_eq!(&fs::read(&path)?, contents);
+    }
+
+    let wrong_target = signed_fixture(linux, &pe)?;
+    let invalid = inspect(&wrong_target)?;
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("inspect release archive layout"));
+
+    let tampered = signed_fixture(linux, &elf)?;
+    fs::write(&tampered, b"not the signed archive")?;
+    let invalid = inspect(&tampered)?;
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("SHA-256 mismatch"));
+
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&tampered)?
+        .set_len((128 << 20) + 1)?;
+    let oversized = inspect(&tampered)?;
+    assert!(!oversized.status.success());
+    assert!(oversized.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&oversized.stderr).contains("archive exceeds 134217728 bytes"));
+
+    let zip = signed_fixture("fgate_v1.0.0_windows_amd64.zip", &pe)?;
+    let unsupported = inspect(&zip)?;
+    assert!(!unsupported.status.success());
+    assert!(unsupported.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&unsupported.stderr).contains(".tar.gz"));
+
+    let directory = command()
+        .arg("--directory")
+        .arg(scratch.path())
+        .arg("--inspect-layout")
+        .output()?;
+    assert!(!directory.status.success());
+    assert!(directory.stdout.is_empty());
+    Ok(())
+}
+
+#[test]
 fn verifies_one_local_artifact_using_independent_minisign_trust() -> Result<()> {
     let scratch = tempfile::tempdir()?;
     let archive = scratch.path().join("fgate_v1.0.0_linux_amd64.tar.gz");
