@@ -47,7 +47,7 @@
 //! | GET | `/api/notify/history` | optional `event`, `outcome`, `limit` (1–200) | `[{"at","event","channel","outcome","attempts","error"}]` with fixed failure text |
 //! | GET | `/api/notify/channels/{key}/delivery-summary` (managed API) | optional `limit` of 5, 10, or 20 (default 20) | counts and latest result, excluding test sends. Explicit limits are returned as `sampleLimit` |
 //! | GET | `/api/notify/pending` | — | `{"channels":[{key,count,waitSeconds,nextAttempt,messages}],"total":N}` (read identities may view) |
-//! | GET | `/api/notify/pending?summary=true` | — | `{"channels":[{key,name,count,nextAttempt}],"total":N}` for configured channels |
+//! | GET | `/api/notify/pending?summary=true` | — | `{"channels":[{key,name,count,nextAttempt}],"total":N,"unconfiguredCount":M}` with the configured total and a count for unconfigured channels |
 //! | DELETE | `/api/notify/pending` | — | `{"ok":true,"cleared":N}` |
 //! | GET | `/api/notify/settings` | — | normalized `Settings` (custom proxy masked) |
 //! | PUT | `/api/notify/settings` | `Settings` (masked custom proxy keeps the stored URL) | normalized `Settings` (custom proxy masked) |
@@ -2672,8 +2672,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn managed_pending_summary_omits_messages_and_unconfigured_channels() -> anyhow::Result<()>
-    {
+    async fn managed_pending_summary_aggregates_unconfigured_channels_without_message_details()
+    -> anyhow::Result<()> {
         use std::time::{Duration, SystemTime};
 
         use fg_admin::Principal;
@@ -2699,7 +2699,7 @@ mod tests {
         .expect("configured notify");
         let before = {
             let mut state = module.dispatcher.lock();
-            for key in ["ops", "unconfigured"] {
+            for key in ["ops", "unconfigured-a", "unconfigured-b"] {
                 state.pending.push(
                     key,
                     crate::PendingMessage {
@@ -2750,13 +2750,14 @@ mod tests {
                     "count": 1,
                     "nextAttempt": rfc3339(SystemTime::UNIX_EPOCH + Duration::from_secs(60)),
                 }],
-                "total": 1
+                "total": 1,
+                "unconfiguredCount": 2
             })
         );
 
         let (status, existing) = send_request(addr, "GET", PATH, "reader", None).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(existing["total"], 2);
+        assert_eq!(existing["total"], 3);
         assert_eq!(
             existing["channels"][0]["messages"][0]["title"],
             "private-title"
@@ -2788,6 +2789,15 @@ mod tests {
             );
         }
         assert_eq!(module.dispatcher.lock().pending, before);
+        {
+            let mut state = module.dispatcher.lock();
+            state.pending.drop_channel("unconfigured-a");
+            state.pending.drop_channel("unconfigured-b");
+        }
+        let (status, summary) = send_request(addr, "GET", SUMMARY, "reader", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(summary["total"], 1);
+        assert_eq!(summary["unconfiguredCount"], 0);
         server.abort();
         Ok(())
     }

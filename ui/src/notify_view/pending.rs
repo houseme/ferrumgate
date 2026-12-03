@@ -14,9 +14,11 @@ const SUMMARY: &str = "api/notify/pending?summary=true";
 const MAX_COUNT: usize = 100;
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PendingResponse {
     channels: Vec<Channel>,
     total: usize,
+    unconfigured_count: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -32,6 +34,7 @@ struct Channel {
 struct Snapshot {
     channels: Vec<PendingChannel>,
     total: usize,
+    unconfigured_count: Option<u64>,
 }
 
 struct PendingChannel {
@@ -65,7 +68,11 @@ impl PendingResponse {
         if self.total != total {
             return Err(Error::BadResponse);
         }
-        Ok(Snapshot { channels, total })
+        Ok(Snapshot {
+            channels,
+            total,
+            unconfigured_count: self.unconfigured_count,
+        })
     }
 }
 
@@ -102,10 +109,21 @@ pub(super) fn PendingDeliveries() -> impl IntoView {
                 }
                 summary.value().with(|value| match value {
                     None => ().into_any(),
-                    Some(Ok(snapshot)) if snapshot.channels.is_empty() => {
-                        view! { <p class="list-empty" role="status">"已配置渠道暂无待补推。"</p> }.into_any()
+                    Some(Ok(snapshot)) => {
+                        let note = snapshot.unconfigured_count.map_or_else(
+                            || "未配置渠道待补推数量不可用。".to_owned(),
+                            |count| format!("未配置渠道待补推 {count} 条。"),
+                        );
+                        let configured = if snapshot.channels.is_empty() {
+                            view! { <p class="list-empty" role="status">"已配置渠道暂无待补推。"</p> }.into_any()
+                        } else {
+                            queue_table(snapshot, page).into_any()
+                        };
+                        view! {
+                            <p class="help" role="status">{note}</p>
+                            {configured}
+                        }.into_any()
                     }
-                    Some(Ok(snapshot)) => queue_table(snapshot, page).into_any(),
                     Some(Err(error)) => {
                         view! { <p class="list-empty" role="status">{notice(error)}</p> }.into_any()
                     }
@@ -208,5 +226,29 @@ mod tests {
             assert!(matches!(payload.project(), Err(Error::BadResponse)));
         }
         assert!(response(0, vec![]).project().unwrap().channels.is_empty());
+    }
+
+    #[test]
+    fn unconfigured_counts_are_separate_from_the_configured_total() {
+        let summary = |value| {
+            serde_json::from_value::<PendingResponse>(value)
+                .unwrap()
+                .project()
+                .unwrap()
+        };
+        let legacy = summary(json!({"channels":[],"total":0}));
+        assert_eq!(legacy.unconfigured_count, None);
+        let empty = summary(json!({"channels":[],"total":0,"unconfiguredCount":0}));
+        assert_eq!(empty.unconfigured_count, Some(0));
+        let unconfigured = summary(json!({"channels":[],"total":0,"unconfiguredCount":2}));
+        assert_eq!(unconfigured.unconfigured_count, Some(2));
+        assert_eq!(unconfigured.total, 0);
+        assert!(unconfigured.channels.is_empty());
+        assert!(
+            serde_json::from_value::<PendingResponse>(
+                json!({"channels":[],"total":0,"unconfiguredCount":-1})
+            )
+            .is_err()
+        );
     }
 }

@@ -34,7 +34,7 @@ pub mod routes;
 pub mod templates;
 pub mod validate;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
@@ -643,8 +643,13 @@ impl Dispatcher {
         serde_json::json!({ "channels": channels, "total": state.pending.total() })
     }
 
-    /// Pending delivery counts and retry times for configured channels.
+    /// Pending delivery counts and retry times for configured channels,
+    /// with an aggregate count for entries whose channel is no longer configured.
     fn pending_summary(&self, configured: &[Channel]) -> serde_json::Value {
+        let configured_keys: BTreeSet<&str> = configured
+            .iter()
+            .map(|channel| channel.key.as_str())
+            .collect();
         let state = self.lock();
         let mut total = 0;
         let channels: Vec<serde_json::Value> = configured
@@ -664,7 +669,18 @@ impl Dispatcher {
                 }))
             })
             .collect();
-        serde_json::json!({ "channels": channels, "total": total })
+        let unconfigured_count: usize = state
+            .pending
+            .channels
+            .iter()
+            .filter(|(key, _)| !configured_keys.contains(key.as_str()))
+            .map(|(_, backlog)| backlog.messages.len())
+            .sum();
+        serde_json::json!({
+            "channels": channels,
+            "total": total,
+            "unconfiguredCount": unconfigured_count,
+        })
     }
 
     /// The number of queued messages.
