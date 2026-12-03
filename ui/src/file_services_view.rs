@@ -104,6 +104,11 @@ impl Service {
             (Self::Ftp, None, None) | (Self::Webdav | Self::Smb, _, _) => None,
             (Self::Ftp, _, _) => return Err(Error::BadResponse),
         };
+        let ftp_payload = match (self, status.data_bytes_received, status.data_bytes_sent) {
+            (Self::Ftp, Some(received), Some(sent)) => Some(FtpPayloadBytes { received, sent }),
+            (Self::Ftp, None, None) | (Self::Webdav | Self::Smb, _, _) => None,
+            (Self::Ftp, _, _) => return Err(Error::BadResponse),
+        };
         Ok(Snapshot {
             state,
             security,
@@ -112,6 +117,7 @@ impl Service {
             restarts,
             ftp_data,
             ftp_control_tls,
+            ftp_payload,
         })
     }
 }
@@ -164,6 +170,10 @@ struct RuntimeStatus {
     control_tls_handshake_failures: Option<u64>,
     #[serde(default, deserialize_with = "present_counter")]
     control_tls_handshake_timeouts: Option<u64>,
+    #[serde(default, deserialize_with = "present_counter")]
+    data_bytes_received: Option<u64>,
+    #[serde(default, deserialize_with = "present_counter")]
+    data_bytes_sent: Option<u64>,
     tls_mode: Option<u8>,
     tls: Option<bool>,
     require_encryption: Option<bool>,
@@ -191,6 +201,12 @@ struct FtpControlTls {
     timeouts: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FtpPayloadBytes {
+    received: u64,
+    sent: u64,
+}
+
 struct Snapshot {
     state: &'static str,
     security: &'static str,
@@ -199,6 +215,7 @@ struct Snapshot {
     restarts: Option<u64>,
     ftp_data: Option<FtpDataTransfers>,
     ftp_control_tls: Option<FtpControlTls>,
+    ftp_payload: Option<FtpPayloadBytes>,
 }
 
 enum SavedPolicy {
@@ -366,6 +383,7 @@ fn snapshot_details(service: Service, snapshot: &Snapshot) -> impl IntoView + us
         restarts,
         ftp_data,
         ftp_control_tls,
+        ftp_payload,
     } = *snapshot;
     view! {
         <dl class="metrics">
@@ -389,6 +407,15 @@ fn snapshot_details(service: Service, snapshot: &Snapshot) -> impl IntoView + us
                 }.into_any(),
                 None => view! {
                     <div><dt>"控制连接 TLS 握手统计"</dt><dd>"不可用"</dd></div>
+                }.into_any(),
+            })}
+            {matches!(service, Service::Ftp).then(|| match ftp_payload {
+                Some(bytes) => view! {
+                    <div><dt>"运行期数据载荷累计接收"</dt><dd>{format!("{} 字节", bytes.received)}</dd></div>
+                    <div><dt>"运行期数据载荷累计发送"</dt><dd>{format!("{} 字节", bytes.sent)}</dd></div>
+                }.into_any(),
+                None => view! {
+                    <div><dt>"数据载荷累计字节"</dt><dd>"不可用"</dd></div>
                 }.into_any(),
             })}
         </dl>
@@ -503,12 +530,15 @@ mod tests {
         );
         assert_eq!(ftp.ftp_data, None);
         assert_eq!(ftp.ftp_control_tls, None);
+        assert_eq!(ftp.ftp_payload, None);
         let dav = Service::Webdav
             .snapshot(parse(
-                r#"{"running":false,"activeConnections":0,"tls":true,"lastError":"/private/config"}"#,
+                r#"{"running":false,"activeConnections":0,"tls":true,"lastError":"/private/config",
+                    "dataBytesReceived":9,"dataBytesSent":10}"#,
             ))
             .unwrap();
         assert_eq!((dav.state, dav.security), ("运行异常", "启用 TLS"));
+        assert_eq!(dav.ftp_payload, None);
         let smb = Service::Smb
             .snapshot(parse(
                 r#"{"running":false,"activeShares":7,"requireEncryption":true,"restarts":2,
@@ -655,6 +685,86 @@ mod tests {
                     r#"{{"running":true,"activeConnections":1,"tlsMode":0,{fields}}}"#
                 ))
                 .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn ftp_payload_counts_keep_zero_and_exact_integers_independent_of_other_statistics() {
+        let status = serde_json::from_str(
+            r#"{"running":true,"activeConnections":1,"tlsMode":1,
+                "activeDataTransfers":0,"dataIdleTimeouts":2,
+                "controlTlsHandshakeFailures":4,"controlTlsHandshakeTimeouts":5,
+                "dataBytesReceived":9007199254740993,"dataBytesSent":18446744073709551615}"#,
+        )
+        .unwrap();
+        let snapshot = Service::Ftp.snapshot(status).unwrap();
+        assert_eq!(snapshot.state, "运行中");
+        assert_eq!(
+            snapshot.ftp_payload,
+            Some(FtpPayloadBytes {
+                received: 9_007_199_254_740_993,
+                sent: u64::MAX,
+            })
+        );
+        assert_eq!(
+            snapshot.ftp_data,
+            Some(FtpDataTransfers {
+                active: 0,
+                idle_timeouts: 2,
+            })
+        );
+        assert_eq!(
+            snapshot.ftp_control_tls,
+            Some(FtpControlTls {
+                failures: 4,
+                timeouts: 5,
+            })
+        );
+
+        let status = serde_json::from_str(
+            r#"{"running":false,"activeConnections":0,"tlsMode":0,
+                "dataBytesReceived":0,"dataBytesSent":0}"#,
+        )
+        .unwrap();
+        let snapshot = Service::Ftp.snapshot(status).unwrap();
+        assert_eq!(snapshot.state, "未运行");
+        assert_eq!(
+            snapshot.ftp_payload,
+            Some(FtpPayloadBytes {
+                received: 0,
+                sent: 0,
+            })
+        );
+        assert_eq!(snapshot.ftp_data, None);
+        assert_eq!(snapshot.ftp_control_tls, None);
+    }
+
+    #[test]
+    fn ftp_payload_counts_require_a_complete_unsigned_integer_pair() {
+        for fields in [r#""dataBytesReceived":0"#, r#""dataBytesSent":0"#] {
+            let status = serde_json::from_str(&format!(
+                r#"{{"running":true,"activeConnections":1,"tlsMode":0,{fields}}}"#,
+            ))
+            .unwrap();
+            assert!(matches!(
+                Service::Ftp.snapshot(status),
+                Err(Error::BadResponse)
+            ));
+        }
+        for fields in [
+            r#""dataBytesReceived":null,"dataBytesSent":0"#,
+            r#""dataBytesReceived":-1,"dataBytesSent":0"#,
+            r#""dataBytesReceived":1.5,"dataBytesSent":0"#,
+            r#""dataBytesReceived":0,"dataBytesSent":"2""#,
+            r#""dataBytesReceived":0,"dataBytesSent":18446744073709551616"#,
+        ] {
+            assert!(
+                serde_json::from_str::<RuntimeStatus>(&format!(
+                    r#"{{"running":true,"activeConnections":1,"tlsMode":0,{fields}}}"#,
+                ))
+                .is_err(),
+                "{fields}",
             );
         }
     }
