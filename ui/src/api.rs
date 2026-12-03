@@ -64,7 +64,7 @@ pub(crate) fn read_utc_timestamp<'de, D: Deserializer<'de>>(
     }
 }
 
-fn utc_timestamp(value: &str) -> Option<&str> {
+pub(crate) fn utc_timestamp(value: &str) -> Option<&str> {
     if !(20..=35).contains(&value.len()) {
         return None;
     }

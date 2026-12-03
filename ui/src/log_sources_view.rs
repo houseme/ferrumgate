@@ -89,6 +89,36 @@ impl SourcePage {
         }
         older_cursor(&self.records)
     }
+
+    fn utc_bounds(&self) -> Option<(&str, &str)> {
+        let first = self.records.first()?.time.as_str();
+        let mut earliest = (source_time_key(first)?, first);
+        let mut latest = earliest;
+        for record in &self.records[1..] {
+            let time = record.time.as_str();
+            let key = source_time_key(time)?;
+            if key < earliest.0 {
+                earliest = (key, time);
+            }
+            if key > latest.0 {
+                latest = (key, time);
+            }
+        }
+        Some((earliest.1, latest.1))
+    }
+}
+
+fn source_time_key(value: &str) -> Option<(&str, &str)> {
+    let utc = api::utc_timestamp(value)?;
+    let time = utc
+        .strip_suffix('Z')
+        .or_else(|| utc.strip_suffix("+00:00"))?;
+    Some(
+        time.split_once('.')
+            .map_or((time, ""), |(seconds, fraction)| {
+                (seconds, fraction.trim_end_matches('0'))
+            }),
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -652,6 +682,21 @@ fn source_record_table(page: &SourcePage, filter: &SourceFilter, stale: Memo<boo
     let count = rows.len();
     let label = filter.label();
     let at_end = page.has_more == Some(false);
+    let utc_bounds = page.utc_bounds().map(|(first, last)| {
+        let first_label = first.to_owned();
+        let first_datetime = first_label.clone();
+        let last_label = last.to_owned();
+        let last_datetime = last_label.clone();
+        view! {
+            <p class="help">
+                {move || if stale.get() { "上次读取的本页时间范围（UTC）" } else { "本页时间范围（UTC）" }}
+                " "
+                <time datetime=first_datetime>{first_label}</time>
+                " 至 "
+                <time datetime=last_datetime>{last_label}</time>
+            </p>
+        }
+    });
     let summary = move || {
         let read = if stale.get() {
             "上次读取"
@@ -669,6 +714,7 @@ fn source_record_table(page: &SourcePage, filter: &SourceFilter, stale: Memo<boo
         <p class="help" role="status">
             {summary}
         </p>
+        {utc_bounds}
         {(count > 0).then(|| view! {
             <div class="table-scroll">
                 <table class="system-log-table" aria-label="所选来源的保留日志记录">
@@ -900,6 +946,39 @@ mod tests {
         assert_eq!(last.records.len(), 1);
         for invalid in ["", "unknown", "FALSE", "true, false"] {
             assert!(SourcePage::from_response(records(), Some(invalid), None, None).is_err());
+        }
+    }
+
+    #[test]
+    fn source_page_time_bounds_follow_valid_utc_instants_without_reordering_records() {
+        let page = |records| SourcePage::from_response(records, None, None, None).unwrap();
+        let records = serde_json::from_str(
+            r#"[
+                {"seq":1,"time":"2026-12-01T00:00:01.9Z","level":"warn"},
+                {"seq":2,"time":"2026-12-01T00:00:01Z","level":"warn"},
+                {"seq":3,"time":"2026-12-01T00:00:01.01+00:00","level":"warn"},
+                {"seq":4,"time":"2026-12-01T00:00:01.91+00:00","level":"warn"},
+                {"seq":5,"time":"2026-12-01T00:00:01.9000Z","level":"warn"}
+            ]"#,
+        )
+        .unwrap();
+        let bounded = page(records);
+        assert_eq!(
+            bounded.utc_bounds(),
+            Some(("2026-12-01T00:00:01Z", "2026-12-01T00:00:01.91+00:00"))
+        );
+        assert_eq!(older_cursor(&bounded.records), NonZeroU64::new(1));
+        assert_eq!(page(vec![]).utc_bounds(), None);
+
+        for unsupported in ["2026-02-30T00:00:01Z", "2026-12-01T08:00:01+08:00"] {
+            let timestamps = serde_json::from_value(serde_json::json!([
+                {"seq":1,"time":"2026-12-01T00:00:01Z","level":"warn"},
+                {"seq":2,"time":unsupported,"level":"warn"}
+            ]))
+            .unwrap();
+            let legacy = page(timestamps);
+            assert_eq!(legacy.records.len(), 2);
+            assert_eq!(legacy.utc_bounds(), None);
         }
     }
 
