@@ -17,7 +17,20 @@ const LEGACY_SYSTEMCTL: &str = "/bin/systemctl";
 const UNIT: &str = "ferrumgate.service";
 const STATUS_MAX_BYTES: usize = 64 * 1024;
 const STATUS_DEADLINE: Duration = Duration::from_secs(5);
-const STATUS_PROPERTIES: &str = "--property=LoadState,ActiveState,SubState";
+const STATUS_PROPERTIES: &str = "--property=LoadState,ActiveState,SubState,Result,NRestarts";
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Status<'a> {
+    load_state: &'a str,
+    active_state: &'a str,
+    sub_state: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<&'a str>,
+    /// The resettable automatic restart counter reported by systemd.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restart_count: Option<u32>,
+}
 
 fn systemctl(runner: &impl CommandRunner) -> Result<&'static str> {
     [SYSTEMCTL, LEGACY_SYSTEMCTL]
@@ -42,33 +55,75 @@ pub(crate) fn status_json(runner: &impl CommandRunner, out: &mut dyn Write) -> R
     );
 
     const INVALID: &str = "invalid systemd service status response";
-    let mut states = [None; 3];
+    let mut properties = [None; 5];
     for line in output.stdout.lines() {
-        let (name, state) = line.split_once('=').context(INVALID)?;
+        let (name, value) = line.split_once('=').context(INVALID)?;
         let slot = match name {
-            "LoadState" => &mut states[0],
-            "ActiveState" => &mut states[1],
-            "SubState" => &mut states[2],
+            "LoadState" => &mut properties[0],
+            "ActiveState" => &mut properties[1],
+            "SubState" => &mut properties[2],
+            "Result" => &mut properties[3],
+            "NRestarts" => &mut properties[4],
             _ => bail!("{INVALID}"),
         };
-        // systemd may add states in newer versions. Accept state tokens only.
-        ensure!(
-            slot.is_none()
-                && (1..=64).contains(&state.len())
-                && state.bytes().all(|byte| {
-                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
-                }),
-            "{INVALID}"
-        );
-        *slot = Some(state);
+        ensure!(slot.is_none(), "{INVALID}");
+        *slot = Some(value);
     }
-    let [Some(load), Some(active), Some(sub)] = states else {
+    let [
+        Some(load_state),
+        Some(active_state),
+        Some(sub_state),
+        result,
+        restart_count,
+    ] = properties
+    else {
         bail!("{INVALID}");
     };
-    serde_json::to_writer(
-        &mut *out,
-        &serde_json::json!({"loadState": load, "activeState": active, "subState": sub}),
-    )?;
+    // systemd may add states in newer versions. Accept state tokens only.
+    ensure!(
+        [load_state, active_state, sub_state].iter().all(|state| {
+            (1..=64).contains(&state.len())
+                && state
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        }),
+        "{INVALID}"
+    );
+    // An unloaded unit can report default result and restart properties.
+    let (result, restart_count) = if load_state == "loaded" {
+        let result = result.filter(|value| {
+            matches!(
+                *value,
+                "success"
+                    | "resources"
+                    | "protocol"
+                    | "timeout"
+                    | "exit-code"
+                    | "signal"
+                    | "core-dump"
+                    | "watchdog"
+                    | "start-limit-hit"
+                    | "oom-kill"
+                    | "exec-condition"
+            )
+        });
+        let restart_count = restart_count
+            .filter(|value| {
+                (1..=10).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_digit())
+            })
+            .and_then(|value| value.parse::<u32>().ok());
+        (result, restart_count)
+    } else {
+        (None, None)
+    };
+    let status = Status {
+        load_state,
+        active_state,
+        sub_state,
+        result,
+        restart_count,
+    };
+    serde_json::to_writer(&mut *out, &status)?;
     writeln!(out)?;
     Ok(())
 }

@@ -165,10 +165,77 @@ fn systemd_json_projects_only_fixed_unit_states_without_root() -> Result<()> {
         args == &[
             "show",
             "--no-pager",
-            "--property=LoadState,ActiveState,SubState",
+            "--property=LoadState,ActiveState,SubState,Result,NRestarts",
             "ferrumgate.service",
         ]
     }));
+    Ok(())
+}
+
+#[test]
+fn systemd_json_projects_only_known_results_and_decimal_restart_counts() -> Result<()> {
+    let cases = [
+        (
+            "loaded",
+            "NRestarts=0\nResult=success\n",
+            Some("success"),
+            Some(0),
+        ),
+        (
+            "loaded",
+            "Result=start-limit-hit\nNRestarts=4294967295\n",
+            Some("start-limit-hit"),
+            Some(u32::MAX),
+        ),
+        (
+            "loaded",
+            "Result=exit-code\nNRestarts=4294967296\n",
+            Some("exit-code"),
+            None,
+        ),
+        (
+            "loaded",
+            "Result=/private/fixture\nNRestarts=17\n",
+            None,
+            Some(17),
+        ),
+        (
+            "loaded",
+            "Result=unknown-future-result\nNRestarts=+1\n",
+            None,
+            None,
+        ),
+        ("loaded", "Result=\nNRestarts=\n", None, None),
+        (
+            "loaded",
+            "Result=timeout\nNRestarts=-1\n",
+            Some("timeout"),
+            None,
+        ),
+        ("loaded", "NRestarts=00000000001\n", None, None),
+        ("not-found", "Result=success\nNRestarts=0\n", None, None),
+        ("masked", "Result=success\nNRestarts=0\n", None, None),
+    ];
+    for (load_state, diagnostics, result, restart_count) in cases {
+        let reply = CommandOutput::ok(format!(
+            "LoadState={load_state}\n{diagnostics}ActiveState=inactive\nSubState=dead\n"
+        ));
+        let runner = Runner::new(systemd::SYSTEMCTL, [reply]);
+        let mut out = Vec::new();
+        systemd::status_json(&runner, &mut out)?;
+        let mut expected = serde_json::json!({
+            "loadState": load_state,
+            "activeState": "inactive",
+            "subState": "dead"
+        });
+        if let Some(result) = result {
+            expected["result"] = serde_json::json!(result);
+        }
+        if let Some(restart_count) = restart_count {
+            expected["restartCount"] = serde_json::json!(restart_count);
+        }
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&out)?, expected);
+    }
     Ok(())
 }
 
@@ -184,6 +251,14 @@ fn systemd_json_rejects_unbounded_or_malformed_data_and_hides_manager_errors() {
         ),
         (
             CommandOutput::ok(format!("{active}ActiveState=failed\n")),
+            "invalid systemd service status response",
+        ),
+        (
+            CommandOutput::ok(format!("{active}Result=fixture-private\nResult=success\n")),
+            "invalid systemd service status response",
+        ),
+        (
+            CommandOutput::ok(format!("{active}NRestarts=0\nNRestarts=0\n")),
             "invalid systemd service status response",
         ),
         (
