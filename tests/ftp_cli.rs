@@ -145,7 +145,7 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
     let password = "Fixture-FTPS-credential";
     store.save(
         "ftp",
-        &json!({"enable": true, "tlsMode": 0, "port": address.port(), "idleTimeout": 2, "users": [{
+        &json!({"enable": true, "tlsMode": 0, "port": address.port(), "idleTimeout": 2, "connectionTimeout": 2, "users": [{
             "name": "fixture", "password": bcrypt::hash(password, 4)?, "root": shared
         }]}),
     )?;
@@ -372,6 +372,12 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
             .await
             .is_err()
     );
+    let mut silent_handshake = open_control().await?;
+    send(&mut silent_handshake, "AUTH TLS\r\n", "234").await?;
+    assert_eq!(
+        timeout(DEADLINE, silent_handshake.read(&mut [0])).await??,
+        0
+    );
     let mut plain = open_control().await?;
     send(&mut plain, "USER fixture\r\n", "530").await?;
     let encrypted = secure(plain, NAME).await?;
@@ -417,6 +423,8 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
     let telemetry: Value = serde_json::from_slice(&body)?;
     assert_eq!(telemetry["activeDataTransfers"], 0);
     assert_eq!(telemetry["dataIdleTimeouts"], 0);
+    assert_eq!(telemetry["controlTlsHandshakeFailures"], 2);
+    assert_eq!(telemetry["controlTlsHandshakeTimeouts"], 1);
 
     let download = passive(send(&mut control, "EPSV\r\n", "229").await?)?;
     let raw = timeout(DEADLINE, TcpStream::connect(download)).await??;
@@ -451,6 +459,8 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
     let telemetry: Value = serde_json::from_slice(&body)?;
     assert_eq!(telemetry["activeDataTransfers"], 0);
     assert_eq!(telemetry["dataIdleTimeouts"], 1);
+    assert_eq!(telemetry["controlTlsHandshakeFailures"], 2);
+    assert_eq!(telemetry["controlTlsHandshakeTimeouts"], 1);
     drop(stalled);
     send(&mut control, "QUIT\r\n", "221").await?;
 

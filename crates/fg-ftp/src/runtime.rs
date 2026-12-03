@@ -45,6 +45,10 @@ pub struct RuntimeStatus {
     pub active_data_transfers: usize,
     /// Established data I/O deadline expirations since this runtime was created.
     pub data_idle_timeouts: u64,
+    /// Explicit and implicit control TLS negotiation errors since runtime creation.
+    pub control_tls_handshake_failures: u64,
+    /// Explicit and implicit control TLS negotiation deadline expirations since runtime creation.
+    pub control_tls_handshake_timeouts: u64,
     pub max_connections: usize,
     pub idle_timeout: u64,
     pub connection_timeout: u64,
@@ -305,6 +309,8 @@ impl FtpRuntime {
     pub fn status(&self) -> RuntimeStatus {
         let snap = self.snapshot.load();
         let (active_data_transfers, data_idle_timeouts) = self.sessions.data_transfers();
+        let (control_tls_handshake_failures, control_tls_handshake_timeouts) =
+            self.sessions.control_tls_handshakes();
         RuntimeStatus {
             running: self.running.load(Ordering::Acquire),
             listen: self.bound_addr().map(|a| a.to_string()),
@@ -312,6 +318,8 @@ impl FtpRuntime {
             active_connections: self.active_conns.load(Ordering::Relaxed),
             active_data_transfers,
             data_idle_timeouts,
+            control_tls_handshake_failures,
+            control_tls_handshake_timeouts,
             max_connections: snap.effective_max_connections(),
             idle_timeout: self.timeouts.idle(&snap).as_secs(),
             connection_timeout: self.timeouts.connection(&snap).as_secs(),

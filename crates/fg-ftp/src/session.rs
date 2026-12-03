@@ -51,6 +51,8 @@ pub struct SessionRegistry {
     sessions: Mutex<HashMap<u64, (String, CancellationToken)>>,
     active_data_transfers: AtomicUsize,
     data_idle_timeouts: AtomicU64,
+    control_tls_handshake_failures: AtomicU64,
+    control_tls_handshake_timeouts: AtomicU64,
 }
 
 impl SessionRegistry {
@@ -113,6 +115,13 @@ impl SessionRegistry {
         (
             self.active_data_transfers.load(Ordering::Relaxed),
             self.data_idle_timeouts.load(Ordering::Relaxed),
+        )
+    }
+
+    pub(crate) fn control_tls_handshakes(&self) -> (u64, u64) {
+        (
+            self.control_tls_handshake_failures.load(Ordering::Relaxed),
+            self.control_tls_handshake_timeouts.load(Ordering::Relaxed),
         )
     }
 }
@@ -235,10 +244,16 @@ pub async fn serve_session<S>(
         match tokio::time::timeout(conn_timeout, acceptor.accept(stream)).await {
             Ok(Ok(tls_stream)) => (ControlIo::Tls(Box::new(tls_stream)), true),
             Ok(Err(err)) => {
+                ctx.sessions
+                    .control_tls_handshake_failures
+                    .fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(peer = %meta.peer_addr, error = %err, "FTPS implicit TLS handshake failed");
                 return;
             }
             Err(_) => {
+                ctx.sessions
+                    .control_tls_handshake_timeouts
+                    .fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(peer = %meta.peer_addr, "FTPS implicit TLS handshake timed out");
                 return;
             }
@@ -433,10 +448,16 @@ pub async fn serve_session<S>(
                         data_tls = false;
                     }
                     Ok(Err(err)) => {
+                        ctx.sessions
+                            .control_tls_handshake_failures
+                            .fetch_add(1, Ordering::Relaxed);
                         tracing::debug!(peer = %meta.peer_addr, error = %err, "FTPS AUTH TLS handshake failed");
                         return;
                     }
                     Err(_) => {
+                        ctx.sessions
+                            .control_tls_handshake_timeouts
+                            .fetch_add(1, Ordering::Relaxed);
                         tracing::debug!(peer = %meta.peer_addr, "FTPS AUTH TLS handshake timed out");
                         return;
                     }

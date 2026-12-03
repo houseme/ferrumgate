@@ -1230,6 +1230,18 @@ async fn ftp_implicit_ftps_handshake_on_connect() {
 
     assert_eq!(tls_cli.cmd("QUIT").await.0, 221);
     handle.await.unwrap();
+    assert_eq!(rt.status().control_tls_handshake_failures, 0);
+
+    let (stream, handle) = spawn_duplex_session(
+        &rt,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        CancellationToken::new(),
+    );
+    drop(stream);
+    handle.await.unwrap();
+    let status = rt.status();
+    assert_eq!(status.control_tls_handshake_failures, 1);
+    assert_eq!(status.control_tls_handshake_timeouts, 0);
 }
 
 // ---------------------------------------------------------------------------
