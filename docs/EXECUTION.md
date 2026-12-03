@@ -6082,3 +6082,24 @@ macOS arm64、Rust stable 1.100.1 的锁定离线全量通过 3,388 项，36 项
 Chrome 的 WebDAV 回环在管理员明确点选后发出一次 SHA-256 请求，与本机 27 字节夹具的文件名、大小和摘要一致。HTTPS GET 使用预期的强 `If-Match`，浏览器下载次数为零。
 
 macOS arm64、Rust stable 1.100.1 的锁定离线全量通过 3,389 项，36 项默认忽略。20 项 Pebble 回环、工作区全目标严格 Clippy、格式、Actionlint 和差异检查通过。cargo-deny 的公告、禁用依赖、许可证及来源检查，以及独立 cargo-audit 均通过。
+
+### 2026-12-03 第二十二轮并行模块实现与验收
+
+本轮从远程 `main` 的 `415addf` 推进。第二十一轮 GitHub CI 已全部通过，包括 Linux 的严格 Rustdoc、Windows、管理台、供应链和构建变体。[第二十一轮最终 CI](https://github.com/houseme/ferrumgate/actions/runs/47082737951)
+
+- WP-08 与 WP-85 审计查询支持可选的精确 `module`，匹配 1–64 字节的规范 ASCII 模块名。在计数与分页前应用，并纳入原有锚点校验。管理台核对回执归属，导出沿用已有字段。5 项真实审计 HTTP、11 项宿主测试及双端严格 Clippy 通过。
+- WP-42 与 WP-84 STUN 增加可选 `status.lastBindingAt`。成功绑定即更新时间，包括保持同一映射的心跳。停用、停止或协议已切换时省略不可用数据。管理台按 TCP、UDP 和未提供协议汇总，80 项组件、2 项实际最小 CLI 及 2 项宿主测试通过。
+- WP-60 与 WP-84 Docker 容器详情从已核对身份的本次 Engine 回执读取可选镜像 SHA-256 和规范 UTC 创建时间。字段不可用时沿用同一容器的清单值并标明来源。2 项真实本机 CLI、30 项 Docker 宿主测试及严格 Clippy 通过。
+- WP-61 与 WP-84 Web Terminal 管理台接入现有受保护连接清单，分页并按名称查找，展示配置启停和固定的静态 SSH 前置状态。接口沿用原先的只读清单。隔离管理台 419 项与实际 CLI 清单回环通过，并验证了读取过程的本机网络边界。
+- WP-64 与 WP-84 FTP 文件服务页分别显示本次运行累计接收与发送的数据载荷字节，使用精确整数并区分旧响应缺失和零值。19 项定向宿主测试及 Wasm 严格检查通过。
+- WP-67 管理员会话可通过 `POST /api/storage/mounts/{key}/webdav-file-range` 提交一段明确的偏移和长度。请求限 1 KiB，范围限 1 MiB，沿用 HTTPS 信任与 5 秒实时取消。只有已知文件大小和强 ETag 才进行范围读取，并核对上游 206、范围、长度和版本。23 项存储测试、2 项真实 HTTPS 所在的最小 CLI 测试和两组严格 Clippy 通过。
+- WP-67 与 WP-84 管理台对当前已核对且大小已知的 WebDAV 文件提供单段显式下载。回执的范围、文件总大小、长度和当前视图均匹配后，以带范围后缀的选中文件名保存。12 项定向宿主测试及 Wasm 严格检查通过。
+- WP-70 与 WP-84 本地备份 SHA-256 核验回执增加本次实际读取的字节数、可用的 UTC 完成时间及禁止缓存声明。匹配与不匹配均可返回本次回执，管理台兼容旧格式。44 项组件、2 项实际最小 CLI 及 34 项宿主测试通过。
+- WP-94 与 WP-91 macOS Release 上传前检查实际 Darwin AMD64 和 ARM64 归档的结构化签名验证回执，包括摘要、Mach-O 架构及程序大小。以本机 Rust 交叉链接样本和正式打包入口验证两个 macOS 目标，Linux/Windows 夹具回归、4 项常规 CLI、严格 Clippy 和 Actionlint 通过。
+- WP-95 OpenWrt `service status --json` 增加可选的 procd 当前实例 `respawnCount` 及已停止实例的 `exitCode`。保留文本和既有状态字段。43 项模块、6 项本机最小 CLI、Linux ARM GNU 全目标检查和严格 Clippy 通过，procd 投影由固定 ubus 夹具验证。
+
+最终组合管理台重新编译，427 项宿主测试和 Wasm 全目标严格 Clippy 通过。15 项管理 API 契约通过，包括 WebDAV 受保护的二进制单段响应、备份核验回执和新的审计参数。使用与 CI 相同的 `--document-private-items` 完成工作区严格 Rustdoc。
+
+Chrome 实测可信 WebDAV 子文件的偏移 5、长度 7，只发出一次管理 POST 200。上游收到同一文件的 `Range` 和强 `If-Match`，返回 206，浏览器保存的范围后缀及七字节内容与夹具吻合。Web Terminal 在显式点击后发送一次清单 GET 200，正确显示两个静态连接的启停和前置条件，并通过本地名称筛选验证了视图。
+
+macOS arm64、Rust stable 1.100.1 的锁定离线全量通过 3,389 项，37 项默认忽略，新增 Darwin 归档校验已单独执行。20 项 Pebble 回环、工作区全目标严格 Clippy、格式、Actionlint 和差异检查通过。cargo-deny 的公告、禁用依赖、许可证及来源检查，以及独立 cargo-audit 均通过。

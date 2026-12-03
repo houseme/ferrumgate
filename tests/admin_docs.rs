@@ -117,6 +117,15 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         })
         .context("missing audit paging anchor parameter")?;
     assert_eq!(anchor["required"], false);
+    let module = audit["parameters"]
+        .as_array()
+        .and_then(|parameters| {
+            parameters
+                .iter()
+                .find(|parameter| parameter["name"] == "module")
+        })
+        .context("missing audit module filter parameter")?;
+    assert_eq!(module["required"], false);
     let forwarding = &spec["paths"]["/api/portforward/settings"]["get"];
     assert_eq!(forwarding["x-required-scope"], "portforward:read");
     assert_eq!(
@@ -342,6 +351,7 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         "/api/storage/mounts/{key}/webdav-list-child",
         "/api/storage/mounts/{key}/webdav-file-stat",
         "/api/storage/mounts/{key}/webdav-file-download",
+        "/api/storage/mounts/{key}/webdav-file-range",
         "/api/storage/mounts/{key}/webdav-file-sha256",
     ] {
         let operation = &spec["paths"][path]["post"];
@@ -361,6 +371,19 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         "binary"
     );
     assert!(file_download["responses"]["413"].is_object());
+    let file_range = &spec["paths"]["/api/storage/mounts/{key}/webdav-file-range"]["post"];
+    assert_eq!(file_range["x-stream"], false);
+    assert_eq!(
+        file_range["responses"]["200"]["content"]["application/octet-stream"]["schema"]["format"],
+        "binary"
+    );
+    assert_eq!(
+        file_range["responses"]["200"]["headers"]["x-ferrumgate-file-range"]["schema"]["type"],
+        "string"
+    );
+    for status in ["413", "416", "501"] {
+        assert!(file_range["responses"][status].is_object(), "{status}");
+    }
     let file_hash = &spec["paths"]["/api/storage/mounts/{key}/webdav-file-sha256"]["post"];
     assert_eq!(file_hash["x-stream"], false);
     assert_eq!(
@@ -967,6 +990,8 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
         let apply_retention_path = "/api/system/restore/candidate/apply-backup-retention";
         let apply_schedule_path = "/api/system/restore/candidate/apply-backup-schedule";
         let apply_both_path = "/api/system/restore/candidate/apply-backup-schedule-and-retention";
+        let verify_archive_path = "/api/backup/local/{name}/verify";
+        let verify_archive = &spec["paths"][verify_archive_path]["post"];
         let preview_paths = [
             "/api/system/restore/candidate/preview-backup-schedule-and-retention",
             "/api/system/restore/candidate/preview-backup-retention",
@@ -999,6 +1024,14 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             assert!(markdown.contains(apply_retention_path));
             assert!(markdown.contains(apply_schedule_path));
             assert!(markdown.contains(apply_both_path));
+            assert!(markdown.contains(verify_archive_path));
+            assert_eq!(verify_archive["x-token-allowed"], false);
+            assert_eq!(verify_archive["x-upload-max-bytes"], 1024);
+            let receipt = &verify_archive["responses"]["200"]["content"]["application/json"]["schema"]
+                ["properties"];
+            assert_eq!(receipt["matches"]["type"], "boolean");
+            assert!(receipt["bytes"].is_object());
+            assert!(receipt["checkedAt"].is_object());
             for method in ["get", "post", "delete"] {
                 assert_eq!(candidate[method]["x-token-allowed"], false);
             }
@@ -1029,6 +1062,7 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             assert!(apply_retention.is_null());
             assert!(apply_schedule.is_null());
             assert!(apply_both.is_null());
+            assert!(verify_archive.is_null());
             for path in preview_paths {
                 assert!(spec["paths"][path].is_null(), "unexpected {path}");
             }
