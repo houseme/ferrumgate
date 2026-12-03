@@ -379,6 +379,7 @@ pub(crate) async fn recheck_restore_candidate(
 pub(crate) enum BackupRestoreField {
     Retention,
     Schedule,
+    ScheduleAndRetention,
 }
 
 pub(crate) async fn apply_restore_candidate(
@@ -394,6 +395,9 @@ pub(crate) async fn apply_restore_candidate(
     let path = match field {
         BackupRestoreField::Retention => "api/system/restore/candidate/apply-backup-retention",
         BackupRestoreField::Schedule => "api/system/restore/candidate/apply-backup-schedule",
+        BackupRestoreField::ScheduleAndRetention => {
+            "api/system/restore/candidate/apply-backup-schedule-and-retention"
+        }
     };
     let json_body = serde_json::to_string(data).map_err(|_| Error::BadResponse)?;
     let response = checked(

@@ -114,6 +114,10 @@ enum CandidateApply {
 enum SavedPolicy {
     Retention(RetentionPolicy),
     Schedule(String),
+    ScheduleAndRetention {
+        schedule: String,
+        retention: RetentionPolicy,
+    },
 }
 
 impl SavedPolicy {
@@ -121,17 +125,23 @@ impl SavedPolicy {
         match self {
             Self::Retention(_) => BackupRestoreField::Retention,
             Self::Schedule(_) => BackupRestoreField::Schedule,
+            Self::ScheduleAndRetention { .. } => BackupRestoreField::ScheduleAndRetention,
         }
     }
 
     fn from_settings(settings: SavedBackupSettings, field: BackupRestoreField) -> Option<Self> {
+        let local_schedule = || {
+            let schedule = settings.schedule.trim();
+            (settings.target == Some(super::BackupTarget::Local) && !schedule.is_empty())
+                .then(|| schedule.to_owned())
+        };
         match field {
             BackupRestoreField::Retention => settings.local_retention_policy().map(Self::Retention),
-            BackupRestoreField::Schedule => {
-                let schedule = settings.schedule.trim();
-                (settings.target == Some(super::BackupTarget::Local) && !schedule.is_empty())
-                    .then(|| Self::Schedule(schedule.into()))
-            }
+            BackupRestoreField::Schedule => local_schedule().map(Self::Schedule),
+            BackupRestoreField::ScheduleAndRetention => Some(Self::ScheduleAndRetention {
+                retention: settings.local_retention_policy()?,
+                schedule: local_schedule()?,
+            }),
         }
     }
 
@@ -139,17 +149,25 @@ impl SavedPolicy {
         match self {
             Self::Retention(_) => "保留设置",
             Self::Schedule(_) => "UTC 调度",
+            Self::ScheduleAndRetention { .. } => "UTC 调度和保留设置",
         }
     }
 
     fn display(&self) -> String {
-        match self {
-            Self::Retention(retention) => format!(
+        let retention_display = |retention: &RetentionPolicy| {
+            format!(
                 "{}、{}",
                 retention_value(retention.keep_count, "份"),
                 retention_value(retention.keep_days, "天")
-            ),
+            )
+        };
+        match self {
+            Self::Retention(retention) => retention_display(retention),
             Self::Schedule(schedule) => schedule.clone(),
+            Self::ScheduleAndRetention {
+                schedule,
+                retention,
+            } => format!("{schedule}，保留 {}", retention_display(retention)),
         }
     }
 
@@ -162,6 +180,10 @@ impl SavedPolicy {
             Self::Schedule(_) => (
                 "确认恢复备份调度",
                 "确认后将从所选候选恢复 UTC 调度。重启后按当前备份启停状态加载。可以从配置历史回滚。",
+            ),
+            Self::ScheduleAndRetention { .. } => (
+                "确认同时恢复备份调度与保留设置",
+                "确认后将一次恢复 UTC 调度、保留数量及天数。重启后按当前备份启停状态加载，清理范围可能变化。可以从配置历史回滚。",
             ),
         }
     }
@@ -316,10 +338,16 @@ fn apply_result(
         Ok(true) if actual.is_some_and(|policy| policy != previous) => match previous {
             SavedPolicy::Retention(_) => "备份保留设置已恢复并回读。重启后生效，可从配置历史回滚。",
             SavedPolicy::Schedule(_) => "备份调度已恢复并回读。重启后生效，可从配置历史回滚。",
+            SavedPolicy::ScheduleAndRetention { .. } => {
+                "备份调度和保留设置已恢复并回读。重启后生效，可从配置历史回滚。"
+            }
         },
         Ok(false) if actual == Some(previous) => match previous {
             SavedPolicy::Retention(_) => "归档保留设置与已保存值一致，候选已消费。",
             SavedPolicy::Schedule(_) => "归档调度与已保存值一致，候选已消费。",
+            SavedPolicy::ScheduleAndRetention { .. } => {
+                "归档调度和保留设置与已保存值一致，候选已消费。"
+            }
         },
         Ok(_) => "服务已返回恢复回执，请重新读取备份设置核对实际保存值。",
         Err(Error::Http(404 | 405)) => "恢复接口不可用，或候选已过期。请重新读取候选。",
@@ -465,6 +493,9 @@ pub(super) fn CandidatePanel(
                         let _ = state.notice.try_set(Some(match field {
                             BackupRestoreField::Retention => "无法读取已保存的本地备份保留设置。",
                             BackupRestoreField::Schedule => "无法读取已保存的本地备份调度。",
+                            BackupRestoreField::ScheduleAndRetention => {
+                                "无法读取已保存的本地备份调度和保留设置。"
+                            }
                         }));
                     }
                 }
@@ -583,6 +614,9 @@ pub(super) fn CandidatePanel(
                         <button type="button" class="quiet"
                             disabled=move || busy.get() || state.apply.with(|value| matches!(value, CandidateApply::Review(..)))
                             on:click=move |_| prepare_apply(BackupRestoreField::Schedule)>"准备恢复备份调度"</button>
+                        <button type="button" class="quiet"
+                            disabled=move || busy.get() || state.apply.with(|value| matches!(value, CandidateApply::Review(..)))
+                            on:click=move |_| prepare_apply(BackupRestoreField::ScheduleAndRetention)>"准备同时恢复调度与保留设置"</button>
                     })}
                 </div>
             }))}
@@ -747,5 +781,55 @@ mod tests {
         assert!(apply_result(Ok(false), &old, Some(&old)).contains("候选已消费"));
         assert!(!apply_result(Ok(true), &old, Some(&old)).contains("已恢复"));
         assert!(!apply_result(Ok(true), &old, Some(&retention)).contains("已恢复"));
+    }
+
+    #[test]
+    fn combined_selection_requires_all_saved_local_fields() {
+        let settings = |target, schedule, count, days| {
+            serde_json::from_value::<SavedBackupSettings>(json!({
+                "target": target, "enable": false, "schedule": schedule,
+                "keepCount": count, "keepDays": days
+            }))
+            .unwrap()
+        };
+        let field = BackupRestoreField::ScheduleAndRetention;
+        let policy =
+            SavedPolicy::from_settings(settings("local", " 0 3 * * * ", 3, 0), field).unwrap();
+        assert!(policy.field() == field);
+        assert_eq!(policy.display(), "0 3 * * *，保留 3 份、不限");
+        assert_eq!(policy.confirmation().0, "确认同时恢复备份调度与保留设置");
+        for invalid in [
+            settings("remote", "0 3 * * *", 3, 0),
+            settings("local", " ", 3, 0),
+            settings("local", "0 3 * * *", 0, 0),
+            settings("local", "0 3 * * *", 3, 3651),
+        ] {
+            assert!(SavedPolicy::from_settings(invalid, field).is_none());
+        }
+    }
+
+    #[test]
+    fn combined_receipt_checks_the_whole_policy_even_when_a_single_field_changes() {
+        let policy = |schedule: &str, count, days| SavedPolicy::ScheduleAndRetention {
+            schedule: schedule.into(),
+            retention: RetentionPolicy {
+                keep_count: count,
+                keep_days: days,
+            },
+        };
+        let old = policy("0 3 * * *", 3, 0);
+        assert!(apply_result(Ok(false), &old, Some(&old)).contains("候选已消费"));
+        assert!(!apply_result(Ok(true), &old, Some(&old)).contains("已恢复并回读"));
+        for changed in [
+            policy("0 4 * * *", 3, 0),
+            policy("0 3 * * *", 4, 0),
+            policy("0 3 * * *", 3, 7),
+        ] {
+            assert!(apply_result(Ok(true), &old, Some(&changed)).contains("已恢复并回读"));
+            assert!(!apply_result(Ok(false), &old, Some(&changed)).contains("候选已消费"));
+        }
+        let partial = SavedPolicy::Schedule("0 4 * * *".into());
+        assert!(!apply_result(Ok(true), &old, Some(&partial)).contains("已恢复并回读"));
+        assert!(!apply_result(Ok(true), &old, None).contains("已恢复并回读"));
     }
 }
