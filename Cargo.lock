@@ -1360,6 +1360,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustix",
+ "schemars 1.2.3",
  "scrypt",
  "serde",
  "serde_json",

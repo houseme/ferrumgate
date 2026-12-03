@@ -132,6 +132,24 @@ impl Default for Settings {
     }
 }
 
+/// The local backup fields that can be restored without changing backup enablement.
+#[cfg(unix)]
+#[derive(schemars::JsonSchema, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalBackupPolicy {
+    pub schedule: String,
+    pub keep_count: u32,
+    pub keep_days: u32,
+}
+
+/// The validated saved and archived policies for the selected restore candidate.
+#[cfg(unix)]
+#[derive(schemars::JsonSchema, Serialize)]
+pub struct LocalBackupPolicyPreview {
+    pub current: LocalBackupPolicy,
+    pub archived: LocalBackupPolicy,
+}
+
 /// Fields accepted by the local backup settings endpoint. The remaining
 /// fields are accepted only for a round trip of the masked settings view.
 #[derive(Deserialize)]

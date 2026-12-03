@@ -23,6 +23,8 @@ use tokio::{
 
 const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 const EXPORT_PATH: &str = "/api/system/backup";
+const PREVIEW_COMBINED: &str =
+    "/api/system/restore/candidate/preview-backup-schedule-and-retention";
 const UPLOAD_PREFLIGHT_PATH: &str = "/api/system/restore/preflight";
 const UPLOAD_RECHECK_PATH: &str = "/api/system/restore/preflight/recheck";
 const CANDIDATE_PATH: &str = "/api/system/restore/candidate";
@@ -919,6 +921,9 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
                     && parameter["required"] == true
             }));
         }
+        let policy_preview = &doc["paths"][PREVIEW_COMBINED]["post"];
+        assert_eq!(policy_preview["x-token-allowed"], false);
+        assert_eq!(policy_preview["x-upload-max-bytes"], 1024);
         let verify = &doc["paths"]["/api/backup/local/{name}/verify"]["post"];
         assert_eq!(verify["x-token-allowed"], false);
         assert_eq!(verify["x-upload-max-bytes"], 1024);
@@ -1505,6 +1510,38 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         };
         candidate_recheck(None, StatusCode::UNPROCESSABLE_ENTITY).await?;
         candidate_recheck(Some(PREFLIGHT_PASSWORD), StatusCode::NO_CONTENT).await?;
+        let policy_identity = Bytes::from(
+            json!({
+                "candidateId": id,
+                "archiveSha256": encrypted_digest,
+                "configurationRevision": saved_revision,
+            })
+            .to_string(),
+        );
+        for (password, expected) in [
+            (None, StatusCode::UNPROCESSABLE_ENTITY),
+            (Some("wrong-password"), StatusCode::BAD_REQUEST),
+            (Some(PREFLIGHT_PASSWORD), StatusCode::OK),
+        ] {
+            let body = candidate(
+                Method::POST,
+                PREVIEW_COMBINED,
+                admin,
+                policy_identity.clone(),
+                password,
+                expected,
+            )
+            .await?;
+            assert!(!std::str::from_utf8(&body)?.contains("fixture-backup-secret"));
+            if expected == StatusCode::OK {
+                let settings = json!({"schedule":"@every 24h", "keepCount":4, "keepDays":10});
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body)?,
+                    json!({"current":settings, "archived":settings})
+                );
+                assert_eq!(store.load_raw("backup")?, settings_before);
+            }
+        }
         std::fs::write(
             dir.path().join("fixture.json"),
             br#"{"fixture":"concurrent-config"}"#,
@@ -1775,6 +1812,15 @@ async fn restores_observed_local_backup_policy_and_can_roll_it_back() -> Result<
         )
         .await
     };
+    let preview_policy = async |identity, request: &Value| {
+        call(
+            Method::POST,
+            PREVIEW_COMBINED,
+            identity,
+            Bytes::from(request.to_string()),
+        )
+        .await
+    };
 
     let stale = stage().await?;
     // Ordinary saved settings can change without writing a confirmation state.
@@ -1782,6 +1828,10 @@ async fn restores_observed_local_backup_policy_and_can_roll_it_back() -> Result<
     disk.extend_from_slice(b"\n ");
     std::fs::write(directory.path().join("backup.json"), &disk)?;
     assert_eq!(apply(admin, &stale).await?.0.status, StatusCode::CONFLICT);
+    assert_eq!(
+        preview_policy(admin, &stale).await?.0.status,
+        StatusCode::CONFLICT
+    );
     assert_eq!(store.load_raw("backup")?, Some(disk.clone()));
     let discard = format!(
         "{CANDIDATE_PATH}?candidateId={}",
@@ -1807,10 +1857,18 @@ async fn restores_observed_local_backup_policy_and_can_roll_it_back() -> Result<
         ),
     ] {
         assert_eq!(apply(identity, &selected).await?.0.status, expected);
+        assert_eq!(
+            preview_policy(identity, &selected).await?.0.status,
+            expected
+        );
     }
     let mut wrong = selected.clone();
     wrong["archiveSha256"] = json!("0".repeat(64));
     assert_eq!(apply(admin, &wrong).await?.0.status, StatusCode::CONFLICT);
+    assert_eq!(
+        preview_policy(admin, &wrong).await?.0.status,
+        StatusCode::CONFLICT
+    );
     fg_config::confirm::begin_wait_restart(
         directory.path(),
         BTreeMap::from([("fixture".into(), None)]),
@@ -1819,6 +1877,10 @@ async fn restores_observed_local_backup_policy_and_can_roll_it_back() -> Result<
     )?;
     assert_eq!(
         apply(admin, &selected).await?.0.status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        preview_policy(admin, &selected).await?.0.status,
         StatusCode::CONFLICT
     );
     assert!(fg_config::confirm::read_status(directory.path())?.is_some());
@@ -1989,6 +2051,10 @@ async fn restores_observed_local_backup_policy_and_can_roll_it_back() -> Result<
             apply_combined(admin, &request).await?.0.status,
             StatusCode::BAD_REQUEST
         );
+        assert_eq!(
+            preview_policy(admin, &request).await?.0.status,
+            StatusCode::BAD_REQUEST
+        );
         assert_eq!(store.load_raw("backup")?, Some(before_combined.clone()));
         assert_eq!(store.versions("backup")?.len(), 2);
         let discard = format!(
@@ -2031,8 +2097,26 @@ async fn restores_observed_local_backup_policy_and_can_roll_it_back() -> Result<
     assert_eq!(store.load_raw("backup")?, Some(before_combined.clone()));
     assert_eq!(store.versions("backup")?.len(), 2);
 
+    for _ in 0..2 {
+        let (parts, body) = preview_policy(admin, &selected).await?;
+        assert_eq!(parts.status, StatusCode::OK);
+        assert_eq!(parts.headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({
+                "current":{"schedule":"@hourly", "keepCount":3, "keepDays":42},
+                "archived":{"schedule":"@daily", "keepCount":5, "keepDays":8}
+            })
+        );
+        assert_eq!(store.load_raw("backup")?, Some(before_combined.clone()));
+        assert_eq!(store.versions("backup")?.len(), 2);
+    }
     let (parts, body) = apply_combined(admin, &selected).await?;
     assert_eq!(parts.status, StatusCode::OK);
+    assert_eq!(
+        preview_policy(admin, &selected).await?.0.status,
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(parts.headers["x-ferrumgate-activation"], "restart");
     assert_eq!(
         serde_json::from_slice::<Value>(&body)?,
