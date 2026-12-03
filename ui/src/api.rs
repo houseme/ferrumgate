@@ -419,6 +419,29 @@ pub(crate) async fn recheck_restore_candidate(
     Ok(())
 }
 
+pub(crate) async fn preview_backup_policy<T: DeserializeOwned>(
+    data: &impl Serialize,
+    password: Option<&BackupPassword>,
+) -> Result<T, Error> {
+    let json_body = serde_json::to_string(data).map_err(|_| Error::BadResponse)?;
+    let response = checked(
+        "POST",
+        "api/system/restore/candidate/preview-backup-schedule-and-retention",
+        Some(RequestBody::Json(
+            json_body,
+            None,
+            password
+                .map(|password| RequestHeader::BackupPassword(BackupPassword(password.0.clone()))),
+        )),
+        None,
+    )
+    .await?;
+    if response.status() != 200 {
+        return Err(Error::BadResponse);
+    }
+    json(&response).await
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BackupRestoreField {
     Retention,
