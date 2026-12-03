@@ -41,6 +41,10 @@ impl Rule {
             None
         }
     }
+
+    fn observed_binding_age_ms(&self) -> Option<u64> {
+        self.observed_binding().and(self.status.last_binding_age_ms)
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -50,6 +54,8 @@ struct Status {
     nat_consistent: Option<bool>,
     #[serde(default, deserialize_with = "api::read_utc_timestamp")]
     last_binding_at: Option<String>,
+    #[serde(default, deserialize_with = "read_metadata")]
+    last_binding_age_ms: Option<u64>,
 }
 
 fn read_metadata<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -250,6 +256,8 @@ fn details(summary: &Summary, read_at: &str) -> impl IntoView + use<> {
         let protocol = PROTOCOL_LABELS[rule.protocol as usize];
         let state = STATE_LABELS[rule.status.state as usize];
         let last_binding = binding_time(rule.observed_binding());
+        let binding_age = rule.observed_binding_age_ms()
+            .map_or_else(|| "未提供".to_owned(), |age| format!("{age} 毫秒"));
         let consistency = match rule.status.nat_consistent {
             Some(true) => "一致",
             Some(false) => "不一致",
@@ -259,7 +267,7 @@ fn details(summary: &Summary, read_at: &str) -> impl IntoView + use<> {
         view! {
             <tr>
                 <th scope="row">{ordinal}</th><td>{enabled}</td><td>{protocol}</td><td>{state}</td>
-                <td>{last_binding}</td><td>{consistency}</td>
+                <td>{last_binding}</td><td>{binding_age}</td><td>{consistency}</td>
             </tr>
         }
     }).collect_view();
@@ -302,6 +310,7 @@ fn details(summary: &Summary, read_at: &str) -> impl IntoView + use<> {
                                 <th scope="col">"配置协议"</th>
                                 <th scope="col">"服务端报告状态"</th>
                                 <th scope="col">"最近成功绑定（UTC）"</th>
+                                <th scope="col">"服务端读取时距最近成功绑定"</th>
                                 <th scope="col">"映射一致性"</th>
                             </tr></thead>
                             <tbody>{observations}</tbody>
@@ -407,6 +416,27 @@ mod tests {
             assert!(rule.status.state == ChannelState::Unknown);
             assert_eq!(rule.observed_binding(), None);
             assert_eq!(rule.status.nat_consistent, None);
+        }
+    }
+
+    #[test]
+    fn per_rule_age_requires_observation_and_preserves_legacy_status() {
+        let rules: Vec<Rule> = serde_json::from_str(
+            r#"[
+                {"enable":true,"protocol":"tcp","status":{"state":"ready","lastBindingAt":"2026-12-03T09:00:00Z","lastBindingAgeMs":0}},
+                {"enable":true,"protocol":"udp","status":{"state":"lost","lastBindingAt":"2026-12-03T09:00:00Z","lastBindingAgeMs":804}},
+                {"enable":true,"protocol":"udp","status":{"state":"ready","lastBindingAt":"2026-12-03T09:00:00Z"}},
+                {"enable":true,"protocol":"udp","status":{"state":"ready","lastBindingAt":"2026-12-03T09:00:00Z","lastBindingAgeMs":-1}},
+                {"enable":true,"protocol":"udp","status":{"state":"stopped","lastBindingAt":"2026-12-03T09:00:00Z","lastBindingAgeMs":42}},
+                {"enable":true,"protocol":"udp","status":{"state":"ready","lastBindingAgeMs":42}}
+            ]"#,
+        )
+        .unwrap();
+        let ages: Vec<_> = rules.iter().map(Rule::observed_binding_age_ms).collect();
+        assert_eq!(ages, [Some(0), Some(804), None, None, None, None]);
+        for rule in &rules[2..=3] {
+            assert!(rule.status.state == ChannelState::Ready);
+            assert_eq!(rule.observed_binding(), Some("2026-12-03T09:00:00Z"));
         }
     }
 

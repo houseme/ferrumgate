@@ -27,8 +27,8 @@
 //! | GET | `/api/stun/netinterfaces` | — | `[{name, ip, loopback}]` |
 //!
 //! The channel status lives in the read-only `status` field of each listed
-//! rule (public endpoint, state, last successful binding, NAT consistency,
-//! firewall text and last error). Metrics go through the global
+//! rule (public endpoint, state, last successful binding and its age at read
+//! time, NAT consistency, firewall text and last error). Metrics go through the global
 //! `GET /api/metrics`. Every mutation runs
 //! normalize → validate → apply → persist → on_change; validation problems
 //! are returned as `400` with the collected list. Batch bodies carry at
@@ -97,6 +97,9 @@ pub struct StatusView {
     /// Latest successful binding for the observed channel, including unchanged mappings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_binding_at: Option<String>,
+    /// Monotonic milliseconds elapsed since the same binding, as of this read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_binding_age_ms: Option<u64>,
     pub nat_consistent: Option<bool>,
     pub firewall: String,
     pub last_error: Option<String>,
@@ -167,17 +170,24 @@ pub(crate) fn snapshot_rule_view(
     firewall: impl FnOnce() -> String,
 ) -> RuleView {
     let entry = snapshot.entries.iter().find(|entry| entry.key == rule.key);
-    let gateway_mapping = gateway_mapping_view(&rule, entry, Instant::now());
+    let now = Instant::now();
+    let gateway_mapping = gateway_mapping_view(&rule, entry, now);
+    let last_binding_at = entry
+        .filter(|entry| rule.enable && entry.protocol == rule.protocol)
+        .and_then(|entry| entry.last_binding_at)
+        .and_then(rfc3339);
     let status = match entry {
         Some(entry) => StatusView {
             state: entry.state.to_owned(),
             local_addr: entry.local_addr.map(|addr| addr.to_string()),
             public_addr: entry.public_addr.map(|addr| addr.to_string()),
             since: entry.since.and_then(rfc3339),
-            last_binding_at: entry
-                .last_binding_at
-                .filter(|_| rule.enable && entry.protocol == rule.protocol)
-                .and_then(rfc3339),
+            last_binding_age_ms: last_binding_at
+                .as_ref()
+                .and(entry.last_binding_observed)
+                .and_then(|observed| now.checked_duration_since(observed))
+                .and_then(|age| u64::try_from(age.as_millis()).ok()),
+            last_binding_at,
             nat_consistent: entry.nat_consistent,
             firewall: entry.firewall.clone(),
             last_error: entry.last_error.clone(),
@@ -189,6 +199,7 @@ pub(crate) fn snapshot_rule_view(
             public_addr: None,
             since: None,
             last_binding_at: None,
+            last_binding_age_ms: None,
             nat_consistent: None,
             firewall: firewall(),
             last_error: None,

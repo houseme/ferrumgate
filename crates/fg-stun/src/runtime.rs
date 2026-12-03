@@ -109,6 +109,8 @@ pub struct EntryStatus {
     pub since: Option<SystemTime>,
     /// When the active channel last received a successful binding response.
     pub last_binding_at: Option<SystemTime>,
+    /// Monotonic observation of the same successful response, for status age.
+    pub(crate) last_binding_observed: Option<Instant>,
     pub last_error: Option<String>,
     /// Whether several STUN servers agreed on the mapping (`None` when the
     /// probe could not compare at least two endpoints).
@@ -147,7 +149,7 @@ struct EntryView {
     local_addr: Option<SocketAddr>,
     public_addr: Option<SocketAddr>,
     since: Option<SystemTime>,
-    last_binding_at: Option<SystemTime>,
+    last_binding: Option<(SystemTime, Instant)>,
     last_error: Option<String>,
     nat_consistent: Option<bool>,
     gateway_mapping: GatewayMapping,
@@ -160,7 +162,7 @@ impl EntryView {
             local_addr: None,
             public_addr: None,
             since: None,
-            last_binding_at: None,
+            last_binding: None,
             last_error: None,
             nat_consistent: None,
             gateway_mapping: GatewayMapping::Waiting,
@@ -598,13 +600,15 @@ impl Runtime {
         }
     }
 
-    fn sync_state(&self, key: &str, channel: &Channel) {
+    fn sync_state(&self, key: &str, channel: &Channel, binding_observed: Option<Instant>) {
         let state = channel.state();
         self.update_view(key, |view| {
             view.state = state.as_str();
             view.public_addr = state.mapped();
             view.since = state.since();
-            view.last_binding_at = channel.last_binding_at();
+            if let Some(observed) = binding_observed {
+                view.last_binding = channel.last_binding_at().map(|at| (at, observed));
+            }
         });
     }
 
@@ -782,7 +786,8 @@ impl Runtime {
                     local_addr: view.local_addr,
                     public_addr: view.public_addr,
                     since: view.since,
-                    last_binding_at: view.last_binding_at,
+                    last_binding_at: view.last_binding.map(|(at, _)| at),
+                    last_binding_observed: view.last_binding.map(|(_, observed)| observed),
                     last_error: view.last_error.clone(),
                     nat_consistent: view.nat_consistent,
                     firewall: self.firewall_status(&handle.key),
@@ -1275,7 +1280,7 @@ async fn udp_channel(
 ) {
     let key = handle.key.as_str();
     let mut channel = Channel::new(SystemTime::now());
-    runtime.sync_state(key, &channel);
+    runtime.sync_state(key, &channel, None);
     runtime.publish();
     loop {
         if token.is_cancelled() {
@@ -1299,9 +1304,10 @@ async fn udp_channel(
                     }
                     match result {
                         Ok(QueryOutcome { mapped, .. }) => {
+                            let (at, observed) = (SystemTime::now(), Instant::now());
                             runtime.set_last_error(key, None);
-                            let transition = channel.on_mapped(mapped, SystemTime::now(), timing);
-                            runtime.sync_state(key, &channel);
+                            let transition = channel.on_mapped(mapped, at, timing);
+                            runtime.sync_state(key, &channel, Some(observed));
                             runtime.apply_transition(handle, &transition);
                             runtime.notify_round(
                                 handle,
@@ -1326,7 +1332,7 @@ async fn udp_channel(
                             }
                             runtime.set_last_error(key, Some(binding_error(&errors)));
                             let transition = channel.on_timeout(SystemTime::now(), timing);
-                            runtime.sync_state(key, &channel);
+                            runtime.sync_state(key, &channel, None);
                             runtime.apply_transition(handle, &transition);
                         }
                     }
@@ -1337,7 +1343,7 @@ async fn udp_channel(
                         continue;
                     };
                     channel.mark_check(SystemTime::now());
-                    runtime.sync_state(key, &channel);
+                    runtime.sync_state(key, &channel, None);
                     runtime.publish();
                     runtime.inflight_ops.fetch_add(1, Ordering::SeqCst);
                     let ok =
@@ -1349,7 +1355,7 @@ async fn udp_channel(
                         return;
                     }
                     let transition = channel.on_check(ok, SystemTime::now(), timing);
-                    runtime.sync_state(key, &channel);
+                    runtime.sync_state(key, &channel, None);
                     runtime.apply_transition(handle, &transition);
                     runtime.publish();
                 }
@@ -1372,7 +1378,7 @@ async fn tcp_channel(
     let key = handle.key.as_str();
     let mut channel = Channel::new(SystemTime::now());
     let mut control: Option<(SocketAddr, TcpStream)> = None;
-    runtime.sync_state(key, &channel);
+    runtime.sync_state(key, &channel, None);
     runtime.publish();
     loop {
         if token.is_cancelled() {
@@ -1403,9 +1409,10 @@ async fn tcp_channel(
                     }
                     match result {
                         Ok(QueryOutcome { mapped, .. }) => {
+                            let (at, observed) = (SystemTime::now(), Instant::now());
                             runtime.set_last_error(key, None);
-                            let transition = channel.on_mapped(mapped, SystemTime::now(), timing);
-                            runtime.sync_state(key, &channel);
+                            let transition = channel.on_mapped(mapped, at, timing);
+                            runtime.sync_state(key, &channel, Some(observed));
                             runtime.apply_transition(handle, &transition);
                             runtime.notify_round(
                                 handle,
@@ -1420,7 +1427,7 @@ async fn tcp_channel(
                             }
                             runtime.set_last_error(key, Some(binding_error(&errors)));
                             let transition = channel.on_timeout(SystemTime::now(), timing);
-                            runtime.sync_state(key, &channel);
+                            runtime.sync_state(key, &channel, None);
                             runtime.apply_transition(handle, &transition);
                         }
                     }
@@ -1434,7 +1441,7 @@ async fn tcp_channel(
                         continue;
                     };
                     channel.mark_check(SystemTime::now());
-                    runtime.sync_state(key, &channel);
+                    runtime.sync_state(key, &channel, None);
                     runtime.publish();
                     runtime.inflight_ops.fetch_add(1, Ordering::SeqCst);
                     let probe = client::connect_tcp(public, timing.stun_timeout, token).await;
@@ -1444,7 +1451,7 @@ async fn tcp_channel(
                     }
                     let ok = probe.is_ok();
                     let transition = channel.on_check(ok, SystemTime::now(), timing);
-                    runtime.sync_state(key, &channel);
+                    runtime.sync_state(key, &channel, None);
                     runtime.apply_transition(handle, &transition);
                     runtime.publish();
                 }

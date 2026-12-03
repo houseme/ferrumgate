@@ -263,6 +263,10 @@ async fn directory_tcp_stun_uses_its_outbound_source_and_follows_live_policy() -
         let observed = await_mapping(admin, &bearer, Some(&mapped)).await?;
         assert_eq!(observed["lastBindingAt"], observed["since"]);
         assert!(observed["lastBindingAt"].is_string());
+        let age = observed["lastBindingAgeMs"]
+            .as_u64()
+            .context("binding age")?;
+        sleep(Duration::from_millis(50)).await;
         let (status, rules) = call(
             admin,
             Method::GET,
@@ -275,14 +279,19 @@ async fn directory_tcp_stun_uses_its_outbound_source_and_follows_live_policy() -
         assert_eq!(rules[0]["protocol"], "tcp");
         assert_eq!(rules[0]["status"]["localAddr"], mapped);
         assert_eq!(rules[0]["status"]["publicAddr"], mapped);
+        assert_eq!(
+            rules[0]["status"]["lastBindingAt"],
+            observed["lastBindingAt"]
+        );
+        let later_age = rules[0]["status"]["lastBindingAgeMs"]
+            .as_u64()
+            .context("later binding age")?;
+        assert!(later_age.saturating_sub(age) >= 50);
 
         update_policy(admin, &cookie, true).await?;
-        assert!(
-            await_mapping(admin, &bearer, None)
-                .await?
-                .get("lastBindingAt")
-                .is_none()
-        );
+        let stopped = await_mapping(admin, &bearer, None).await?;
+        assert!(stopped.get("lastBindingAt").is_none());
+        assert!(stopped.get("lastBindingAgeMs").is_none());
         assert_eq!(timeout(DEADLINE, stream.read(&mut [0])).await??, 0);
         assert!(
             timeout(Duration::from_millis(100), peer.accept())
@@ -429,6 +438,7 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
     .await?;
     let first_binding = await_mapping(admin, &bearer, Some(mapping)).await?;
     assert!(first_binding["lastBindingAt"].is_string());
+    assert!(first_binding["lastBindingAgeMs"].is_u64());
     assert_eq!(first_binding["lastBindingAt"], first_binding["since"]);
     let lease = await_gateway_mapping(admin, &bearer, "active").await?;
     assert_eq!(lease["backend"], "natpmp");
@@ -464,6 +474,7 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
             assert_eq!(observed["since"], first_binding["since"]);
             assert!(observed["lastBindingAt"].is_string());
             if observed["lastBindingAt"] != first_binding["lastBindingAt"] {
+                assert!(observed["lastBindingAgeMs"].is_u64());
                 return Ok::<_, anyhow::Error>(());
             }
             sleep(Duration::from_millis(20)).await;
@@ -491,12 +502,9 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
     assert_stun_selfcheck(admin, &cookie, "1").await?;
 
     update_policy(admin, &cookie, true).await?;
-    assert!(
-        await_mapping(admin, &bearer, None)
-            .await?
-            .get("lastBindingAt")
-            .is_none()
-    );
+    let stopped = await_mapping(admin, &bearer, None).await?;
+    assert!(stopped.get("lastBindingAt").is_none());
+    assert!(stopped.get("lastBindingAgeMs").is_none());
     assert!(await_gateway_mapping(admin, &bearer, "stopped").await?["expiresAt"].is_null());
     UdpSocket::bind(source).await?;
     target_task.abort();
