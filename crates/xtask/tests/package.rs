@@ -628,6 +628,8 @@ fn fpk_cli_verifies_the_tool_and_publishes_the_expected_archive() -> anyhow::Res
     let template = temp.path().join("template");
     fs::create_dir_all(template.join("cmd"))?;
     fs::write(template.join("cmd/main"), b"fixture launcher")?;
+    fs::create_dir_all(template.join("config"))?;
+    fs::write(template.join("config/resource"), b"fixture resource")?;
     let ui = temp.path().join("published-ui");
     write_admin_ui_fixture(&ui);
     let tool = temp.path().join("fnpack");
@@ -635,14 +637,27 @@ fn fpk_cli_verifies_the_tool_and_publishes_the_expected_archive() -> anyhow::Res
 set -eu
 [ "$#" -eq 3 ] && [ "$1" = build ] && [ "$2" = --directory ] || exit 7
 [ -f "$3/cmd/main" ] || exit 0
-cat "$3/app/server/fgate" "$3/app/server/admin-ui/index.html" > ferrumgate.fpk
+export COPYFILE_DISABLE=1
+mkdir -p fpk-fixture/envelope
+cp -R "$3/app" fpk-fixture/app
+cp -R "$3/config" fpk-fixture/app/config
+cp -R "$3/config" "$3/cmd" "$3/manifest" fpk-fixture/envelope/
+case "${FGATE_FPK_FIXTURE:-}" in
+    payload) printf 'x' | dd of=fpk-fixture/app/server/fgate bs=1 conv=notrunc 2>/dev/null ;;
+    permissions) chmod 0644 fpk-fixture/app/server/fgate ;;
+    manifest) printf 'version = 9.0.0\n' > fpk-fixture/envelope/manifest ;;
+    checksum) printf 'checksum = 00000000000000000000000000000000\n' >> fpk-fixture/envelope/manifest ;;
+esac
+tar -czf fpk-fixture/envelope/app.tgz -C fpk-fixture/app server config
+tar -czf ferrumgate.fpk -C fpk-fixture/envelope app.tgz config cmd manifest
 "#;
     fs::write(&tool, script)?;
     let digest = sha256_bytes(script);
     let out = temp.path().join("out");
-    let run = |hash: &str| {
+    let run = |hash: &str, variant: &str| {
         Command::new(env!("CARGO_BIN_EXE_xtask"))
             .current_dir(repo_root())
+            .env("FGATE_FPK_FIXTURE", variant)
             .args(["package", "fpk", "--binary"])
             .arg(&binary)
             .args(["--version", "v0.5.4", "--target", "fnos-arm", "--out"])
@@ -657,15 +672,27 @@ cat "$3/app/server/fgate" "$3/app/server/admin-ui/index.html" > ferrumgate.fpk
             .output()
     };
     let archive = out.join("fgate_v0.5.4_fnos-arm.fpk");
-    let wrong = run(&"0".repeat(64))?;
+    let wrong = run(&"0".repeat(64), "")?;
     assert!(!wrong.status.success());
     assert!(String::from_utf8_lossy(&wrong.stderr).contains("SHA-256 mismatch"));
     assert!(!archive.exists());
 
-    let result = run(&digest)?;
+    let result = run(&digest, "")?;
     assert!(result.status.success(), "{result:?}");
-    let expected_archive = [payload.as_slice(), b"index.html"].concat();
-    assert_eq!(fs::read(&archive)?, expected_archive);
+    let expected_archive = fs::read(&archive)?;
+    assert!(expected_archive.starts_with(&[0x1f, 0x8b]));
+    for (variant, message) in [
+        ("payload", "fnOS file differs from staging: server/fgate"),
+        ("permissions", "fnOS file is not executable: server/fgate"),
+        ("manifest", "fnOS package manifest differs from staging"),
+        ("checksum", "fnOS manifest checksum does not match app.tgz"),
+    ] {
+        let rejected = run(&digest, variant)?;
+        assert!(!rejected.status.success(), "{rejected:?}");
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(stderr.contains(message), "{stderr}");
+        assert_eq!(fs::read(&archive)?, expected_archive);
+    }
     let stage = out.join("stage-fnos-arm");
     let staged = stage.join("app/server/admin-ui");
     for asset in ADMIN_UI_FILES {
@@ -684,7 +711,7 @@ cat "$3/app/server/fgate" "$3/app/server/admin-ui/index.html" > ferrumgate.fpk
         (vec![0; 64], "requires an ELF binary"),
     ] {
         fs::write(&binary, invalid)?;
-        let rejected = run(&digest)?;
+        let rejected = run(&digest, "")?;
         assert!(!rejected.status.success());
         let stderr = String::from_utf8_lossy(&rejected.stderr);
         assert!(stderr.contains(message), "{stderr}");
@@ -695,7 +722,7 @@ cat "$3/app/server/fgate" "$3/app/server/admin-ui/index.html" > ferrumgate.fpk
 
     fs::write(&binary, &payload)?;
     fs::remove_file(template.join("cmd/main"))?;
-    let missing = run(&digest)?;
+    let missing = run(&digest, "")?;
     assert!(!missing.status.success());
     assert!(
         String::from_utf8_lossy(&missing.stderr).contains("fnpack did not produce ferrumgate.fpk")
