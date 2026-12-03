@@ -248,7 +248,7 @@ async fn audit_anchor_ignores_new_matching_appends_and_rejects_eviction() -> Res
     assert_eq!(anchor_parameter["required"], false);
     assert!(operation["responses"]["409"].is_object());
     let server = Server::start(router.router).await?;
-    let filters = "/api/audit?category=change&method=POST&statusClass=5xx&limit=2&q=anchored-operator&to=2026-12-02T00%3A00%3A01Z";
+    let filters = "/api/audit?category=change&method=POST&statusClass=5xx&module=fixture&limit=2&q=anchored-operator&to=2026-12-02T00%3A00%3A01Z";
     let (status, _, latest) = server
         .call(
             "GET",
@@ -323,6 +323,7 @@ async fn audit_anchor_ignores_new_matching_appends_and_rejects_eviction() -> Res
             "{}&anchor={anchor}",
             filters.replace("q=anchored-operator", "q=anchored")
         ),
+        format!("{}&anchor={anchor}", filters.replace("&module=fixture", "")),
     ] {
         assert_eq!(
             server
@@ -373,7 +374,12 @@ async fn audit_offsets_cross_rotated_files_after_all_filters() -> Result<()> {
         } else {
             Category::Change
         },
-        module: "fixture".into(),
+        module: if matches!(sequence, 1 | 3 | 7) {
+            "fixture"
+        } else {
+            "another"
+        }
+        .into(),
         method: ["GET", "GET", "PUT", "GET", "GET", "PUT", "FOO", "GET"][usize::from(sequence)]
             .into(),
         path: format!("/api/fixture/{sequence:02}"),
@@ -441,6 +447,16 @@ async fn audit_offsets_cross_rotated_files_after_all_filters() -> Result<()> {
             "unknown"
         ])
     );
+    let module = document["paths"]["/api/audit"]["get"]["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|parameter| parameter["name"] == "module")
+        .context("OpenAPI audit module parameter")?;
+    assert_eq!(module["in"], "query");
+    assert_eq!(module["required"], false);
+    assert_eq!(module["schema"]["type"], "string");
+    assert_eq!(module["schema"]["maxLength"], 64);
     let server = Server::start(router.router).await?;
     let filters = "/api/audit?category=change&q=PAGE-sample&from=2026-12-02T00%3A00%3A01Z&to=2026-12-02T00%3A00%3A07Z&limit=2";
     let auth = [("cookie", admin_cookie.as_str())];
@@ -516,6 +532,15 @@ async fn audit_offsets_cross_rotated_files_after_all_filters() -> Result<()> {
         ("&method=GET&statusClass=5xx&offset=1", 2, &["page-03"][..]),
         ("&method=PUT&statusClass=5xx", 1, &["page-02"][..]),
         ("&method=POST", 0, &[][..]),
+        ("&module=fixture", 3, &["page-07", "page-03"][..]),
+        ("&module=fixture&offset=2", 3, &["page-01"][..]),
+        (
+            "&module=fixture&method=GET&statusClass=5xx&offset=1",
+            2,
+            &["page-03"][..],
+        ),
+        ("&module=another&statusClass=5xx", 1, &["page-02"][..]),
+        ("&module=openapi.json", 0, &[][..]),
     ] {
         let (status, _, page) = server
             .call("GET", &format!("{filters}{suffix}"), &auth, Body::empty())
@@ -536,6 +561,30 @@ async fn audit_offsets_cross_rotated_files_after_all_filters() -> Result<()> {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(page["total"], 1);
     assert_eq!(page["entries"][0]["detail"], "page-06");
+    let too_long = "a".repeat(65);
+    for invalid in [
+        "",
+        "Fixture",
+        "fixture%20",
+        "a%2Fb",
+        "%E4%B8%AD",
+        "fixture&module=another",
+        &too_long,
+    ] {
+        assert_eq!(
+            server
+                .call(
+                    "GET",
+                    &format!("/api/audit?module={invalid}"),
+                    &auth,
+                    Body::empty(),
+                )
+                .await?
+                .0,
+            StatusCode::BAD_REQUEST,
+            "{invalid}"
+        );
+    }
     for invalid in ["get", "", "FOO", "GET&method=POST"] {
         assert_eq!(
             server

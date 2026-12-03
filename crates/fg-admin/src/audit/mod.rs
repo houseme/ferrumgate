@@ -57,6 +57,7 @@ const QUEUE_CAPACITY: usize = 1024;
 const CHAIN: [&str; KEEP + 1] = ["audit.log", "audit.log.1", "audit.log.2", "audit.log.3"];
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1000;
+const MAX_MODULE_BYTES: usize = 64;
 const INVALID: ApiError = ApiError::new(StatusCode::BAD_REQUEST, "invalid audit query");
 const BUSY: ApiError = ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "audit queries are busy");
 const FAILED: ApiError = ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "audit query failed");
@@ -178,6 +179,13 @@ pub struct Query {
 pub struct Page {
     pub entries: Vec<Entry>,
     pub total: usize,
+}
+
+#[derive(Default)]
+struct AuditSelectors {
+    status_class: Option<StatusClass>,
+    method: Option<AuditMethod>,
+    module: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -342,7 +350,7 @@ impl AuditLog {
     /// Call from a blocking context.
     pub fn search(&self, query: &Query) -> Result<Page> {
         let page = self
-            .search_at(query, 0, None, None, None, || false)?
+            .search_at(query, 0, AuditSelectors::default(), None, || false)?
             .context("missing unanchored audit results")?;
         Ok(Page {
             entries: page.entries,
@@ -354,8 +362,7 @@ impl AuditLog {
         &self,
         query: &Query,
         offset: usize,
-        status_class: Option<StatusClass>,
-        method: Option<AuditMethod>,
+        selectors: AuditSelectors,
         anchor: Option<AnchorQuery>,
         cancelled: impl Fn() -> bool,
     ) -> Result<Option<AuditPage>> {
@@ -378,11 +385,17 @@ impl AuditLog {
                 text.as_deref(),
                 query.from.map(OffsetDateTime::unix_timestamp_nanos),
                 query.to.map(OffsetDateTime::unix_timestamp_nanos),
-                status_class,
-                method,
+                selectors.status_class,
+                selectors.method,
             );
             rows.update(serde_json::to_vec(&filters)?);
             rows.update(b"\n");
+            // Keep existing unfiltered anchors valid while binding any module filter.
+            if let Some(module) = &selectors.module {
+                rows.update(b"module:");
+                rows.update(module.as_bytes());
+                rows.update(b"\n");
+            }
             Some(rows)
         } else {
             None
@@ -410,8 +423,16 @@ impl AuditLog {
                 let Ok(entry) = serde_json::from_slice::<Entry>(line) else {
                     continue;
                 };
-                if status_class.is_none_or(|class| StatusClass::of(entry.status) == class)
-                    && method.is_none_or(|method| AuditMethod::of(&entry.method) == method)
+                if selectors
+                    .status_class
+                    .is_none_or(|class| StatusClass::of(entry.status) == class)
+                    && selectors
+                        .method
+                        .is_none_or(|method| AuditMethod::of(&entry.method) == method)
+                    && selectors
+                        .module
+                        .as_deref()
+                        .is_none_or(|module| entry.module == module)
                     && matches(&entry, query, text.as_deref())
                 {
                     if let Some(rows) = &mut rows {
@@ -475,10 +496,20 @@ pub(crate) fn mount_query(router: ApiRouter, audit: Arc<AuditLog>) -> ApiRouter 
                 "Anchored audit results no longer match",
             ),
         move |query: Result<RawQuery<AuditQuery>, QueryRejection>| async move {
-            let RawQuery(request) = query.map_err(|_| INVALID)?;
+            let RawQuery(mut request) = query.map_err(|_| INVALID)?;
             let offset = request.offset;
-            let status_class = request.status_class;
-            let method = request.method;
+            let selectors = AuditSelectors {
+                status_class: request.status_class,
+                method: request.method,
+                module: request.module.take(),
+            };
+            if selectors
+                .module
+                .as_deref()
+                .is_some_and(|module| !valid_module(module))
+            {
+                return Err(INVALID);
+            }
             let anchor = AnchorQuery::parse(request.anchor.as_deref(), offset)?;
             let query = request.into_query()?;
             let permit = budget.clone().try_acquire_owned().map_err(|_| BUSY)?;
@@ -488,9 +519,7 @@ pub(crate) fn mount_query(router: ApiRouter, audit: Arc<AuditLog>) -> ApiRouter 
             let (worker, request) = oneshot::channel::<()>();
             let result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                audit.search_at(&query, offset, status_class, method, anchor, || {
-                    worker.is_closed()
-                })
+                audit.search_at(&query, offset, selectors, anchor, || worker.is_closed())
             })
             .await;
             drop(request);
@@ -517,10 +546,25 @@ struct AuditQuery {
     /// Exact HTTP method. Unknown includes absent and nonstandard methods.
     #[schemars(with = "AuditMethod")]
     method: Option<AuditMethod>,
+    /// Exact management API module, using its first path segment.
+    #[schemars(
+        with = "String",
+        length(min = 1, max = "MAX_MODULE_BYTES"),
+        regex(pattern = "^[a-z0-9][a-z0-9._-]*$")
+    )]
+    module: Option<String>,
     /// Number of matching newest-first entries to skip, defaulting to zero.
     offset: usize,
     /// Use "latest" at offset zero, then reuse the returned anchor with the same filters.
     anchor: Option<String>,
+}
+
+fn valid_module(module: &str) -> bool {
+    let canonical = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let mut bytes = module.bytes();
+    module.len() <= MAX_MODULE_BYTES
+        && bytes.next().is_some_and(canonical)
+        && bytes.all(|byte| canonical(byte) || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 impl AuditQuery {
@@ -794,7 +838,7 @@ mod tests {
         let request = Cell::new(Some(request));
         let checks = Cell::new(0);
         let error = audit
-            .search_at(&query(), 0, None, None, None, || {
+            .search_at(&query(), 0, AuditSelectors::default(), None, || {
                 checks.set(checks.get() + 1);
                 if checks.get() == 4 {
                     drop(request.take());

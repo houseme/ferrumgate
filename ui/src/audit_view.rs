@@ -13,6 +13,7 @@ use crate::{
 const AUDIT_PAGE_SIZE: usize = 15;
 const MAX_QUERY_CHARS: usize = 128;
 const MAX_EXPORT_ACTOR_BYTES: usize = 256;
+const MAX_MODULE_BYTES: usize = 64;
 const HTTP_METHODS: [&str; 9] = [
     "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT",
 ];
@@ -110,6 +111,8 @@ struct Entry {
     ip: String,
     category: Category,
     #[serde(default)]
+    module: String,
+    #[serde(default)]
     method: String,
     #[serde(default, deserialize_with = "decode_path")]
     path: String,
@@ -151,6 +154,7 @@ impl AuditPage {
                         UNKNOWN_METHOD => !HTTP_METHODS.contains(&row.method.as_str()),
                         selected => selected == row.method,
                     })
+                    && (filters.module.is_empty() || row.module == filters.module)
             })
     }
 
@@ -282,6 +286,7 @@ struct AuditFilters {
     category: Option<Category>,
     status_class: Option<StatusClass>,
     method: Option<&'static str>,
+    module: String,
     text: String,
     from: String,
     to: String,
@@ -301,6 +306,10 @@ impl AuditFilters {
         if let Some(method) = self.method {
             path.push_str("&method=");
             path.push_str(method);
+        }
+        if valid_module(&self.module) {
+            path.push_str("&module=");
+            path.push_str(&self.module);
         }
         let text = self.text.trim();
         if !text.is_empty() {
@@ -330,7 +339,11 @@ impl AuditFilters {
     }
 
     fn validation_notice(&self) -> Option<&'static str> {
-        if !valid_date(&self.from) || !valid_date(&self.to) {
+        if !self.module.is_empty() && !valid_module(&self.module) {
+            Some(
+                "模块名以小写字母或数字开头，最多 64 个字符，可包含小写字母、数字、点、下划线和连字符。",
+            )
+        } else if !valid_date(&self.from) || !valid_date(&self.to) {
             Some("请输入有效的 UTC 日期。")
         } else if !self.from.is_empty() && !self.to.is_empty() && self.from > self.to {
             Some("结束日期必须等于或晚于起始日期。")
@@ -342,6 +355,14 @@ impl AuditFilters {
             None
         }
     }
+}
+
+fn valid_module(module: &str) -> bool {
+    let canonical = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let mut bytes = module.bytes();
+    module.len() <= MAX_MODULE_BYTES
+        && bytes.next().is_some_and(canonical)
+        && bytes.all(|byte| canonical(byte) || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 fn push_query_value(path: &mut String, value: &str) {
@@ -552,6 +573,13 @@ pub fn AuditView() -> impl IntoView {
                         }).collect_view()}
                         <option value=UNKNOWN_METHOD>"未记录或非标准方法"</option>
                     </select>
+                    <label for="audit-module">"模块"</label>
+                    <input id="audit-module" type="text" maxlength=MAX_MODULE_BYTES placeholder="如 storage"
+                        disabled=busy
+                        on:input=move |event| {
+                            filters.update(|filters| filters.module = event_target_value(&event));
+                            validation.set(None);
+                        }/>
                     <label for="audit-from">"起始日期（UTC）"</label>
                     <input id="audit-from" type="date" min="0001-01-01" max="9999-12-31"
                         disabled=busy
@@ -626,6 +654,10 @@ fn audit_table(
         } else {
             method
         });
+    }
+    if valid_module(&snapshot.filters.module) {
+        summary.push_str(" · ");
+        summary.push_str(&snapshot.filters.module);
     }
     let offset = snapshot.offset;
     let outside = offset > 0 && offset >= result.total;
@@ -980,6 +1012,51 @@ mod tests {
         assert!(fits(503, StatusClass::ServerError));
         assert!(fits(0, StatusClass::Unknown));
         assert!(fits(600, StatusClass::Unknown));
+    }
+
+    #[test]
+    fn audit_module_filter_uses_canonical_names_and_checks_returned_rows() {
+        let mut filters = AuditFilters {
+            method: Some("POST"),
+            status_class: Some(StatusClass::ServerError),
+            module: "openapi.json".into(),
+            ..Default::default()
+        };
+        assert_eq!(filters.validation_notice(), None);
+        assert_eq!(
+            filters.path(15),
+            "api/audit?limit=15&offset=15&statusClass=5xx&method=POST&module=openapi.json"
+        );
+        let page = |module: Option<&str>| {
+            let mut entry = serde_json::json!({
+                "actor":"admin", "ip":"127.0.0.1", "category":"change",
+                "path":"/api/openapi.json", "method":"POST", "status":503
+            });
+            if let Some(module) = module {
+                entry["module"] = serde_json::json!(module);
+            }
+            serde_json::from_value::<AuditPage>(serde_json::json!({
+                "total":1, "entries":[entry]
+            }))
+            .unwrap()
+        };
+        assert!(page(Some("openapi.json")).fits(0, &filters));
+        assert!(!page(Some("openapi")).fits(0, &filters));
+        assert!(!page(None).fits(0, &filters));
+        for invalid in [
+            ".hidden",
+            "Storage",
+            "a/b",
+            "a&offset=1",
+            "中文",
+            &"a".repeat(65),
+        ] {
+            filters.module = invalid.into();
+            assert!(filters.validation_notice().is_some(), "{invalid}");
+            assert!(!filters.path(15).contains("&module="));
+        }
+        filters.module.clear();
+        assert!(page(None).fits(0, &filters));
     }
 
     #[test]
