@@ -10,7 +10,7 @@
 //! | Method | Path | Request | Response |
 //! |---|---|---|---|
 //! | GET | `/api/cron/tasks` | — | `[TaskView]` (normalized with `nextRun` and `history`) |
-//! | GET | `/api/cron/tasks/{key}/history` | `?limit=1..=20` (default 5), optional `outcome=cancelled|skipped|succeeded|failed` | `{total,history}` with newest matching retained run metadata first |
+//! | GET | `/api/cron/tasks/{key}/history` | `?limit=1..=20` (default 5), optional `outcome`: `cancelled`, `skipped`, `succeeded` or `failed` | `{total,history}` with newest matching retained run metadata first |
 //! | POST | `/api/cron/tasks` | `Task` | created `TaskView` |
 //! | POST | `/api/cron/tasks/{key}/copy` | `Task` | created `TaskView` (fresh key, inserted after the source) |
 //! | PUT | `/api/cron/tasks/{key}` | `Task` | replaced `TaskView` |
