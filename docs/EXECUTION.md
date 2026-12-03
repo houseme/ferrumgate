@@ -6126,3 +6126,24 @@ Chrome 的 WebDAV 回环显式保存同一子文件的两个范围，文件名�
 Chrome 的固定来源日志回环用 26 条匹配记录验证了 25 条首页和 1 条末页。两次 GET 均返回 200，分页头由 `true` 变为 `false`，末页收回了继续读取入口。
 
 macOS arm64、Rust stable 1.100.1 的锁定离线全量通过 3,390 项，38 项默认忽略，新增 OpenWrt 打包回归已另外执行。20 项 Pebble 回环、工作区全目标严格 Clippy、格式、Actionlint 和差异检查通过。cargo-deny 与 cargo-audit 均通过。
+
+### 2026-12-04 第二十四轮并行模块实现与验收
+
+本轮从远程 `main` 的 `0050242` 推进。第二十三轮 GitHub CI 已全部通过，包括 Linux 严格 Rustdoc、Windows、管理台、供应链和构建变体。[第二十三轮最终 CI](https://github.com/houseme/ferrumgate/actions/runs/47129108327)
+
+- WP-08 与 WP-85 审计管理台可显式导出已应用条件的锚定结果，单次请求限 100 条。核对锚点、选中筛选、总数及条数后保存原有七个展示字段，支持取消和离开清理。13 项宿主测试及 Wasm 严格 Clippy 通过。
+- WP-09 与 WP-85 固定日志来源在当前页展示可核对的最早和最晚 UTC 时间。记录顺序、游标和筛选继续沿用现有语义，时间不完整时省略页级范围。12 项宿主及严格 Wasm 检查通过。
+- WP-34 与 WP-84 已启动的目录模式 TCP 中继通过现有受保护设置读取返回实际活跃连接数。管理台与 UDP 会话池同次读取，旧服务缺失与零各自呈现。4 项真实最小 CLI 及 7 项宿主测试通过，验证连接前、建立后及断开后的 0→1→0。
+- WP-42 与 WP-84 STUN 成功绑定时同时保存单调观测，读取可选 `lastBindingAgeMs`。管理台可与 UTC 历史时间并列查看，停用、停止或缺少匹配观测时省略。80 项组件、2 项本机真实 CLI 与 5 项宿主测试通过。
+- WP-46 与 WP-84 Cloudflare Tunnel 状态页按需读取已有本地清单，以固定模式汇总配置启用和停用数。报告的是已读取配置，运行证据由原状态视图提供。4 项宿主测试及严格 Wasm Clippy 通过。
+- WP-67 与 WP-84 管理台可显式合并下载当前已核对且大于 1 MiB、至多 8 MiB 的 WebDAV 文件。每段不超过 1 MiB，按序确认所选文件的同一版本，完整验证后保存一次。取消或离开中止当前请求。16 项定向宿主及严格 Wasm Clippy 通过。
+- WP-68 与 WP-84 待补推摘要增加 `unconfiguredCount`，仅显示未配置渠道的积压数量。已配置任务仍使用原 `total`，旧响应的缺失值与零分别呈现。100 项组件、3 项宿主及双端严格 Clippy 通过。
+- WP-70 与 WP-84 本地归档清单可携带不透明 `archiveRevision`，核验可提交 `expectedRevision` 并从打开的文件描述符复核。版本绑定文件名、设备、inode、大小、mtime 和 ctime。不同版本在哈希前返回 409，同大小及同修改时间的替换也有回归覆盖。45 项组件、2 项真实最小 CLI 与 34 项宿主测试通过。
+- WP-92 与 WP-91 fnOS 打包器在发布前有界读取 FPK 的两层 gzip tar，核对清单、规范路径、暂存文件 SHA-256 及关键可执行权限。存在 fnpack 兼容 MD5 字段时，核对压缩态 `app.tgz`。校验失败保留已有包。144 项 xtask 测试、严格 Clippy 及 Rustdoc 通过，公开 fnpack 产物用于只读格式比对，实际打包 CLI 由固定生成器夹具验证。[公开生产方的格式说明](https://github.com/TencentCloud/Octop/blob/main/fnos/README.md#本地构建-fpk无需-docker)
+- WP-95 Windows `service status --json` 仅在启动、停止、暂停或继续的过渡状态可返回 `checkpoint` 和 `waitHintMs`。两者为有界 `u32`，零值保留。45 项服务、6 项本机真实最小 CLI、Windows GNU/MSVC 目标及严格 Clippy 通过。原生过渡投影采用固定夹具。[Win32 状态契约](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-service_status_process)
+
+最终组合管理台重新编译，445 项宿主测试及 Wasm 严格 Clippy 通过。15 项管理 API 契约通过，包括实际 TCP 活跃连接响应头及本地归档版本前置字段。工作区按 CI 的私有项文档选项运行严格 Rustdoc 并通过。
+
+Chrome 通过两次顺序请求合并保存 1,048,583 字节的 WebDAV 文件，与 HTTPS 夹具逐字节匹配。第二次尝试中途变更强 ETag 后，下一段返回 409，上游 GET 与浏览器保存次数均保持在变更前的数量。审计回环在第 2 页局部筛选至一条后插入同时间戳记录，显式导出只增加一次同锚点的 `limit=100` GET，JSON 包含原锚点内预期的 100 条记录和七个展示字段。
+
+macOS arm64、Rust stable 1.100.1 的锁定离线全量通过 3,394 项，38 项默认忽略。20 项 Pebble 回环、全目标严格 Clippy、格式、Actionlint 和差异检查通过。cargo-deny 及 cargo-audit 均通过。

@@ -137,6 +137,11 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         forwarding["responses"]["200"]["headers"]["x-ferrumgate-udp-session-usage"]["schema"]["type"],
         "string"
     );
+    assert_eq!(
+        forwarding["responses"]["200"]["headers"]["x-ferrumgate-tcp-active-connections"]["schema"]
+            ["type"],
+        "string"
+    );
     let artifact = &spec["paths"]["/api/system/upgrade/artifact/verify"]["post"];
     assert_eq!(artifact["x-upload-max-bytes"], 128 * 1024 * 1024);
     assert_eq!(
@@ -1045,6 +1050,11 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             assert!(
                 verify_archive["requestBody"]["content"]["application/json"]["schema"]["properties"]
                     ["expectedBytes"]
+                    .is_object()
+            );
+            assert!(
+                verify_archive["requestBody"]["content"]["application/json"]["schema"]["properties"]
+                    ["expectedRevision"]
                     .is_object()
             );
             let receipt = &verify_archive["responses"]["200"]["content"]["application/json"]["schema"]
