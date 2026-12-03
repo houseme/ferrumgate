@@ -38,6 +38,7 @@ mod two_factor_view;
 mod update_state_view;
 mod web_view;
 mod webauthn;
+mod webterminal_view;
 mod wol_view;
 
 use leptos::{html, prelude::*};
@@ -91,6 +92,7 @@ enum Route {
     Mounts,
     Cron,
     Notify,
+    WebTerminal,
     Wol,
     Stun,
     Mesh,
@@ -104,7 +106,7 @@ enum Route {
 }
 
 impl Route {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 24] = [
         Self::Overview,
         Self::Ddns,
         Self::Web,
@@ -118,6 +120,7 @@ impl Route {
         Self::Mounts,
         Self::Cron,
         Self::Notify,
+        Self::WebTerminal,
         Self::Wol,
         Self::Stun,
         Self::Mesh,
@@ -145,6 +148,7 @@ impl Route {
             Self::Mounts => "#/mounts",
             Self::Cron => "#/cron",
             Self::Notify => "#/notify",
+            Self::WebTerminal => "#/webterminal",
             Self::Wol => "#/wol",
             Self::Stun => "#/stun",
             Self::Mesh => "#/mesh",
@@ -173,6 +177,7 @@ impl Route {
             Self::Mounts => ("存储挂载", "Storage mounts"),
             Self::Cron => ("计划任务", "Scheduled tasks"),
             Self::Notify => ("通知历史", "Notification history"),
+            Self::WebTerminal => ("Web 终端配置", "Web Terminal configuration"),
             Self::Wol => ("网络唤醒", "Wake on LAN"),
             Self::Stun => ("STUN 状态", "STUN status"),
             Self::Mesh => ("组网状态", "Mesh status"),
@@ -644,6 +649,7 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::Mounts => view! { <mounts_view::MountsView administrator/> }.into_any(),
             Route::Cron => view! { <cron_view::CronView administrator/> }.into_any(),
             Route::Notify => view! { <notify_view::NotifyView administrator/> }.into_any(),
+            Route::WebTerminal => view! { <webterminal_view::WebTerminalView/> }.into_any(),
             Route::Wol => view! { <wol_view::WolView administrator/> }.into_any(),
             Route::Stun => view! { <stun_view::StunView/> }.into_any(),
             Route::Mesh => view! { <mesh_view::MeshView administrator/> }.into_any(),
