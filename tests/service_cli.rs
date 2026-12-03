@@ -94,11 +94,17 @@ fn service_cli_json_status_is_available_on_supported_service_managers() -> anyho
             assert!(result.status.success(), "{result:?}");
             assert!(result.stderr.is_empty(), "{result:?}");
             let status: serde_json::Value = serde_json::from_slice(&result.stdout)?;
-            assert!(
-                status == serde_json::json!({"state": "loaded"})
-                    || status == serde_json::json!({"state": "inactive"}),
-                "{status}"
-            );
+            match status["state"].as_str() {
+                Some("loaded") => {
+                    let run_state = status["runState"].as_str().unwrap_or_default();
+                    assert!(matches!(run_state, "running" | "stopped" | "unknown"));
+                    assert_eq!(
+                        status,
+                        serde_json::json!({"state": "loaded", "runState": run_state})
+                    );
+                }
+                _ => assert_eq!(status, serde_json::json!({"state": "inactive"})),
+            }
         }
     } else if platform == Platform::Windows {
         let result = Command::new(executable)

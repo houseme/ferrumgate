@@ -210,28 +210,65 @@ fn systemd_json_rejects_unbounded_or_malformed_data_and_hides_manager_errors() {
 #[test]
 fn launchd_json_reports_load_state_for_fixed_targets_without_root() -> Result<()> {
     let cases = [
-        (None, "system", "loaded"),
-        (Some(501), "gui/501", "inactive"),
-        (None, "system", "inactive"),
+        (None, "system", r#"{"state":"loaded","runState":"running"}"#),
+        (
+            Some(501),
+            "gui/501",
+            r#"{"state":"loaded","runState":"stopped"}"#,
+        ),
+        (Some(501), "gui/501", r#"{"state":"inactive"}"#),
+        (None, "system", r#"{"state":"inactive"}"#),
     ];
     let mut runner = Runner::new(
         launchd::LAUNCHCTL,
         [
-            CommandOutput::ok("state = running\npid = 321\nenvironment = { SECRET = fixture }"),
+            CommandOutput::ok(format!(
+                "system/{LABEL} = {{\n\tactive count = 1\n\tstate = running\n\tpid = 321\n\tenvironment = {{\n\t\tSECRET => fixture\n\t\tstate = not running\n\t}}\n}}\n"
+            )),
+            CommandOutput::ok(format!("gui/501/{LABEL} = {{\n\tstate = not running\n}}\n")),
             CommandOutput::err(112, "fixture-private"),
             CommandOutput::err(113, "fixture-private"),
         ],
     );
     runner.root = false;
-    for (uid, _, state) in cases {
+    for (uid, _, expected) in cases {
         let mut out = Vec::new();
         launchd::status_json(&runner, uid, &mut out)?;
-        assert_eq!(out, format!("{{\"state\":\"{state}\"}}\n").as_bytes());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out)?,
+            serde_json::from_str::<serde_json::Value>(expected)?,
+        );
     }
     assert_eq!(
         runner.calls.into_inner(),
         cases.map(|(_, domain, _)| vec!["print".to_owned(), format!("{domain}/{LABEL}")])
     );
+    Ok(())
+}
+
+#[test]
+fn launchd_json_reports_unknown_for_unrecognized_process_evidence() -> Result<()> {
+    let target = format!("system/{LABEL}");
+    let cases = [
+        format!("{target} = {{\n\testado = running\n}}\n"),
+        format!("{target} = {{\n\tstate = démarrage\n}}\n"),
+        format!("{target} = {{\n\tstate = spawn scheduled\n}}\n"),
+        format!("{target} = {{\n\tenvironment = {{\n\t\tstate = running\n\t}}\n}}\n"),
+        format!("{target} = {{\n\tstate = running\n\tstate = not running\n}}\n"),
+        format!("{target} = {{\n\tstate = running\n"),
+        format!("{target} = {{\nstate = running\n}}\n"),
+        "system/other-service = {\n\tstate = running\n}\n".to_owned(),
+    ];
+    let count = cases.len();
+    let runner = Runner::new(launchd::LAUNCHCTL, cases.map(CommandOutput::ok));
+    for _ in 0..count {
+        let mut out = Vec::new();
+        launchd::status_json(&runner, None, &mut out)?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out)?,
+            serde_json::json!({"state": "loaded", "runState": "unknown"}),
+        );
+    }
     Ok(())
 }
 

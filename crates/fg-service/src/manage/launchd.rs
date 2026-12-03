@@ -40,16 +40,48 @@ pub(crate) fn status_json(
         STATUS_MAX_BYTES,
         STATUS_DEADLINE,
     )?;
-    // launchctl documents print's text as unstable. Its exit status is
-    // sufficient to determine whether the fixed service target is loaded.
+    // Registration comes from the exit status. Treat print's unstable text
+    // as optional runtime evidence for the fixed target only.
     let state = match output.status_code {
-        0 => "loaded",
-        NO_SERVICE => "inactive",
-        NO_DOMAIN if user_uid.is_some() => "inactive",
+        0 => serde_json::json!({
+            "state": "loaded",
+            "runState": service_run_state(&output.stdout, &target),
+        }),
+        NO_SERVICE => serde_json::json!({ "state": "inactive" }),
+        NO_DOMAIN if user_uid.is_some() => serde_json::json!({ "state": "inactive" }),
         code => anyhow::bail!("launchctl service status failed with exit status {code}"),
     };
-    writeln!(out, "{}", serde_json::json!({ "state": state }))?;
+    writeln!(out, "{state}")?;
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn service_run_state(stdout: &str, target: &str) -> &'static str {
+    let mut lines = stdout.lines();
+    if lines.next().and_then(|line| line.strip_suffix(" = {")) != Some(target)
+        || lines.next_back() != Some("}")
+    {
+        return "unknown";
+    }
+
+    let mut state = None;
+    for line in lines.filter(|line| !line.is_empty()) {
+        let Some(field) = line.strip_prefix('\t') else {
+            return "unknown";
+        };
+        // Exactly one tab identifies a direct field rather than a nested state.
+        if let Some(value) = field.strip_prefix("state = ")
+            && state.replace(value).is_some()
+        {
+            return "unknown";
+        }
+    }
+
+    match state {
+        Some("running") => "running",
+        Some("not running") => "stopped",
+        _ => "unknown",
+    }
 }
 
 pub(crate) fn user_plist() -> Option<PathBuf> {
