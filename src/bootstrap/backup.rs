@@ -111,10 +111,12 @@ fn default_keep_account() -> bool {
 
 #[cfg(unix)]
 #[derive(schemars::JsonSchema, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ArchiveVerification {
     /// Expected SHA-256 as 64 hexadecimal characters.
     sha256: String,
+    /// Size from the selected archive listing, checked before hashing.
+    expected_bytes: Option<u64>,
 }
 
 #[cfg(unix)]
@@ -385,7 +387,11 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                 RouteModels::default()
                     .request::<ArchiveVerification>()
                     .response::<ArchiveVerificationReceipt>()
-                    .response_header("cache-control", "Verification receipts are not stored"),
+                    .response_header("cache-control", "Verification receipts are not stored")
+                    .error_response(
+                        StatusCode::CONFLICT,
+                        "The archive changed or verification is busy",
+                    ),
                 move |axum::extract::Path(name): axum::extract::Path<String>,
                       ApiJson(body): ApiJson<ArchiveVerification>| async move {
                     let mut expected = [0; 32];
@@ -403,7 +409,7 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                         *byte = u8::from_str_radix(digits, 16).expect("validated hex byte");
                     }
                     verify
-                        .verify_local_archive(name, expected)
+                        .verify_local_archive(name, expected, body.expected_bytes)
                         .await
                         .map(|receipt| {
                             (
@@ -923,6 +929,7 @@ fn preflight_error(error: ManagerError) -> ApiError {
         ManagerError::BadRequest(_) => (StatusCode::BAD_REQUEST, "invalid backup archive request"),
         ManagerError::NotFound(_) => (StatusCode::NOT_FOUND, "backup not found"),
         ManagerError::Forbidden(_) => (StatusCode::FORBIDDEN, "backup not accessible"),
+        ManagerError::ArchiveSizeChanged => (StatusCode::CONFLICT, "backup archive size changed"),
         ManagerError::UploadTimedOut => (StatusCode::REQUEST_TIMEOUT, "backup upload timed out"),
         ManagerError::Restore(RestoreError::PayloadTooLarge { .. }) => (
             StatusCode::PAYLOAD_TOO_LARGE,

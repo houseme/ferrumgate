@@ -428,6 +428,9 @@ fn manager_error_response(err: ManagerError) -> Response {
         ManagerError::BadRequest(msg) => error_response(StatusCode::BAD_REQUEST, &msg),
         ManagerError::NotFound(msg) => error_response(StatusCode::NOT_FOUND, &msg),
         ManagerError::Conflict(msg) => error_response(StatusCode::CONFLICT, &msg),
+        ManagerError::ArchiveSizeChanged => {
+            error_response(StatusCode::CONFLICT, "backup archive size changed")
+        }
         ManagerError::Forbidden(msg) => error_response(StatusCode::FORBIDDEN, &msg),
         ManagerError::StorageUnavailable(msg) => {
             error_response(StatusCode::SERVICE_UNAVAILABLE, &msg)

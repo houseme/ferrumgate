@@ -72,6 +72,7 @@ pub enum ManagerError {
     BadRequest(String),
     NotFound(String),
     Conflict(String),
+    ArchiveSizeChanged,
     Forbidden(String),
     StorageUnavailable(String),
     Io(String),
@@ -93,6 +94,7 @@ impl fmt::Display for ManagerError {
             Self::BadRequest(msg) => write!(f, "{msg}"),
             Self::NotFound(msg) => write!(f, "{msg}"),
             Self::Conflict(msg) => write!(f, "{msg}"),
+            Self::ArchiveSizeChanged => f.write_str("backup archive size changed"),
             Self::Forbidden(msg) => write!(f, "{msg}"),
             Self::StorageUnavailable(msg) => write!(f, "{msg}"),
             Self::Io(msg) => write!(f, "{msg}"),
@@ -910,10 +912,11 @@ impl BackupManager {
         &self,
         name: String,
         digest: [u8; 32],
+        expected_bytes: Option<u64>,
     ) -> std::result::Result<ArchiveVerificationReceipt, ManagerError> {
         let (matches, bytes) = self
             .downloads
-            .verify_archive(name, digest, &self.cancel)
+            .verify_archive(name, digest, expected_bytes, &self.cancel)
             .await?;
         Ok(ArchiveVerificationReceipt {
             matches,

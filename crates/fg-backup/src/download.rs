@@ -83,7 +83,7 @@ impl LocalDownloads {
         let config_dir = self.config_dir.clone();
         let name = name.to_owned();
         let (file, before, permit) = tokio::task::spawn_blocking(move || {
-            let (file, before) = open_download_archive(&config_dir, &name)?;
+            let (file, before) = open_download_archive(&config_dir, &name, None)?;
             Ok::<_, ManagerError>((file, before, permit))
         })
         .await
@@ -110,6 +110,7 @@ impl LocalDownloads {
         &self,
         name: String,
         expected: [u8; 32],
+        expected_bytes: Option<u64>,
         cancel: &CancellationToken,
     ) -> Result<(bool, u64), ManagerError> {
         if parse_backup_timestamp(&name).is_none() {
@@ -124,7 +125,7 @@ impl LocalDownloads {
             if cancel.is_cancelled() {
                 return Err(verification_canceled());
             }
-            let (mut file, before) = open_download_archive(&config_dir, &name)?;
+            let (mut file, before) = open_download_archive(&config_dir, &name, expected_bytes)?;
             let mut hash = Sha256::new();
             let mut buffer = [0; ARCHIVE_READ_CHUNK];
             let mut remaining = before.size;
@@ -612,8 +613,12 @@ fn open_archive(config_dir: &File, name: &str) -> Result<(File, FileSnapshot), M
 fn open_download_archive(
     config_dir: &File,
     name: &str,
+    expected_bytes: Option<u64>,
 ) -> Result<(File, FileSnapshot), ManagerError> {
     let (file, before) = open_archive(config_dir, name)?;
+    if expected_bytes.is_some_and(|size| size != before.size) {
+        return Err(ManagerError::ArchiveSizeChanged);
+    }
     if before.size > limits::MAX_LOCAL_DOWNLOAD_BYTES {
         return Err(ManagerError::BadRequest(
             "backup exceeds download size limit".into(),
@@ -773,7 +778,7 @@ mod tests {
         ));
         assert!(matches!(
             downloads
-                .verify_archive(NAME.into(), [0; 32], &CancellationToken::new())
+                .verify_archive(NAME.into(), [0; 32], None, &CancellationToken::new())
                 .await,
             Err(ManagerError::Conflict(_))
         ));
@@ -844,15 +849,21 @@ mod tests {
         cancel.cancel();
         assert!(matches!(
             downloads
-                .verify_archive(NAME.into(), [0; 32], &cancel)
+                .verify_archive(NAME.into(), [0; 32], None, &cancel)
                 .await,
             Err(ManagerError::Conflict(_))
         ));
         assert!(matches!(
             downloads
-                .verify_archive(NAME.into(), [0; 32], &CancellationToken::new())
+                .verify_archive(NAME.into(), [0; 32], None, &CancellationToken::new())
                 .await,
             Err(ManagerError::BadRequest(_))
+        ));
+        assert!(matches!(
+            downloads
+                .verify_archive(NAME.into(), [0; 32], Some(0), &CancellationToken::new())
+                .await,
+            Err(ManagerError::ArchiveSizeChanged)
         ));
         Ok(())
     }

@@ -419,7 +419,31 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         assert_eq!(response.status, StatusCode::OK);
         assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
         check_receipt(&body, true)?;
-        let other = json!({"sha256": fg_backup::archive::sha256_hex(b"other archive")});
+        let selected = json!({"sha256": digest, "expectedBytes": bytes.len()});
+        let (response, body) = send_once(
+            address,
+            verify(&archive_path, None, Some(&admin_cookie), selected)?,
+        )
+        .await?;
+        assert_eq!(response.status, StatusCode::OK);
+        check_receipt(&body, true)?;
+
+        let stale = json!({"sha256": digest, "expectedBytes": bytes.len() + 1});
+        let (response, body) = send_once(
+            address,
+            verify(&archive_path, None, Some(&admin_cookie), stale)?,
+        )
+        .await?;
+        assert_eq!(response.status, StatusCode::CONFLICT);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"error": "backup archive size changed"})
+        );
+
+        let other = json!({
+            "sha256": fg_backup::archive::sha256_hex(b"other archive"),
+            "expectedBytes": bytes.len()
+        });
         let (response, body) = send_once(
             address,
             verify(&archive_path, None, Some(&admin_cookie), other)?,
@@ -432,6 +456,10 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             (json!({"sha256": "z".repeat(64)}), StatusCode::BAD_REQUEST),
             (
                 json!({"sha256": digest, "extra": true}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"sha256": digest, "expectedBytes": -1}),
                 StatusCode::BAD_REQUEST,
             ),
             (
@@ -939,6 +967,10 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         let verify = &doc["paths"]["/api/backup/local/{name}/verify"]["post"];
         assert_eq!(verify["x-token-allowed"], false);
         assert_eq!(verify["x-upload-max-bytes"], 1024);
+        assert!(verify["responses"]["409"].is_object());
+        let schema = &verify["requestBody"]["content"]["application/json"]["schema"];
+        assert_eq!(schema["required"], json!(["sha256"]));
+        assert!(schema["properties"]["expectedBytes"].is_object());
         let recheck = &doc["paths"]["/api/backup/local/{name}/preflight/recheck"]["post"];
         assert_eq!(recheck["x-token-allowed"], false);
         assert_eq!(recheck["x-upload-max-bytes"], 4096);

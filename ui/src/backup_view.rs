@@ -567,6 +567,7 @@ struct ArchivePreflight {
 struct ArchiveToVerify {
     name: String,
     path: String,
+    size: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -576,8 +577,10 @@ struct VerificationState {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct VerificationRequest {
     sha256: String,
+    expected_bytes: u64,
 }
 
 #[derive(Clone, Deserialize)]
@@ -587,6 +590,15 @@ struct VerificationResult {
     bytes: Option<u64>,
     #[serde(default, deserialize_with = "api::read_utc_timestamp")]
     checked_at: Option<String>,
+}
+
+impl VerificationResult {
+    fn validate_size(self, expected: u64) -> Result<Self, Error> {
+        if self.bytes.is_some_and(|bytes| bytes != expected) {
+            return Err(Error::BadResponse);
+        }
+        Ok(self)
+    }
 }
 
 fn safe_archive_name(name: &str) -> bool {
@@ -702,7 +714,7 @@ fn verification_notice(error: &Error) -> &'static str {
         Error::Http(400) => "核验参数无效。请检查归档名称和 SHA-256。",
         Error::Http(403) => "当前会话无权核验此归档，或归档无法读取。",
         Error::Http(404) => "归档不存在，或此实例未提供 SHA-256 核验。",
-        Error::Http(409) => "归档已变化或备份服务繁忙，请稍后重试。",
+        Error::Http(409) => "归档已变化或备份服务繁忙。请刷新归档列表后重新选择。",
         Error::Http(413) => "归档超过核验大小限制。",
         _ => read_notice(error),
     }
@@ -1005,7 +1017,7 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
             </section>
             {move || selection.with(|selection| selection.as_ref().map(preflight_panel))}
             {move || verification.archive.get().map(|archive| view! {
-                <VerificationPanel archive verification/>
+                <VerificationPanel archive verification refresh_archives=archives/>
             })}
         </section>
     }
@@ -1276,7 +1288,7 @@ fn archive_table(
             }).flatten();
             let verify_action = administrator.then(|| {
                 verification_path(&entry.name).map(|path| {
-                    let archive = ArchiveToVerify { name: entry.name.clone(), path };
+                    let archive = ArchiveToVerify { name: entry.name.clone(), path, size: entry.size };
                     let label = format!("核验 SHA-256 · {}", archive.name);
                     view! {
                         <button class="quiet" type="button" aria-label=label
@@ -1480,10 +1492,15 @@ fn retention_table(
 }
 
 #[component]
-fn VerificationPanel(archive: ArchiveToVerify, verification: VerificationState) -> impl IntoView {
+fn VerificationPanel(
+    archive: ArchiveToVerify,
+    verification: VerificationState,
+    refresh_archives: Action<(), ()>,
+) -> impl IntoView {
     let verifying = verification.running;
     let digest = NodeRef::<html::Input>::new();
     let result = RwSignal::new(None::<Result<VerificationResult, &'static str>>);
+    let needs_refresh = RwSignal::new(false);
     let active = StoredValue::new_local(None::<AbortController>);
     digest.on_load(|input| {
         let _ = input.focus();
@@ -1498,7 +1515,7 @@ fn VerificationPanel(archive: ArchiveToVerify, verification: VerificationState) 
 
     let submit = move |event: SubmitEvent| {
         event.prevent_default();
-        if verifying.get_untracked() {
+        if verifying.get_untracked() || needs_refresh.get_untracked() {
             return;
         }
         let Some(input) = digest.get_untracked() else {
@@ -1519,17 +1536,23 @@ fn VerificationPanel(archive: ArchiveToVerify, verification: VerificationState) 
             result.set(None);
         });
         let path = archive.path.clone();
+        let expected_bytes = archive.size;
         spawn_local(async move {
             let response = api::post_with_signal::<VerificationResult>(
                 &path,
-                &VerificationRequest { sha256 },
+                &VerificationRequest {
+                    sha256,
+                    expected_bytes,
+                },
                 signal.clone(),
             )
-            .await;
+            .await
+            .and_then(|receipt| receipt.validate_size(expected_bytes));
             if signal.aborted() || active.try_update_value(Option::take).flatten().is_none() {
                 return;
             }
             batch(|| {
+                let _ = needs_refresh.try_set(matches!(&response, Err(Error::Http(409))));
                 let _ = result.try_set(Some(response.map_err(|error| verification_notice(&error))));
                 let _ = verifying.try_set(false);
             });
@@ -1542,8 +1565,10 @@ fn VerificationPanel(archive: ArchiveToVerify, verification: VerificationState) 
                 <label for="backup-expected-sha256">"预期 SHA-256（64 个十六进制字符）"</label>
                 <input id="backup-expected-sha256" type="text" node_ref=digest required
                     pattern="[0-9A-Fa-f]{64}" autocomplete="off" spellcheck="false"
-                    readonly=move || verifying.get() on:input=move |_| result.set(None)/>
-                <button type="submit" class="quiet" disabled=move || verifying.get()>"开始核验"</button>
+                    readonly=move || verifying.get() || needs_refresh.get()
+                    on:input=move |_| result.set(None)/>
+                <button type="submit" class="quiet"
+                    disabled=move || verifying.get() || needs_refresh.get()>"开始核验"</button>
                 {move || verifying.get().then(|| view! {
                     <button type="button" class="quiet" on:click=move |_| batch(|| {
                         cancel();
@@ -1553,6 +1578,12 @@ fn VerificationPanel(archive: ArchiveToVerify, verification: VerificationState) 
                 <button type="button" class="quiet" on:click=move |_| {
                     verification.archive.set(None);
                 }>"关闭核验"</button>
+                {move || needs_refresh.get().then(|| view! {
+                    <button type="button" class="quiet" on:click=move |_| batch(|| {
+                        verification.archive.set(None);
+                        refresh_archives.dispatch(());
+                    })>"刷新归档列表"</button>
+                })}
             </form>
             {move || {
                 if verifying.get() {
@@ -2795,6 +2826,7 @@ mod tests {
         assert!(legacy.matches);
         assert_eq!(legacy.bytes, None);
         assert_eq!(legacy.checked_at, None);
+        assert!(legacy.validate_size(12).is_ok());
 
         let complete: VerificationResult = serde_json::from_str(
             r#"{"matches":false,"bytes":0,"checkedAt":"2026-12-03T04:05:06Z"}"#,
@@ -2803,6 +2835,20 @@ mod tests {
         assert!(!complete.matches);
         assert_eq!(complete.bytes, Some(0));
         assert_eq!(complete.checked_at.as_deref(), Some("2026-12-03T04:05:06Z"));
+        assert!(complete.clone().validate_size(0).is_ok());
+        assert!(matches!(
+            complete.validate_size(12),
+            Err(Error::BadResponse)
+        ));
+
+        assert_eq!(
+            serde_json::to_value(VerificationRequest {
+                sha256: "a".repeat(64),
+                expected_bytes: 12,
+            })
+            .unwrap(),
+            serde_json::json!({"sha256": "a".repeat(64), "expectedBytes": 12})
+        );
 
         let invalid: VerificationResult = serde_json::from_str(
             r#"{"matches":true,"bytes":12,"checkedAt":"2026-02-30T04:05:06Z"}"#,
