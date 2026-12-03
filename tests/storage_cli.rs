@@ -180,8 +180,12 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
     const RANGE_SHORT: u8 = 47;
     const RANGE_FULL: u8 = 48;
     const RANGE_HOLD: u8 = 49;
+    const RANGE_NEXT: u8 = 50;
+    const RANGE_CHANGED_REVISION: u8 = 51;
+    const RANGE_RESIZED: u8 = 52;
     const EXPECTED_TAG: &str = r#""fixture&v1""#;
     const EXPECTED_RANGE: &str = "bytes 1048578-1048581/2097152";
+    const FILE_REVISION: &str = "x-ferrumgate-file-revision";
     const CHECK: &str = "/api/storage/mounts/dav/webdav-check";
     const LIST: &str = "/api/storage/mounts/dav/webdav-list";
     const CHILD: &str = "/api/storage/mounts/dav/webdav-list-child";
@@ -230,7 +234,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                             };
                             let target = match mode {
                                 CHILD_READY..=CHILD_HOLD => "/dav/sub/",
-                                FILE_STAT..=FILE_STAT_HOLD | DOWNLOAD_ROOT | DOWNLOAD_LARGE_STAT..=RANGE_ROOT | RANGE_WEAK_TAG..=RANGE_HOLD => "/dav/report%20&%20notes.txt",
+                                FILE_STAT..=FILE_STAT_HOLD | DOWNLOAD_ROOT | DOWNLOAD_LARGE_STAT..=RANGE_ROOT | RANGE_WEAK_TAG..=RANGE_RESIZED => "/dav/report%20&%20notes.txt",
                                 CHILD_STAT..=CHILD_STAT_HOLD | DOWNLOAD_CHILD | RANGE_CHILD => "/dav/sub%20&%20docs/report%20&%20notes.txt",
                                 _ => "/dav/",
                             };
@@ -240,7 +244,12 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                 request.headers().get(header::ACCEPT_ENCODING).is_some_and(|value| value == "identity")
                                     && !request.headers().contains_key("depth")
                                     && if expects_range {
-                                        request.headers().get(header::RANGE).is_some_and(|value| value == "bytes=1048578-1048581")
+                                        let expected = if mode == RANGE_NEXT {
+                                            "bytes=1048582-1048583"
+                                        } else {
+                                            "bytes=1048578-1048581"
+                                        };
+                                        request.headers().get(header::RANGE).is_some_and(|value| value == expected)
                                     } else {
                                         !request.headers().contains_key(header::RANGE)
                                     }
@@ -313,9 +322,11 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                                 .header(header::ETAG, EXPECTED_TAG);
                                             Bytes::from_static(b"trusted report body")
                                         }
-                                        RANGE_ROOT..=RANGE_SHORT => {
+                                        RANGE_ROOT..=RANGE_SHORT | RANGE_NEXT => {
                                             let content_range = if mode == RANGE_WRONG_TOTAL {
                                                 "bytes 1048578-1048581/2097153"
+                                            } else if mode == RANGE_NEXT {
+                                                "bytes 1048582-1048583/2097152"
                                             } else {
                                                 EXPECTED_RANGE
                                             };
@@ -334,6 +345,8 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                             if mode == RANGE_SHORT {
                                                 answer = answer.header(header::TRANSFER_ENCODING, "chunked");
                                                 Bytes::from_static(b"ran")
+                                            } else if mode == RANGE_NEXT {
+                                                Bytes::from_static(b"e!")
                                             } else {
                                                 Bytes::from_static(b"rang")
                                             }
@@ -426,16 +439,22 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                         };
                                         format!(r#"<D:multistatus xmlns:D="DAV:">{file}</D:multistatus>"#)
                                     }
-                                    RANGE_ROOT..=RANGE_HOLD => {
+                                    RANGE_ROOT..=RANGE_RESIZED => {
                                         let size = if mode == RANGE_NO_SIZE {
                                             ""
+                                        } else if mode == RANGE_RESIZED {
+                                            "<D:getcontentlength>2097153</D:getcontentlength>"
                                         } else {
                                             "<D:getcontentlength>2097152</D:getcontentlength>"
                                         };
-                                        let tag = if mode == RANGE_WEAK_TAG { "W/" } else { "" };
+                                        let tag = match mode {
+                                            RANGE_WEAK_TAG => "W/&quot;fixture&amp;v1&quot;",
+                                            RANGE_CHANGED_REVISION => "&quot;fixture&amp;v2&quot;",
+                                            _ => "&quot;fixture&amp;v1&quot;",
+                                        };
                                         let file = FILE_XML
                                             .replace("<D:getcontentlength>19</D:getcontentlength>", size)
-                                            .replace("</D:prop>", &format!("<D:getetag>{tag}&quot;fixture&amp;v1&quot;</D:getetag></D:prop>"));
+                                            .replace("</D:prop>", &format!("<D:getetag>{tag}</D:getetag></D:prop>"));
                                         let file = if mode == RANGE_CHILD {
                                             file.replace("/dav/report", "/dav/sub%20%26%20docs/report")
                                         } else {
@@ -1011,6 +1030,8 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
         r#"{"name":"report.txt","offset":18446744073709551615,"length":1}"#,
         r#"{"name":"report.txt","parent":"sub/other","offset":0,"length":4}"#,
         r#"{"name":"report.txt","offset":0,"length":4,"url":"https://other.example.test/"}"#,
+        r#"{"name":"report & notes.txt","offset":0,"length":4,"expectedRevision":"bad"}"#,
+        r#"{"name":"report & notes.txt","offset":0,"length":4,"expectedRevision":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#,
     ] {
         assert_eq!(child(RANGE, body).await?.0, StatusCode::BAD_REQUEST);
     }
@@ -1043,6 +1064,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
     );
     assert!(traffic.try_recv().is_err());
 
+    let mut root_revision = None;
     for (file, success) in [(ROOT_RANGE, RANGE_ROOT), (CHILD_RANGE, RANGE_CHILD)] {
         mode.store(success, Ordering::Relaxed);
         let (status, headers, body) = child(RANGE, file).await?;
@@ -1057,10 +1079,72 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
         );
         assert!(!headers.contains_key(header::ETAG));
         assert!(!headers.contains_key(header::CONTENT_RANGE));
+        let revision = headers[FILE_REVISION].to_str()?;
+        assert_eq!(headers.get_all(FILE_REVISION).iter().count(), 1);
+        assert_eq!(revision.len(), 64);
+        assert!(
+            revision
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        );
+        if success == RANGE_ROOT {
+            root_revision = Some(revision.to_owned());
+        } else {
+            assert_ne!(Some(revision), root_revision.as_deref());
+        }
         assert_eq!(body, "rang");
         assert_eq!(traffic.try_recv()?, (success, true));
         assert_eq!(traffic.try_recv()?, (success, true));
         assert!(traffic.try_recv().is_err());
+    }
+
+    let revision = root_revision.context("root range revision")?;
+    let revision_body = |file: &str| -> Result<String> {
+        let mut request: Value = serde_json::from_str(file)?;
+        request["expectedRevision"] = json!(revision);
+        Ok(request.to_string())
+    };
+    let next_body = json!({
+        "name": "report & notes.txt",
+        "offset": 1048582,
+        "length": 2,
+        "expectedRevision": revision,
+    })
+    .to_string();
+    mode.store(RANGE_NEXT, Ordering::Relaxed);
+    let (status, headers, body) = child(RANGE, &next_body).await?;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(headers[FILE_REVISION], revision.as_str());
+    assert_eq!(
+        headers["x-ferrumgate-file-range"],
+        "bytes 1048582-1048583/2097152"
+    );
+    assert_eq!(body, "e!");
+    assert_eq!(traffic.try_recv()?, (RANGE_NEXT, true));
+    assert_eq!(traffic.try_recv()?, (RANGE_NEXT, true));
+    assert!(traffic.try_recv().is_err());
+
+    let root_with_revision = revision_body(ROOT_RANGE)?;
+    let child_with_revision = revision_body(CHILD_RANGE)?;
+    for (request_body, changed) in [
+        (&root_with_revision, RANGE_CHANGED_REVISION),
+        (&root_with_revision, RANGE_RESIZED),
+        (&child_with_revision, RANGE_CHILD),
+    ] {
+        mode.store(changed, Ordering::Relaxed);
+        let (status, headers, body) = child(RANGE, request_body).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"error": "WebDAV file revision changed"})
+        );
+        assert!(!headers.contains_key(FILE_REVISION));
+        assert!(!headers.contains_key(header::CONTENT_DISPOSITION));
+        assert_eq!(traffic.try_recv()?, (changed, true));
+        assert!(
+            traffic.try_recv().is_err(),
+            "conflicts must not fetch the body"
+        );
     }
 
     mode.store(RANGE_ROOT, Ordering::Relaxed);
@@ -1088,6 +1172,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
         assert_eq!(status, expected, "{failure}: {body:?}");
         assert!(!headers.contains_key(header::CONTENT_DISPOSITION));
         assert!(!headers.contains_key("x-ferrumgate-file-range"));
+        assert!(!headers.contains_key(FILE_REVISION));
         for _ in 0..requests {
             assert_eq!(traffic.try_recv()?, (failure, true));
         }

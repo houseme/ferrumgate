@@ -22,6 +22,7 @@ use hyper::{
     },
 };
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
+use sha2::{Digest, Sha256};
 use time::{
     OffsetDateTime, UtcOffset,
     format_description::well_known::{Rfc2822, Rfc3339},
@@ -90,6 +91,12 @@ pub(crate) struct ManagedDavFile {
     size: Option<u64>,
     /// Last-modified timestamp reported by the server, in UTC RFC 3339.
     modified: Option<String>,
+}
+
+pub(crate) struct ManagedDavRange {
+    pub bytes: Vec<u8>,
+    pub content_range: String,
+    pub revision: String,
 }
 
 enum ManagedDavTarget<'a> {
@@ -166,7 +173,8 @@ pub(crate) async fn download_managed_range(
     parent: Option<&str>,
     name: &str,
     range: &Range<u64>,
-) -> Result<(Vec<u8>, String), FsError> {
+    expected_revision: Option<&str>,
+) -> Result<ManagedDavRange, FsError> {
     let (client, target) = managed_endpoint(mount, ManagedDavTarget::File { parent, name })?;
     let xml = managed_propfind(&client, mount, &target, "0", MANAGED_FILE_DOWNLOAD_BODY).await?;
     let (metadata, validator) = parse_managed_file(&xml, &target, name, true)?;
@@ -175,6 +183,10 @@ pub(crate) async fn download_managed_range(
             "WebDAV range reads require a known file size and a strong ETag".into(),
         ));
     };
+    let revision = managed_range_revision(mount, &target, &validator, total_size);
+    if expected_revision.is_some_and(|expected| expected != revision) {
+        return Err(FsError::SourceChanged);
+    }
     if range.is_empty() || range.end > total_size {
         return Err(FsError::RangeNotSatisfiable { total_size });
     }
@@ -198,7 +210,38 @@ pub(crate) async fn download_managed_range(
         Some(&content_range),
     )
     .await?;
-    Ok((bytes, content_range))
+    Ok(ManagedDavRange {
+        bytes,
+        content_range,
+        revision,
+    })
+}
+
+fn managed_range_revision(
+    mount: &Mount,
+    target: &Url,
+    validator: &HeaderValue,
+    total_size: u64,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut hasher = Sha256::new_with_prefix(b"ferrumgate.webdav.range.revision.v1\0");
+    // Keep the identity and validator unambiguous without exposing their values.
+    for field in [
+        mount.key.as_bytes(),
+        target.as_str().as_bytes(),
+        mount.username.as_bytes(),
+        validator.as_bytes(),
+    ] {
+        hasher.update((field.len() as u64).to_be_bytes());
+        hasher.update(field);
+    }
+    hasher.update(total_size.to_be_bytes());
+    let mut revision = String::with_capacity(64);
+    for byte in hasher.finalize() {
+        write!(revision, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    revision
 }
 
 async fn read_managed_download(

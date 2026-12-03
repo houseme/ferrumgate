@@ -98,7 +98,7 @@ pub enum FsError {
     PathTraversal(String),
     /// Destination path already exists (e.g., `mkdir` or non-overwriting `rename`).
     AlreadyExists(String),
-    /// The source changed while a local copy was in progress.
+    /// The source changed before or during a guarded operation.
     SourceChanged,
     /// Expected a directory, found a regular file.
     NotADirectory(String),

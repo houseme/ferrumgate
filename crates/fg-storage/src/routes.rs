@@ -73,6 +73,7 @@ use crate::{
 };
 
 const WEBDAV_FILE_RANGE: &str = "x-ferrumgate-file-range";
+const WEBDAV_FILE_REVISION: &str = "x-ferrumgate-file-revision";
 
 /// The production surface includes confined local operations and fixed WebDAV root reads.
 pub(crate) fn mount_admin(
@@ -208,9 +209,11 @@ pub(crate) fn mount_admin(
             .request::<WebDavFileRange>()
             .binary_response()
             .response_header(WEBDAV_FILE_RANGE, "Verified byte bounds and complete file size")
+            .response_header(WEBDAV_FILE_REVISION, "Opaque SHA-256 revision of the verified file")
             .response_header("Content-Disposition", "Safe attachment filename with byte bounds")
             .response_header("Cache-Control", "Prevents caching the attachment")
             .error_response(StatusCode::PAYLOAD_TOO_LARGE, "Range exceeds 1 MiB")
+            .error_response(StatusCode::CONFLICT, "File no longer matches the supplied revision")
             .error_response(StatusCode::RANGE_NOT_SATISFIABLE, "Range extends beyond the file")
             .error_response(StatusCode::NOT_IMPLEMENTED, "Upstream size or strong ETag is unavailable"),
         move |path: Result<Path<String>, PathRejection>,
@@ -223,6 +226,14 @@ pub(crate) fn mount_admin(
             };
             if uri.query().is_some() || headers.contains_key(RANGE) || !file.valid_names() {
                 return bad_request("WebDAV range reads require valid names and a single range in JSON");
+            }
+            if range.expected_revision.as_ref().is_some_and(|revision| {
+                revision.len() != 64
+                    || !revision
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            }) {
+                return bad_request("invalid WebDAV file revision");
             }
             let Some(end) = range.offset.checked_add(range.length).filter(|_| range.length != 0) else {
                 return bad_request("invalid WebDAV byte range");
@@ -239,7 +250,7 @@ pub(crate) fn mount_admin(
                 remote_budget,
                 range_outbound,
                 path,
-                WebDavOperation::FileRange(file, range.offset..end),
+                WebDavOperation::FileRange(file, range.offset..end, range.expected_revision),
             )
             .await
         },
@@ -790,6 +801,10 @@ struct WebDavFileRange {
     /// Number of bytes to read. The entire range must fit within the file.
     #[schemars(range(min = 1, max = 1_048_576))]
     length: u64,
+    /// Optional previous revision from the same file's successful range response.
+    #[serde(rename = "expectedRevision")]
+    #[schemars(length(min = 64, max = 64), regex(pattern = "^[0-9a-f]{64}$"))]
+    expected_revision: Option<String>,
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -813,7 +828,7 @@ enum WebDavOperation {
     List(Option<String>),
     FileStat(WebDavFile),
     FileDownload(WebDavFile),
-    FileRange(WebDavFile, Range<u64>),
+    FileRange(WebDavFile, Range<u64>, Option<String>),
     FileSha256(WebDavFile),
 }
 
@@ -905,15 +920,25 @@ async fn managed_webdav(
                     download_managed_file(&mount, file.parent.as_deref(), &file.name).await?;
                 Ok(managed_webdav_attachment(bytes, &file.name, permit))
             }
-            WebDavOperation::FileRange(file, range) => {
-                let (bytes, verified_range) =
-                    download_managed_range(&mount, file.parent.as_deref(), &file.name, range)
-                        .await?;
+            WebDavOperation::FileRange(file, range, expected_revision) => {
+                let verified = download_managed_range(
+                    &mount,
+                    file.parent.as_deref(),
+                    &file.name,
+                    range,
+                    expected_revision.as_deref(),
+                )
+                .await?;
                 let filename = format!("{}.bytes-{}-{}", file.name, range.start, range.end - 1);
-                let mut response = managed_webdav_attachment(bytes, &filename, permit);
-                response.headers_mut().insert(
+                let mut response = managed_webdav_attachment(verified.bytes, &filename, permit);
+                let headers = response.headers_mut();
+                headers.insert(
                     WEBDAV_FILE_RANGE,
-                    HeaderValue::from_str(&verified_range).expect("valid numeric range"),
+                    HeaderValue::from_str(&verified.content_range).expect("valid numeric range"),
+                );
+                headers.insert(
+                    WEBDAV_FILE_REVISION,
+                    HeaderValue::from_str(&verified.revision).expect("valid hex revision"),
                 );
                 Ok(response)
             }
@@ -945,13 +970,16 @@ async fn managed_webdav(
         _ = policy.wait_for(|settings| settings.restrict_outbound) => restricted(),
         result = tokio::time::timeout(Duration::from_secs(5), request) => match result {
             Ok(Ok(response)) => response,
-            Ok(Err(FsError::TooLarge { .. })) if matches!(operation, WebDavOperation::FileDownload(_) | WebDavOperation::FileRange(_, _) | WebDavOperation::FileSha256(_)) => {
+            Ok(Err(FsError::TooLarge { .. })) if matches!(operation, WebDavOperation::FileDownload(_) | WebDavOperation::FileRange(..) | WebDavOperation::FileSha256(_)) => {
                 let message = match operation {
                     WebDavOperation::FileSha256(_) => "WebDAV file exceeds the 1 MiB checksum limit",
-                    WebDavOperation::FileRange(_, _) => "WebDAV range exceeds the 1 MiB limit",
+                    WebDavOperation::FileRange(..) => "WebDAV range exceeds the 1 MiB limit",
                     _ => "WebDAV file exceeds the 1 MiB download limit",
                 };
                 fg_admin::ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, message).into_response()
+            }
+            Ok(Err(FsError::SourceChanged)) if matches!(operation, WebDavOperation::FileRange(..)) => {
+                fg_admin::ApiError::new(StatusCode::CONFLICT, "WebDAV file revision changed").into_response()
             }
             Ok(Err(error)) => fs_error_response(error),
             Err(_) => {
@@ -961,7 +989,7 @@ async fn managed_webdav(
                     WebDavOperation::List(Some(_)) => "WebDAV child listing timed out",
                     WebDavOperation::FileStat(_) => "WebDAV file metadata timed out",
                     WebDavOperation::FileDownload(_) => "WebDAV file download timed out",
-                    WebDavOperation::FileRange(_, _) => "WebDAV range read timed out",
+                    WebDavOperation::FileRange(..) => "WebDAV range read timed out",
                     WebDavOperation::FileSha256(_) => "WebDAV file checksum timed out",
                 };
                 fg_admin::ApiError::new(StatusCode::GATEWAY_TIMEOUT, message).into_response()
