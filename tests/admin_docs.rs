@@ -106,6 +106,23 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         );
         assert!(markdown.contains(path));
     }
+    let audit = &spec["paths"]["/api/audit"]["get"];
+    assert!(audit["responses"]["409"].is_object());
+    let anchor = audit["parameters"]
+        .as_array()
+        .and_then(|parameters| {
+            parameters
+                .iter()
+                .find(|parameter| parameter["name"] == "anchor")
+        })
+        .context("missing audit paging anchor parameter")?;
+    assert_eq!(anchor["required"], false);
+    let forwarding = &spec["paths"]["/api/portforward/settings"]["get"];
+    assert_eq!(forwarding["x-required-scope"], "portforward:read");
+    assert_eq!(
+        forwarding["responses"]["200"]["headers"]["x-ferrumgate-udp-session-usage"]["schema"]["type"],
+        "string"
+    );
     let artifact = &spec["paths"]["/api/system/upgrade/artifact/verify"]["post"];
     assert_eq!(artifact["x-upload-max-bytes"], 128 * 1024 * 1024);
     assert_eq!(
@@ -325,6 +342,7 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         "/api/storage/mounts/{key}/webdav-list-child",
         "/api/storage/mounts/{key}/webdav-file-stat",
         "/api/storage/mounts/{key}/webdav-file-download",
+        "/api/storage/mounts/{key}/webdav-file-sha256",
     ] {
         let operation = &spec["paths"][path]["post"];
         assert!(markdown.contains(path));
@@ -343,6 +361,14 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         "binary"
     );
     assert!(file_download["responses"]["413"].is_object());
+    let file_hash = &spec["paths"]["/api/storage/mounts/{key}/webdav-file-sha256"]["post"];
+    assert_eq!(file_hash["x-stream"], false);
+    assert_eq!(
+        file_hash["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["sha256"]
+            ["type"],
+        "string"
+    );
+    assert!(file_hash["responses"]["413"].is_object());
     for path in [
         "/api/docker/security/container-start/{id}",
         "/api/docker/security/container-stop/{id}",
