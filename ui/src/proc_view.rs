@@ -114,6 +114,8 @@ struct Response {
     #[serde(default, deserialize_with = "api::read_utc_timestamp")]
     sampled_at: Option<String>,
     sample_age_ms: Option<u64>,
+    total_cpu: Option<f64>,
+    total_rss: Option<u64>,
 }
 
 struct Snapshot {
@@ -121,17 +123,22 @@ struct Snapshot {
     truncated: bool,
     sampled_at: Option<String>,
     sample_age_ms: Option<u64>,
+    total_cpu: Option<f64>,
+    total_rss: Option<u64>,
 }
 
 impl Snapshot {
     fn for_scope(response: Response, scope: &str) -> Result<Self, api::Error> {
-        if !scope.is_empty()
+        let invalid_cpu = response
+            .total_cpu
+            .is_some_and(|cpu| !cpu.is_finite() || cpu < 0.0);
+        let foreign_rows = !scope.is_empty()
             && response.processes.iter().any(|row| {
                 !row.module
                     .split_once(':')
                     .is_some_and(|(module, instance)| module == scope && !instance.is_empty())
-            })
-        {
+            });
+        if invalid_cpu || foreign_rows {
             return Err(api::Error::BadResponse);
         }
         Ok(Self::new(response))
@@ -156,6 +163,8 @@ impl Snapshot {
             truncated,
             sampled_at: response.sampled_at,
             sample_age_ms: response.sample_age_ms,
+            total_cpu: response.total_cpu,
+            total_rss: response.total_rss,
         }
     }
 }
@@ -287,6 +296,10 @@ fn format_history_rss(value: Option<f64>) -> String {
         .map_or_else(|| "暂无数据".to_owned(), |bytes| format!("{bytes:.0} 字节"))
 }
 
+fn format_rss(value: Option<u64>) -> String {
+    value.map_or_else(|| "暂无数据".to_owned(), |bytes| format!("{bytes} 字节"))
+}
+
 fn render_history(points: &[ProcessPoint], name: &str) -> AnyView {
     if points.is_empty() {
         return "暂无数据".into_any();
@@ -329,18 +342,14 @@ fn render_history(points: &[ProcessPoint], name: &str) -> AnyView {
 fn render_snapshot(snapshot: &Snapshot, scope: &str) -> impl IntoView + use<> {
     let sampled_at = snapshot.sampled_at.clone();
     let age = snapshot.sample_age_ms.map(format_sample_age);
-    let metadata = (sampled_at.is_some() || age.is_some()).then(|| {
-        view! {
-            <dl class="metrics">
-                {sampled_at.map(|stamp| view! {
-                    <div><dt>"快照采样时间（UTC）"</dt><dd>{render_time(stamp)}</dd></div>
-                })}
-                {age.map(|value| view! {
-                    <div><dt>"读取时距采样已过"</dt><dd>{value}</dd></div>
-                })}
-            </dl>
-        }
-    });
+    let total_cpu = format_metric(snapshot.total_cpu, "%");
+    let total_rss = format_rss(snapshot.total_rss);
+    let has_totals = snapshot.total_cpu.is_some() || snapshot.total_rss.is_some();
+    let total_scope = if scope.is_empty() {
+        "全部模块"
+    } else {
+        "所选模块"
+    };
     let empty = snapshot.processes.is_empty();
     let show_row_times = snapshot
         .processes
@@ -354,9 +363,7 @@ fn render_snapshot(snapshot: &Snapshot, scope: &str) -> impl IntoView + use<> {
             let module = row.module.clone();
             let name = row.name.clone();
             let cpu = format_metric(row.cpu, "%");
-            let rss = row
-                .rss
-                .map_or_else(|| "暂无数据".to_owned(), |bytes| format!("{bytes} 字节"));
+            let rss = format_rss(row.rss);
             let status = row.status();
             let sampled_at = row.sampled_at.clone();
             let history = show_history.then(|| render_history(&row.history, &name));
@@ -376,7 +383,19 @@ fn render_snapshot(snapshot: &Snapshot, scope: &str) -> impl IntoView + use<> {
         })
         .collect_view();
     view! {
-        {metadata}
+        <dl class="metrics">
+            {sampled_at.map(|stamp| view! {
+                <div><dt>"快照采样时间（UTC）"</dt><dd>{render_time(stamp)}</dd></div>
+            })}
+            {age.map(|value| view! {
+                <div><dt>"读取时距采样已过"</dt><dd>{value}</dd></div>
+            })}
+            <div><dt>{total_scope}" CPU 采样合计"</dt><dd>{total_cpu}</dd></div>
+            <div><dt>{total_scope}" 常驻内存（RSS）采样合计"</dt><dd>{total_rss}</dd></div>
+        </dl>
+        {has_totals.then(|| view! {
+            <p class="help">"合计按服务端快照计算，可能包含已离开登记的保留期采样。"</p>
+        })}
         {snapshot.truncated.then(|| view! {
             <p class="list-empty" role="status">
                 {format!("最多显示 {MAX_RENDERED_PROCESSES} 条进程记录。")}
@@ -468,6 +487,61 @@ mod tests {
         }
         let snapshot = Snapshot::for_scope(response(&["frp:client", "netbird:node"]), "").unwrap();
         assert_eq!(snapshot.processes.len(), 2);
+    }
+
+    #[test]
+    fn scoped_totals_cover_the_snapshot_when_visible_rows_are_truncated() {
+        let row = serde_json::json!({
+            "key":"frp:main", "name":"frpc", "gone":false, "cpu":2.0, "rss":2048
+        });
+        let count = MAX_RENDERED_PROCESSES + 1;
+        let response = serde_json::from_value(serde_json::json!({
+            "processes": vec![row; count],
+            "totalCpu": count as f64 * 2.0,
+            "totalRss": count as u64 * 2048
+        }))
+        .unwrap();
+        let snapshot = Snapshot::for_scope(response, "frp").unwrap();
+        assert!(snapshot.truncated);
+        assert_eq!(snapshot.processes.len(), MAX_RENDERED_PROCESSES);
+        assert_eq!(snapshot.total_cpu, Some(count as f64 * 2.0));
+        assert_eq!(snapshot.total_rss, Some(count as u64 * 2048));
+    }
+
+    #[test]
+    fn totals_distinguish_missing_readings_and_reject_invalid_values() {
+        let snapshot = |json| {
+            let response = serde_json::from_value::<Response>(json).unwrap();
+            Snapshot::for_scope(response, "").unwrap()
+        };
+        let legacy = snapshot(serde_json::json!({"processes":[]}));
+        assert_eq!((legacy.total_cpu, legacy.total_rss), (None, None));
+        let zero = snapshot(serde_json::json!({"processes": [], "totalCpu": 0, "totalRss": 0}));
+        assert_eq!(format_metric(zero.total_cpu, "%"), "0.00%");
+        assert_eq!(format_rss(zero.total_rss), "0 字节");
+        let partial =
+            snapshot(serde_json::json!({"processes": [], "totalCpu": null, "totalRss": 0}));
+        assert_eq!((partial.total_cpu, partial.total_rss), (None, Some(0)));
+        let negative_cpu = serde_json::from_value(serde_json::json!({
+            "processes": [], "totalCpu": -1.0
+        }))
+        .unwrap();
+        assert!(matches!(
+            Snapshot::for_scope(negative_cpu, ""),
+            Err(api::Error::BadResponse)
+        ));
+        assert!(
+            serde_json::from_value::<Response>(
+                serde_json::json!({"processes": [], "totalRss": -1})
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<Response>(
+                serde_json::json!({"processes": [], "totalCpu": "unknown"})
+            )
+            .is_err()
+        );
     }
 
     #[test]
