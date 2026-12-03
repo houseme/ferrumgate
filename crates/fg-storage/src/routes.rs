@@ -10,7 +10,7 @@
 //! - `POST /api/storage/mounts/{key}/webdav-check` (fixed HTTPS collection check)
 //! - `POST /api/storage/mounts/{key}/webdav-list` (read-only fixed HTTPS collection members)
 //! - `POST /api/storage/mounts/{key}/webdav-list-child` (read-only members of one child collection)
-//! - `POST /api/storage/mounts/{key}/webdav-file-stat` (metadata for one direct root file)
+//! - `POST /api/storage/mounts/{key}/webdav-file-stat` (metadata for one root or child file)
 //! - `POST /api/storage/mounts/test`
 //! - `POST /api/storage/mounts-delete`
 //! - `PUT /api/storage/mounts-enable`
@@ -136,23 +136,31 @@ pub(crate) fn mount_admin(
     let router = router.modeled_upload_route(
         Method::POST,
         "/api/storage/mounts/{key}/webdav-file-stat",
-        "Read metadata for one direct file of a read-only HTTPS WebDAV root",
+        "Read metadata for one file in a read-only HTTPS WebDAV root or named child directory",
         1024,
         RouteModels::default()
-            .request::<WebDavChild>()
+            .request::<WebDavFile>()
             .response::<WebDavFileMetadata>(),
         move |path: Result<Path<String>, PathRejection>,
               uri: Uri,
-              ApiJson(file): ApiJson<WebDavChild>| async move {
-            if uri.query().is_some() || !crate::fs::webdav::valid_managed_child_name(&file.name) {
-                return bad_request("WebDAV file metadata requires one valid file name");
+              ApiJson(file): ApiJson<WebDavFile>| async move {
+            use crate::fs::webdav::valid_managed_child_name;
+
+            if uri.query().is_some()
+                || !valid_managed_child_name(&file.name)
+                || file
+                    .parent
+                    .as_deref()
+                    .is_some_and(|parent| !valid_managed_child_name(parent))
+            {
+                return bad_request("WebDAV file metadata requires valid file and parent names");
             }
             managed_webdav(
                 remote,
                 remote_budget,
                 outbound,
                 path,
-                WebDavOperation::FileStat(file.name),
+                WebDavOperation::FileStat(file),
             )
             .await
         },
@@ -644,6 +652,15 @@ struct WebDavChild {
     name: String,
 }
 
+#[derive(Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WebDavFile {
+    /// Basename of the requested file.
+    name: String,
+    /// Optional basename of a direct child directory of the configured root.
+    parent: Option<String>,
+}
+
 #[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct WebDavFileMetadata {
@@ -656,7 +673,7 @@ struct WebDavFileMetadata {
 enum WebDavOperation {
     Check,
     List(Option<String>),
-    FileStat(String),
+    FileStat(WebDavFile),
 }
 
 async fn managed_webdav(
@@ -694,9 +711,7 @@ async fn managed_webdav(
         return managed_busy();
     };
     let request = async {
-        use crate::fs::webdav::{
-            check_managed_root, list_managed_collection, stat_managed_root_file,
-        };
+        use crate::fs::webdav::{check_managed_root, list_managed_collection, stat_managed_file};
         match &operation {
             WebDavOperation::Check => {
                 check_managed_root(&mount).await?;
@@ -707,8 +722,8 @@ async fn managed_webdav(
                     list_managed_collection(&mount, child.as_deref(), max_entries).await?;
                 Ok(json!({"kind": "webdav", "readOnly": true, "entries": entries}))
             }
-            WebDavOperation::FileStat(name) => {
-                let entry = stat_managed_root_file(&mount, name).await?;
+            WebDavOperation::FileStat(file) => {
+                let entry = stat_managed_file(&mount, file.parent.as_deref(), &file.name).await?;
                 Ok(json!(WebDavFileMetadata {
                     kind: "webdav",
                     read_only: true,

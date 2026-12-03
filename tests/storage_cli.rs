@@ -149,6 +149,9 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
     const FILE_STAT: u8 = 16;
     const FILE_STAT_OTHER: u8 = 17;
     const FILE_STAT_HOLD: u8 = 18;
+    const CHILD_STAT: u8 = 19;
+    const CHILD_STAT_OTHER: u8 = 20;
+    const CHILD_STAT_HOLD: u8 = 21;
     const CHECK: &str = "/api/storage/mounts/dav/webdav-check";
     const LIST: &str = "/api/storage/mounts/dav/webdav-list";
     const CHILD: &str = "/api/storage/mounts/dav/webdav-list-child";
@@ -193,6 +196,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                             let target = match mode {
                                 CHILD_READY..=CHILD_HOLD => "/dav/sub/",
                                 FILE_STAT..=FILE_STAT_HOLD => "/dav/report%20&%20notes.txt",
+                                CHILD_STAT..=CHILD_STAT_HOLD => "/dav/sub%20&%20docs/report%20&%20notes.txt",
                                 _ => "/dav/",
                             };
                             let valid = request.method().as_str() == "PROPFIND"
@@ -210,7 +214,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                     .is_some_and(|value| value == "Basic dXNlcjpwYXNz");
                             let _ = seen.send((mode, valid));
                             async move {
-                                if matches!(mode, HOLD | LIST_HOLD | CHILD_HOLD | FILE_STAT_HOLD) {
+                                if matches!(mode, HOLD | LIST_HOLD | CHILD_HOLD | FILE_STAT_HOLD | CHILD_STAT_HOLD) {
                                     std::future::pending::<()>().await;
                                 }
                                 let mut answer =
@@ -267,15 +271,16 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                         };
                                         format!("{root}{file}</D:multistatus>")
                                     }
-                                    FILE_STAT | FILE_STAT_OTHER => {
+                                    FILE_STAT | FILE_STAT_OTHER | CHILD_STAT | CHILD_STAT_OTHER => {
                                         let file = FILE_XML.replace(
                                             "</D:prop>",
                                             "<D:getlastmodified>2026-12-02T17:23:45-05:00</D:getlastmodified></D:prop>",
                                         );
-                                        let file = if mode == FILE_STAT_OTHER {
-                                            file.replace("/dav/report", "/dav/sub/report")
-                                        } else {
-                                            file
+                                        let file = match mode {
+                                            FILE_STAT_OTHER => file.replace("/dav/report", "/dav/sub/report"),
+                                            CHILD_STAT => file.replace("/dav/report", "/dav/sub%20%26%20docs/report"),
+                                            CHILD_STAT_OTHER => file.replace("/dav/report", "/dav/other/report"),
+                                            _ => file,
                                         };
                                         format!(r#"<D:multistatus xmlns:D="DAV:">{file}</D:multistatus>"#)
                                     }
@@ -590,7 +595,8 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
     assert!(traffic.try_recv().is_err());
 
     const FILE: &str = r#"{"name":"report & notes.txt"}"#;
-    assert_eq!(child(STAT, FILE).await?.0, StatusCode::FORBIDDEN);
+    const CHILD_FILE: &str = r#"{"name":"report & notes.txt","parent":"sub & docs"}"#;
+    assert_eq!(child(STAT, CHILD_FILE).await?.0, StatusCode::FORBIDDEN);
     set_restricted(false).await?;
     for (auth, expected) in [
         (None, StatusCode::UNAUTHORIZED),
@@ -598,7 +604,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
         (Some(writer.as_str()), StatusCode::FORBIDDEN),
     ] {
         assert_eq!(
-            request(admin, Method::POST, STAT, auth, None, Some(FILE))
+            request(admin, Method::POST, STAT, auth, None, Some(CHILD_FILE))
                 .await?
                 .0,
             expected
@@ -608,6 +614,12 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
         r#"{"name":"../report.txt"}"#,
         r#"{"name":"sub%2Freport.txt"}"#,
         r#"{"name":"report.txt","url":"https://other.example.test/"}"#,
+        r#"{"name":"report.txt","parent":""}"#,
+        r#"{"name":"report.txt","parent":".."}"#,
+        r#"{"name":"report.txt","parent":"sub/other"}"#,
+        r#"{"name":"report.txt","parent":"sub%2Fother"}"#,
+        r#"{"name":"report.txt","parent":"sub\\other"}"#,
+        r#"{"name":"report.txt","parent":0}"#,
     ] {
         assert_eq!(child(STAT, body).await?.0, StatusCode::BAD_REQUEST);
     }
@@ -615,40 +627,43 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
     assert_eq!(child(&query, FILE).await?.0, StatusCode::BAD_REQUEST);
     assert!(traffic.try_recv().is_err());
 
-    mode.store(FILE_STAT, Ordering::Relaxed);
-    let (status, _, body) = child(STAT, FILE).await?;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
-    assert_eq!(
-        serde_json::from_slice::<Value>(&body)?,
-        json!({"kind":"webdav", "readOnly":true, "entry":{
-            "name":"report & notes.txt", "isDir":false, "size":19, "modified":"2026-12-02T22:23:45Z"
-        }})
-    );
-    assert_eq!(traffic.try_recv()?, (FILE_STAT, true));
-    mode.store(FILE_STAT_OTHER, Ordering::Relaxed);
-    let (status, _, body) = child(STAT, FILE).await?;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
-    assert!(!std::str::from_utf8(&body)?.contains("report"));
-    assert_eq!(traffic.try_recv()?, (FILE_STAT_OTHER, true));
-
-    mode.store(FILE_STAT_HOLD, Ordering::Relaxed);
-    let stat_inflight = async {
-        let (status, _, _) = child(STAT, FILE).await?;
-        anyhow::ensure!(
-            status == StatusCode::FORBIDDEN,
-            "file stat was not canceled"
-        );
-        Ok::<_, anyhow::Error>(())
-    };
-    let restrict_after_stat = async {
+    for (file, success, wrong_file, hold) in [
+        (FILE, FILE_STAT, FILE_STAT_OTHER, FILE_STAT_HOLD),
+        (CHILD_FILE, CHILD_STAT, CHILD_STAT_OTHER, CHILD_STAT_HOLD),
+    ] {
+        set_restricted(false).await?;
+        mode.store(success, Ordering::Relaxed);
+        let (status, _, body) = child(STAT, file).await?;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
         assert_eq!(
-            timeout(DEADLINE, traffic.recv()).await?,
-            Some((FILE_STAT_HOLD, true))
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"kind":"webdav", "readOnly":true, "entry":{
+                "name":"report & notes.txt", "isDir":false, "size":19, "modified":"2026-12-02T22:23:45Z"
+            }})
         );
-        set_restricted(true).await
-    };
-    tokio::try_join!(stat_inflight, restrict_after_stat)?;
-    assert!(traffic.try_recv().is_err());
+        assert_eq!(traffic.try_recv()?, (success, true));
+        mode.store(wrong_file, Ordering::Relaxed);
+        let (status, _, body) = child(STAT, file).await?;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(!std::str::from_utf8(&body)?.contains("report"));
+        assert_eq!(traffic.try_recv()?, (wrong_file, true));
+
+        mode.store(hold, Ordering::Relaxed);
+        let stat_inflight = async {
+            let (status, _, _) = child(STAT, file).await?;
+            anyhow::ensure!(
+                status == StatusCode::FORBIDDEN,
+                "file stat was not canceled"
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        let restrict_after_stat = async {
+            assert_eq!(timeout(DEADLINE, traffic.recv()).await?, Some((hold, true)));
+            set_restricted(true).await
+        };
+        tokio::try_join!(stat_inflight, restrict_after_stat)?;
+        assert!(traffic.try_recv().is_err());
+    }
 
     fgate.kill().await?;
     server.abort();

@@ -89,7 +89,10 @@ pub(crate) struct ManagedDavFile {
 enum ManagedDavTarget<'a> {
     Root,
     ChildCollection(&'a str),
-    RootFile(&'a str),
+    File {
+        parent: Option<&'a str>,
+        name: &'a str,
+    },
 }
 
 /// Checks the one configured HTTPS collection without opening a general remote filesystem.
@@ -114,14 +117,15 @@ pub(crate) async fn list_managed_collection(
     parse_managed_list(&xml, &target, max_entries.min(MANAGED_LIST_LIMIT))
 }
 
-/// Reads metadata for one direct regular file under the configured HTTPS root.
-pub(crate) async fn stat_managed_root_file(
+/// Reads metadata for one regular file in the HTTPS root or a named child collection.
+pub(crate) async fn stat_managed_file(
     mount: &Mount,
+    parent: Option<&str>,
     name: &str,
 ) -> Result<ManagedDavFile, FsError> {
     let (target, xml) = managed_propfind(
         mount,
-        ManagedDavTarget::RootFile(name),
+        ManagedDavTarget::File { parent, name },
         "0",
         MANAGED_FILE_STAT_BODY,
     )
@@ -156,14 +160,24 @@ async fn managed_propfind(
     if !target.path().ends_with('/') {
         target.set_path(&format!("{}/", target.path()));
     }
-    if let ManagedDavTarget::ChildCollection(name) | ManagedDavTarget::RootFile(name) = member {
-        if !valid_managed_child_name(name) {
+    if let ManagedDavTarget::ChildCollection(name) | ManagedDavTarget::File { name, .. } = member {
+        let parent = match member {
+            ManagedDavTarget::File { parent, .. } => parent,
+            _ => None,
+        };
+        if !valid_managed_child_name(name)
+            || parent.is_some_and(|parent| !valid_managed_child_name(parent))
+        {
             return Err(FsError::PathTraversal("invalid WebDAV member name".into()));
         }
         let mut segments = target
             .path_segments_mut()
             .map_err(|_| invalid_check_url())?;
-        segments.pop_if_empty().push(name);
+        segments.pop_if_empty();
+        if let Some(parent) = parent {
+            segments.push(parent);
+        }
+        segments.push(name);
         if matches!(member, ManagedDavTarget::ChildCollection(_)) {
             segments.push("");
         }
