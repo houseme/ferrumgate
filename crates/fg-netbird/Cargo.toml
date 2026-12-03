@@ -17,7 +17,6 @@ fg-proc.workspace = true
 getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tempfile.workspace = true
 time = { workspace = true, features = ["formatting"] }
 tokio = { workspace = true, features = ["macros", "process", "rt", "sync", "time"] }
 tracing.workspace = true
@@ -27,4 +26,5 @@ url.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "net"] }

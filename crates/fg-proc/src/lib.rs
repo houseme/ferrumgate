@@ -25,6 +25,7 @@
 
 pub mod install;
 mod managed;
+mod pinned;
 pub mod registry;
 pub mod resolve;
 pub mod supervise;
@@ -43,6 +44,7 @@ pub use install::{
     InstallTarget, Installed, Installer, Platform, ProgramSpec, ProxyUrl, ReleaseSource, Stage,
 };
 pub use managed::{ManagedProcess, ProcessStatus};
+pub use pinned::PinnedExecutable;
 pub use registry::{Owner, RunningProc};
 pub use resolve::{ResolvedFrom, resolve};
 pub use supervise::{ExitInfo, LogHandle, Spec, State, SuperviseError, Supervisor};

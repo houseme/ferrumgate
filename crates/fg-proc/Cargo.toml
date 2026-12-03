@@ -17,6 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tar.workspace = true
+tempfile.workspace = true
 time = { workspace = true, features = ["formatting", "parsing"] }
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 tracing.workspace = true
@@ -25,5 +26,4 @@ zip.workspace = true
 
 [dev-dependencies]
 libc.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "net"] }
