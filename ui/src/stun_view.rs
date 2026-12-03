@@ -1,5 +1,5 @@
 use leptos::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::IgnoredAny};
 use web_sys::js_sys::Date;
 
 use crate::api::{self, Error};
@@ -21,18 +21,53 @@ const PROTOCOL_LABELS: [&str; Protocol::Unknown as usize + 1] = ["TCP", "UDP", "
 #[derive(Deserialize)]
 struct Rule {
     enable: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "read_metadata")]
     protocol: Protocol,
+    #[serde(default, deserialize_with = "read_metadata")]
     status: Status,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+impl Rule {
+    fn observed_binding(&self) -> Option<&str> {
+        if self.enable
+            && self.protocol != Protocol::Unknown
+            && !matches!(
+                self.status.state,
+                ChannelState::Disabled | ChannelState::Stopped | ChannelState::Unknown
+            )
+        {
+            self.status.last_binding_at.as_deref()
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct Status {
     state: ChannelState,
     nat_consistent: Option<bool>,
     #[serde(default, deserialize_with = "api::read_utc_timestamp")]
     last_binding_at: Option<String>,
+}
+
+fn read_metadata<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Metadata<T> {
+        Value(T),
+        Unavailable(IgnoredAny),
+    }
+
+    Ok(match Metadata::deserialize(deserializer)? {
+        Metadata::Value(value) => value,
+        Metadata::Unavailable(_) => T::default(),
+    })
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -46,7 +81,7 @@ enum Protocol {
     Unknown,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 #[repr(usize)]
 enum ChannelState {
@@ -57,6 +92,7 @@ enum ChannelState {
     Checking,
     Ready,
     Lost,
+    #[default]
     #[serde(other)]
     Unknown,
 }
@@ -69,7 +105,7 @@ struct ProtocolSummary {
 
 #[derive(Default)]
 struct Summary {
-    rules: usize,
+    rules: Vec<Rule>,
     enabled: usize,
     states: [usize; STATE_LABELS.len()],
     protocols: [ProtocolSummary; PROTOCOL_LABELS.len()],
@@ -82,28 +118,19 @@ impl Summary {
         if rules.len() > MAX_RULES {
             return Err(Error::BadResponse);
         }
-        let mut summary = Self {
-            rules: rules.len(),
-            ..Self::default()
-        };
-        for rule in rules {
+        let mut summary = Self::default();
+        for rule in &rules {
             summary.enabled += usize::from(rule.enable);
             summary.states[rule.status.state as usize] += 1;
             let protocol = &mut summary.protocols[rule.protocol as usize];
             protocol.rules += 1;
-            if rule.enable
-                && rule.protocol != Protocol::Unknown
-                && !matches!(
-                    rule.status.state,
-                    ChannelState::Disabled | ChannelState::Stopped
-                )
-                && let Some(at) = rule.status.last_binding_at
+            if let Some(at) = rule.observed_binding()
                 && protocol
                     .last_binding_at
                     .as_ref()
-                    .is_none_or(|last| timestamp_key(&at) > timestamp_key(last))
+                    .is_none_or(|last| timestamp_key(at) > timestamp_key(last))
             {
-                protocol.last_binding_at = Some(at);
+                protocol.last_binding_at = Some(at.to_owned());
             }
             match rule.status.nat_consistent {
                 Some(true) => summary.nat_consistent += 1,
@@ -111,6 +138,7 @@ impl Summary {
                 None => {}
             }
         }
+        summary.rules = rules;
         Ok(summary)
     }
 }
@@ -183,7 +211,7 @@ pub fn StunView() -> impl IntoView {
 }
 
 fn details(summary: &Summary, read_at: &str) -> impl IntoView + use<> {
-    let (rules, enabled) = (summary.rules, summary.enabled);
+    let (rules, enabled) = (summary.rules.len(), summary.enabled);
     let (consistent, inconsistent) = (summary.nat_consistent, summary.nat_inconsistent);
     let read_text = read_at
         .split('.')
@@ -206,24 +234,35 @@ fn details(summary: &Summary, read_at: &str) -> impl IntoView + use<> {
         .zip(&summary.protocols)
         .filter(|(_, protocol)| protocol.rules != 0)
         .map(|(label, protocol)| {
-            let last_binding = protocol.last_binding_at.clone();
+            let last_binding = binding_time(protocol.last_binding_at.as_deref());
             let rules = protocol.rules;
             view! {
                 <tr>
                     <th scope="row">{label}</th>
                     <td>{rules}</td>
-                    <td>
-                        {match last_binding {
-                            Some(at) => view! {
-                                <time datetime=at.clone()>{at.replace('T', " ")}</time>
-                            }.into_any(),
-                            None => "未提供".into_any(),
-                        }}
-                    </td>
+                    <td>{last_binding}</td>
                 </tr>
             }
         })
         .collect_view();
+    let observations = summary.rules.iter().enumerate().map(|(index, rule)| {
+        let enabled = if rule.enable { "已启用" } else { "已停用" };
+        let protocol = PROTOCOL_LABELS[rule.protocol as usize];
+        let state = STATE_LABELS[rule.status.state as usize];
+        let last_binding = binding_time(rule.observed_binding());
+        let consistency = match rule.status.nat_consistent {
+            Some(true) => "一致",
+            Some(false) => "不一致",
+            None => "未提供",
+        };
+        let ordinal = index + 1;
+        view! {
+            <tr>
+                <th scope="row">{ordinal}</th><td>{enabled}</td><td>{protocol}</td><td>{state}</td>
+                <td>{last_binding}</td><td>{consistency}</td>
+            </tr>
+        }
+    }).collect_view();
     view! {
         <dl class="metrics system-details">
             <div><dt>"规则总数"</dt><dd>{rules}</dd></div>
@@ -252,8 +291,35 @@ fn details(summary: &Summary, read_at: &str) -> impl IntoView + use<> {
                         <tbody>{protocols}</tbody>
                     </table>
                 </div>
+                <details>
+                    <summary>"逐规则观测"</summary>
+                    <p class="help">"序号和观测值来自本次读取的规则清单。"</p>
+                    <div class="configuration-table">
+                        <table aria-label="STUN 逐规则观测">
+                            <thead><tr>
+                                <th scope="col">"序号"</th>
+                                <th scope="col">"配置启停"</th>
+                                <th scope="col">"配置协议"</th>
+                                <th scope="col">"服务端报告状态"</th>
+                                <th scope="col">"最近成功绑定（UTC）"</th>
+                                <th scope="col">"映射一致性"</th>
+                            </tr></thead>
+                            <tbody>{observations}</tbody>
+                        </table>
+                    </div>
+                </details>
             }.into_any()
         }}
+    }
+}
+
+fn binding_time(at: Option<&str>) -> impl IntoView + use<> {
+    match at.map(str::to_owned) {
+        Some(at) => view! {
+            <time datetime=at.clone()>{at.replace('T', " ")}</time>
+        }
+        .into_any(),
+        None => "未提供".into_any(),
     }
 }
 
@@ -277,7 +343,7 @@ mod tests {
         )
         .unwrap();
         let report = Summary::from_rules(rules).unwrap();
-        assert_eq!(report.rules, 4);
+        assert_eq!(report.rules.len(), 4);
         assert_eq!(report.enabled, 3);
         assert_eq!(report.states, [1, 1, 0, 0, 0, 1, 0, 1]);
         assert_eq!(report.nat_consistent, 1);
@@ -312,5 +378,49 @@ mod tests {
             assert_eq!(summary.rules, 2);
             assert_eq!(summary.last_binding_at, None);
         }
+    }
+
+    #[test]
+    fn per_rule_observation_preserves_order_and_marks_unusable_status_unknown() {
+        let rules = serde_json::from_str(
+            r#"[
+                {"name":"fixture-private","enable":true,"protocol":"udp","status":{"state":"mapped","natConsistent":false,"publicAddr":"192.0.2.1:42","lastBindingAt":"2026-12-03T09:00:01Z"}},
+                {"enable":false,"protocol":"tcp","status":{"state":"disabled","lastBindingAt":"2026-12-03T09:00:02Z"}},
+                {"enable":true,"protocol":"tcp","status":{"state":"unknown","lastBindingAt":"2026-12-03T09:00:03Z"}},
+                {"enable":true,"protocol":"tcp","status":{"state":2,"lastBindingAt":"2026-12-03T09:00:04Z"}},
+                {"enable":true,"protocol":false,"status":null},
+                {"enable":true}
+            ]"#,
+        )
+        .unwrap();
+        let report = Summary::from_rules(rules).unwrap();
+        let [mapped, disabled, unknown, invalid, missing, old] = report.rules.as_slice() else {
+            panic!("expected one observation for each rule");
+        };
+        assert!(mapped.protocol == Protocol::Udp);
+        assert!(mapped.status.state == ChannelState::Mapped);
+        assert_eq!(mapped.status.nat_consistent, Some(false));
+        assert_eq!(mapped.observed_binding(), Some("2026-12-03T09:00:01Z"));
+        assert!(!disabled.enable);
+        assert_eq!(disabled.observed_binding(), None);
+        for rule in [unknown, invalid, missing, old] {
+            assert!(rule.status.state == ChannelState::Unknown);
+            assert_eq!(rule.observed_binding(), None);
+            assert_eq!(rule.status.nat_consistent, None);
+        }
+    }
+
+    #[test]
+    fn report_rejects_more_rows_than_the_rule_limit() {
+        let rules = serde_json::from_value(serde_json::Value::Array(
+            (0..=MAX_RULES)
+                .map(|_| serde_json::json!({"enable": false}))
+                .collect(),
+        ))
+        .unwrap();
+        assert!(matches!(
+            Summary::from_rules(rules),
+            Err(Error::BadResponse)
+        ));
     }
 }
