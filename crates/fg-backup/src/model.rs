@@ -187,6 +187,19 @@ pub struct BackupEntry {
     pub target: BackupTarget,
 }
 
+/// Result of a completed SHA-256 comparison against one opened archive.
+#[cfg(unix)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveVerificationReceipt {
+    pub matches: bool,
+    /// Number of bytes hashed from the descriptor that passed the final metadata check.
+    pub bytes: u64,
+    /// UTC timestamp recorded at completion of this comparison.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<String>,
+}
+
 /// Names that the active local retention policy would prune from the current directory.
 #[cfg(unix)]
 #[derive(Debug, Serialize)]

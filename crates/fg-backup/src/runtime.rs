@@ -26,6 +26,9 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore, watch};
 use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
+use crate::model::ArchiveVerificationReceipt;
+
 use crate::{
     archive,
     crypto::{self, KdfParams},
@@ -907,10 +910,19 @@ impl BackupManager {
         &self,
         name: String,
         digest: [u8; 32],
-    ) -> std::result::Result<bool, ManagerError> {
-        self.downloads
+    ) -> std::result::Result<ArchiveVerificationReceipt, ManagerError> {
+        let (matches, bytes) = self
+            .downloads
             .verify_archive(name, digest, &self.cancel)
-            .await
+            .await?;
+        Ok(ArchiveVerificationReceipt {
+            matches,
+            bytes,
+            checked_at: (self.clock)()
+                .to_offset(time::UtcOffset::UTC)
+                .format(&Rfc3339)
+                .ok(),
+        })
     }
 
     /// Reads and checks one administrator's backup upload without staging it.

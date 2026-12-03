@@ -580,9 +580,13 @@ struct VerificationRequest {
     sha256: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct VerificationResult {
     matches: bool,
+    bytes: Option<u64>,
+    #[serde(default, deserialize_with = "api::read_utc_timestamp")]
+    checked_at: Option<String>,
 }
 
 fn safe_archive_name(name: &str) -> bool {
@@ -1479,7 +1483,7 @@ fn retention_table(
 fn VerificationPanel(archive: ArchiveToVerify, verification: VerificationState) -> impl IntoView {
     let verifying = verification.running;
     let digest = NodeRef::<html::Input>::new();
-    let result = RwSignal::new(None::<&'static str>);
+    let result = RwSignal::new(None::<Result<VerificationResult, &'static str>>);
     let active = StoredValue::new_local(None::<AbortController>);
     digest.on_load(|input| {
         let _ = input.focus();
@@ -1505,7 +1509,7 @@ fn VerificationPanel(archive: ArchiveToVerify, verification: VerificationState) 
             return;
         }
         let Ok(controller) = AbortController::new() else {
-            result.set(Some("此浏览器无法启动可取消的核验请求。"));
+            result.set(Some(Err("此浏览器无法启动可取消的核验请求。")));
             return;
         };
         let signal = controller.signal();
@@ -1525,13 +1529,8 @@ fn VerificationPanel(archive: ArchiveToVerify, verification: VerificationState) 
             if signal.aborted() || active.try_update_value(Option::take).flatten().is_none() {
                 return;
             }
-            let message = match response {
-                Ok(result) if result.matches => "SHA-256 匹配。",
-                Ok(_) => "SHA-256 不匹配。",
-                Err(error) => verification_notice(&error),
-            };
             batch(|| {
-                let _ = result.try_set(Some(message));
+                let _ = result.try_set(Some(response.map_err(|error| verification_notice(&error))));
                 let _ = verifying.try_set(false);
             });
         });
@@ -1548,7 +1547,7 @@ fn VerificationPanel(archive: ArchiveToVerify, verification: VerificationState) 
                 {move || verifying.get().then(|| view! {
                     <button type="button" class="quiet" on:click=move |_| batch(|| {
                         cancel();
-                        result.set(Some("已取消核验。"));
+                        result.set(Some(Err("已取消核验。")));
                     })>"取消核验"</button>
                 })}
                 <button type="button" class="quiet" on:click=move |_| {
@@ -1556,12 +1555,23 @@ fn VerificationPanel(archive: ArchiveToVerify, verification: VerificationState) 
                 }>"关闭核验"</button>
             </form>
             {move || {
-                let message = if verifying.get() {
-                    Some("正在核验归档…")
-                } else {
-                    result.get()
-                };
-                message.map(|message| view! { <p class="help" role="status">{message}</p> })
+                if verifying.get() {
+                    return view! { <p class="help" role="status">"正在核验归档…"</p> }.into_any();
+                }
+                match result.get() {
+                    Some(Ok(receipt)) => view! {
+                        <p class="help" role="status">
+                            {if receipt.matches { "SHA-256 匹配。" } else { "SHA-256 不匹配。" }}
+                            {receipt.bytes.map(|bytes| format!(" 本次核验读取 {bytes} 字节。"))}
+                            {receipt.checked_at.map(|time| {
+                                let datetime = time.clone();
+                                view! { " 核验完成时间（UTC） " <time datetime=datetime>{time}</time> }
+                            })}
+                        </p>
+                    }.into_any(),
+                    Some(Err(message)) => view! { <p class="help" role="status">{message}</p> }.into_any(),
+                    None => ().into_any(),
+                }
             }}
         </section>
     }
@@ -2777,6 +2787,28 @@ mod tests {
         assert!(!valid_sha256(&"z".repeat(64)));
         assert!(!valid_sha256(&"é".repeat(32)));
         assert!(!valid_sha256(&format!("{} ", "a".repeat(63))));
+    }
+
+    #[test]
+    fn verification_receipt_displays_only_reported_size_and_valid_utc_time() {
+        let legacy: VerificationResult = serde_json::from_str(r#"{"matches":true}"#).unwrap();
+        assert!(legacy.matches);
+        assert_eq!(legacy.bytes, None);
+        assert_eq!(legacy.checked_at, None);
+
+        let complete: VerificationResult = serde_json::from_str(
+            r#"{"matches":false,"bytes":0,"checkedAt":"2026-12-03T04:05:06Z"}"#,
+        )
+        .unwrap();
+        assert!(!complete.matches);
+        assert_eq!(complete.bytes, Some(0));
+        assert_eq!(complete.checked_at.as_deref(), Some("2026-12-03T04:05:06Z"));
+
+        let invalid: VerificationResult = serde_json::from_str(
+            r#"{"matches":true,"bytes":12,"checkedAt":"2026-02-30T04:05:06Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(invalid.checked_at, None);
     }
 
     #[test]

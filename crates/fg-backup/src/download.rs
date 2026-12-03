@@ -111,7 +111,7 @@ impl LocalDownloads {
         name: String,
         expected: [u8; 32],
         cancel: &CancellationToken,
-    ) -> Result<bool, ManagerError> {
+    ) -> Result<(bool, u64), ManagerError> {
         if parse_backup_timestamp(&name).is_none() {
             return Err(ManagerError::BadRequest("invalid backup filename".into()));
         }
@@ -150,7 +150,7 @@ impl LocalDownloads {
                 return Err(verification_canceled());
             }
             let actual: [u8; 32] = hash.finalize().into();
-            Ok(actual == expected)
+            Ok((actual == expected, before.size))
         });
         tokio::time::timeout(Duration::from_secs(30), worker)
             .await

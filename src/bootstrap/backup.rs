@@ -14,7 +14,7 @@ use fg_backup::{ManagerError, Module, model::LocalSettingsUpdate};
 #[cfg(unix)]
 use fg_backup::{
     RestoreOptions,
-    model::{LocalBackupPolicy, LocalBackupPolicyPreview},
+    model::{ArchiveVerificationReceipt, LocalBackupPolicy, LocalBackupPolicyPreview},
     runtime::LocalBackupFields,
 };
 use fg_config::ConfigStore;
@@ -110,9 +110,10 @@ fn default_keep_account() -> bool {
 }
 
 #[cfg(unix)]
-#[derive(serde::Deserialize)]
+#[derive(schemars::JsonSchema, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ArchiveVerification {
+    /// Expected SHA-256 as 64 hexadecimal characters.
     sha256: String,
 }
 
@@ -376,11 +377,15 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                     recheck_status(matches)
                 },
             )
-            .upload_route(
+            .modeled_upload_route(
                 Method::POST,
                 "/api/backup/local/{name}/verify",
                 "Compare a local backup archive with an expected SHA-256 digest",
                 1024,
+                RouteModels::default()
+                    .request::<ArchiveVerification>()
+                    .response::<ArchiveVerificationReceipt>()
+                    .response_header("cache-control", "Verification receipts are not stored"),
                 move |axum::extract::Path(name): axum::extract::Path<String>,
                       ApiJson(body): ApiJson<ArchiveVerification>| async move {
                     let mut expected = [0; 32];
@@ -400,7 +405,12 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                     verify
                         .verify_local_archive(name, expected)
                         .await
-                        .map(|matches| Json(json!({ "matches": matches })))
+                        .map(|receipt| {
+                            (
+                                [(axum::http::header::CACHE_CONTROL, "no-store")],
+                                Json(receipt),
+                            )
+                        })
                         .map_err(preflight_error)
                 },
             )

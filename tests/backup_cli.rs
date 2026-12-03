@@ -385,6 +385,18 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             };
         let digest = fg_backup::archive::sha256_hex(&bytes);
         let expected_digest = json!({"sha256": digest.to_ascii_uppercase()});
+        let check_receipt = |body: &[u8], matches: bool| -> Result<()> {
+            let receipt: Value = serde_json::from_slice(body)?;
+            assert_eq!(receipt.as_object().context("verification receipt")?.len(), 3);
+            assert_eq!(receipt["matches"], matches);
+            assert_eq!(receipt["bytes"], bytes.len());
+            let checked_at = OffsetDateTime::parse(
+                receipt["checkedAt"].as_str().context("verification timestamp")?,
+                &time::format_description::well_known::Rfc3339,
+            )?;
+            assert_eq!(checked_at.offset(), time::UtcOffset::UTC);
+            Ok(())
+        };
         for (token, cookie, status) in [
             (None, None, StatusCode::UNAUTHORIZED),
             (Some(reader.as_str()), None, StatusCode::FORBIDDEN),
@@ -405,10 +417,8 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         )
         .await?;
         assert_eq!(response.status, StatusCode::OK);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&body)?,
-            json!({"matches": true})
-        );
+        assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
+        check_receipt(&body, true)?;
         let other = json!({"sha256": fg_backup::archive::sha256_hex(b"other archive")});
         let (response, body) = send_once(
             address,
@@ -416,10 +426,8 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         )
         .await?;
         assert_eq!(response.status, StatusCode::OK);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&body)?,
-            json!({"matches": false})
-        );
+        assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
+        check_receipt(&body, false)?;
         for (input, expected) in [
             (json!({"sha256": "z".repeat(64)}), StatusCode::BAD_REQUEST),
             (
