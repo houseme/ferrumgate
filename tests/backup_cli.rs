@@ -1698,18 +1698,32 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
         tokio::spawn(connection);
-        let request = Request::builder()
-            .uri("/api/backup/status")
-            .header(header::HOST, address.to_string())
-            .header(header::AUTHORIZATION, format!("Bearer {reader}"))
-            .body(Full::new(Bytes::new()))?;
-        let response = sender.send_request(request).await?;
-        assert_eq!(response.status(), StatusCode::OK);
-        let active: Value =
-            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        let status_request = || {
+            Request::builder()
+                .uri("/api/backup/status")
+                .header(header::HOST, address.to_string())
+                .header(header::AUTHORIZATION, format!("Bearer {reader}"))
+                .body(Full::new(Bytes::new()))
+        };
+        let active = loop {
+            let response = sender.send_request(status_request()?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let status: Value =
+                serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+            if status["nextRunAt"].is_string() {
+                break status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
         assert_eq!(active["enabled"], true);
         assert_eq!(active["schedule"], "@every 24h");
-        assert!(active["nextRunAt"].is_string());
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let response = sender.send_request(status_request()?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let repeated: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(repeated["nextRunAt"], active["nextRunAt"]);
         let request = Request::builder()
             .uri(RETENTION_PATH)
             .header(header::HOST, address.to_string())

@@ -137,8 +137,35 @@ pub struct BackupManager {
     metadata_slots: Arc<Semaphore>,
     running: Arc<AtomicBool>,
     last_run: StdMutex<Option<BackupRunResult>>,
+    scheduler_deadline: StdMutex<SchedulerDeadline>,
     digest_cache: StdMutex<HashMap<String, String>>,
     cancel: CancellationToken,
+}
+
+enum SchedulerDeadline {
+    Forecast,
+    Unarmed,
+    Armed { spec: String, at: OffsetDateTime },
+}
+
+struct SchedulerDeadlineGuard<'a>(&'a StdMutex<SchedulerDeadline>);
+
+impl SchedulerDeadlineGuard<'_> {
+    fn publish(&self, deadline: Option<(&str, OffsetDateTime)>) {
+        *self.0.lock().expect("scheduler deadline lock poisoned") = match deadline {
+            Some((spec, at)) => SchedulerDeadline::Armed {
+                spec: spec.to_owned(),
+                at,
+            },
+            None => SchedulerDeadline::Unarmed,
+        };
+    }
+}
+
+impl Drop for SchedulerDeadlineGuard<'_> {
+    fn drop(&mut self) {
+        self.publish(None);
+    }
 }
 
 struct RunningGuard {
@@ -189,7 +216,7 @@ impl BackupManager {
             Loaded::Missing => Settings::default(),
         };
         validate::normalize_settings(&mut settings);
-        Self::from_settings(store, deps, settings)
+        Self::from_settings(store, deps, settings, SchedulerDeadline::Forecast)
     }
 
     pub(crate) fn configured(store: Arc<ConfigStore>, events: EventBus) -> Result<Option<Self>> {
@@ -221,11 +248,17 @@ impl BackupManager {
                 ..Deps::default()
             },
             settings,
+            SchedulerDeadline::Unarmed,
         )
         .map(Some)
     }
 
-    fn from_settings(store: Arc<ConfigStore>, deps: Deps, settings: Settings) -> Result<Self> {
+    fn from_settings(
+        store: Arc<ConfigStore>,
+        deps: Deps,
+        settings: Settings,
+        scheduler_deadline: SchedulerDeadline,
+    ) -> Result<Self> {
         Ok(Self {
             #[cfg(unix)]
             downloads: crate::download::LocalDownloads::open(store.dir())?,
@@ -250,6 +283,7 @@ impl BackupManager {
             metadata_slots: Arc::new(Semaphore::new(2)),
             running: Arc::new(AtomicBool::new(false)),
             last_run: StdMutex::new(None),
+            scheduler_deadline: StdMutex::new(scheduler_deadline),
             digest_cache: StdMutex::new(HashMap::new()),
             cancel: CancellationToken::new(),
         })
@@ -383,12 +417,21 @@ impl BackupManager {
     /// Returns the current backup status including next scheduled run and last run summary.
     pub fn status(&self) -> BackupStatus {
         let s = self.settings();
-        let now = (self.clock)();
-        let next_run_at = if s.enable {
-            validate::parse_schedule(&s.schedule)
-                .ok()
-                .and_then(|sched| sched.next_after(now))
-                .and_then(|dt| dt.format(&Rfc3339).ok())
+        let next_run = if s.enable && !self.cancel.is_cancelled() {
+            let deadline = self
+                .scheduler_deadline
+                .lock()
+                .expect("scheduler deadline lock poisoned");
+            match &*deadline {
+                SchedulerDeadline::Armed { spec, at } if spec == &s.schedule => Some(*at),
+                SchedulerDeadline::Forecast => {
+                    drop(deadline);
+                    validate::parse_schedule(&s.schedule)
+                        .ok()
+                        .and_then(|sched| sched.next_after((self.clock)()))
+                }
+                _ => None,
+            }
         } else {
             None
         };
@@ -402,7 +445,7 @@ impl BackupManager {
             running: self.running.load(Ordering::Acquire),
             target: s.target,
             schedule: s.schedule.clone(),
-            next_run_at,
+            next_run_at: next_run.and_then(|at| at.format(&Rfc3339).ok()),
             last_run,
         }
     }
@@ -1592,6 +1635,8 @@ impl BackupManager {
     /// or [`Self::cancellation_token`] is cancelled.
     pub async fn run_scheduler(self: Arc<Self>, mut drain: watch::Receiver<bool>) {
         let _cancel_on_drop = self.cancel.clone().drop_guard();
+        let deadline = SchedulerDeadlineGuard(&self.scheduler_deadline);
+        deadline.publish(None);
         let mut last_spec = String::new();
         let mut next_due: Option<OffsetDateTime> = None;
 
@@ -1609,11 +1654,13 @@ impl BackupManager {
                     next_due = validate::parse_schedule(&settings.schedule)
                         .ok()
                         .and_then(|sched| sched.next_after(now));
+                    deadline.publish(next_due.map(|at| (last_spec.as_str(), at)));
                 }
 
                 if let Some(due) = next_due
                     && now >= due
                 {
+                    deadline.publish(None);
                     if let Err(err) = self.run_backup(BackupTrigger::Scheduled).await {
                         tracing::warn!(error = %err, "scheduled backup failed");
                     }
@@ -1621,11 +1668,13 @@ impl BackupManager {
                     next_due = validate::parse_schedule(&settings.schedule)
                         .ok()
                         .and_then(|sched| sched.next_after(after_run));
+                    deadline.publish(next_due.map(|at| (last_spec.as_str(), at)));
                     continue;
                 }
-            } else {
+            } else if !last_spec.is_empty() {
                 last_spec.clear();
                 next_due = None;
+                deadline.publish(None);
             }
 
             let wait_dur = match next_due {

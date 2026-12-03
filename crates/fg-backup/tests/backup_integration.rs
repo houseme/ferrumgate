@@ -35,7 +35,10 @@ use hyper::{
 };
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use serde_json::{Value, json};
-use time::{Date, Month, OffsetDateTime, Time, ext::NumericalDuration};
+use time::{
+    Date, Month, OffsetDateTime, Time, ext::NumericalDuration,
+    format_description::well_known::Rfc3339,
+};
 use tokio::sync::{mpsc, watch};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
@@ -833,42 +836,60 @@ async fn scheduled_module_runs_backup_and_drains_cleanly() {
     .unwrap();
     let mgr = module.manager();
 
-    mgr.update_settings(Settings {
+    let original = Settings {
         enable: true,
         schedule: "@every 1s".into(),
         ..Default::default()
+    };
+    mgr.update_settings(original.clone()).await.unwrap();
+
+    let (drain_tx, drain_rx) = watch::channel(false);
+    let task = module.run(drain_rx);
+    tokio::pin!(task);
+    tokio::select! {
+        biased;
+        _ = &mut task => panic!("scheduler exited before arming"),
+        _ = std::future::ready(()) => {}
+    }
+
+    let timestamp = |offset: i64| Some((fixed_time() + offset.seconds()).format(&Rfc3339).unwrap());
+    assert_eq!(mgr.status().next_run_at, timestamp(1));
+    clock.advance_secs(-1);
+    assert_eq!(mgr.status().next_run_at, timestamp(1));
+
+    // A newly loaded schedule must not inherit the other schedule's pending deadline.
+    mgr.update_settings(Settings {
+        schedule: "@every 2h".into(),
+        ..original.clone()
     })
     .await
     .unwrap();
+    assert_eq!(mgr.status().next_run_at, None);
+    mgr.update_settings(original).await.unwrap();
 
-    let (drain_tx, drain_rx) = watch::channel(false);
-    let task = tokio::spawn(async move { module.run(drain_rx).await });
-
-    // Advance virtual clock past the 1s due time so the scheduler executes immediately.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    clock.advance_secs(2);
-
-    let mut ran = false;
-    for _ in 0..40 {
-        if mgr
-            .status()
-            .last_run
-            .as_ref()
-            .is_some_and(|r| r.ok && r.trigger == fg_backup::BackupTrigger::Scheduled)
-        {
-            ran = true;
-            break;
+    clock.advance_secs(3);
+    let observe = async {
+        loop {
+            let status = mgr.status();
+            if status
+                .last_run
+                .as_ref()
+                .is_some_and(|r| r.ok && r.trigger == fg_backup::BackupTrigger::Scheduled)
+            {
+                assert_eq!(status.next_run_at, timestamp(3));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(ran, "scheduled backup did not execute");
-
-    drain_tx.send(true).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), task)
-        .await
-        .expect("module drained cleanly")
-        .unwrap()
-        .unwrap();
+        drain_tx.send(true).unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(task, observe)
+    })
+    .await
+    .expect("scheduler executed the armed run and drained");
+    result.unwrap();
+    assert_eq!(mgr.status().next_run_at, None);
 }
 
 // ---------------------------------------------------------------------------

@@ -289,6 +289,7 @@ pub struct BackupStatus {
     pub running: bool,
     pub target: BackupTarget,
     pub schedule: String,
+    /// The armed scheduler deadline in UTC. Standalone managers can forecast it before starting.
     pub next_run_at: Option<String>,
     pub last_run: Option<BackupRunResult>,
 }
