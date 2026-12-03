@@ -43,6 +43,31 @@ struct FileEntry {
     modified: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChecksumReceipt {
+    name: String,
+    size: u64,
+    sha256: String,
+}
+
+impl ChecksumReceipt {
+    fn validate(self, name: &str, size: Option<u64>) -> Result<Self, Error> {
+        if self.name != name
+            || self.size > api::MAX_WEBDAV_DOWNLOAD_BYTES
+            || size.is_some_and(|size| size != self.size)
+            || self.sha256.len() != 64
+            || !self
+                .sha256
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(Error::BadResponse);
+        }
+        Ok(self)
+    }
+}
+
 impl FileMetadata {
     fn validate(self, requested: &str) -> Result<FileEntry, Error> {
         let mut entry = self.entry;
@@ -124,6 +149,7 @@ struct Browse {
     root: Option<Result<Listing, Error>>,
     member: Option<MemberRead>,
     download: Option<Download>,
+    checksum: Option<Checksum>,
 }
 
 struct MemberRead {
@@ -144,6 +170,17 @@ enum Download {
     Finished(Result<(), Error>),
 }
 
+enum Checksum {
+    Pending(Arc<()>),
+    Finished(Result<ChecksumReceipt, Error>),
+}
+
+struct FileRequest {
+    name: String,
+    size: Option<u64>,
+    body: serde_json::Value,
+}
+
 enum MemberDetails {
     Directory(Listing),
     File(FileEntry),
@@ -153,6 +190,7 @@ impl Browse {
     fn pending(&self) -> bool {
         self.root.is_none()
             || matches!(self.download, Some(Download::Pending(_)))
+            || matches!(self.checksum, Some(Checksum::Pending(_)))
             || self.member.as_ref().is_some_and(|member| {
                 member.outcome.is_none()
                     || member
@@ -174,6 +212,7 @@ impl Browse {
         }
         let member_id = Arc::new(());
         self.download = None;
+        self.checksum = None;
         self.member = Some(MemberRead {
             id: member_id.clone(),
             name: name.to_owned(),
@@ -221,6 +260,7 @@ impl Browse {
         }
         let file_id = Arc::new(());
         self.download = None;
+        self.checksum = None;
         parent.child_file = Some(ChildFileRead {
             id: file_id.clone(),
             name: name.to_owned(),
@@ -287,6 +327,33 @@ impl Browse {
         }
     }
 
+    fn file_request(
+        &self,
+        root_id: &Arc<()>,
+        member_id: &Arc<()>,
+        child_id: Option<&Arc<()>>,
+    ) -> Option<FileRequest> {
+        if self.pending() {
+            return None;
+        }
+        let (file, parent) = self.verified_file(root_id, member_id, child_id)?;
+        if file
+            .size
+            .is_some_and(|size| size > api::MAX_WEBDAV_DOWNLOAD_BYTES)
+        {
+            return None;
+        }
+        let body = match parent {
+            Some(parent) => json!({"name": &file.name, "parent": parent}),
+            None => json!({"name": &file.name}),
+        };
+        Some(FileRequest {
+            name: file.name.clone(),
+            size: file.size,
+            body,
+        })
+    }
+
     fn finish_download(&mut self, requested: &Arc<()>, save: impl FnOnce() -> Result<(), Error>) {
         if !matches!(&self.download, Some(Download::Pending(id)) if Arc::ptr_eq(id, requested)) {
             return;
@@ -296,8 +363,36 @@ impl Browse {
                 self.root = Some(Err(error));
                 self.member = None;
                 self.download = None;
+                self.checksum = None;
             }
             outcome => self.download = Some(Download::Finished(outcome)),
+        }
+    }
+
+    fn begin_checksum(
+        &mut self,
+        root_id: &Arc<()>,
+        member_id: &Arc<()>,
+        child_id: Option<&Arc<()>>,
+    ) -> Option<(Arc<()>, FileRequest)> {
+        let request = self.file_request(root_id, member_id, child_id)?;
+        let id = Arc::new(());
+        self.checksum = Some(Checksum::Pending(id.clone()));
+        Some((id, request))
+    }
+
+    fn finish_checksum(&mut self, id: &Arc<()>, outcome: Result<ChecksumReceipt, Error>) {
+        if !matches!(&self.checksum, Some(Checksum::Pending(pending)) if Arc::ptr_eq(pending, id)) {
+            return;
+        }
+        match outcome {
+            Err(error @ Error::Http(401 | 403)) => {
+                self.root = Some(Err(error));
+                self.member = None;
+                self.download = None;
+                self.checksum = None;
+            }
+            outcome => self.checksum = Some(Checksum::Finished(outcome)),
         }
     }
 }
@@ -352,6 +447,7 @@ impl Panel {
                     root: None,
                     member: None,
                     download: None,
+                    checksum: None,
                 });
             })
             .is_none()
@@ -437,37 +533,50 @@ impl Panel {
     }
 
     fn download(self, root_id: &Arc<()>, member_id: &Arc<()>, child_id: Option<&Arc<()>>) {
-        let Some((id, path, request, name, size)) = self
+        let Some((id, path, request)) = self
             .0
             .try_update(|slot| {
                 let browse = slot.as_mut()?;
-                if browse.pending() {
-                    return None;
-                }
-                let (file, parent) = browse.verified_file(root_id, member_id, child_id)?;
-                let size = file.size;
-                if size.is_some_and(|size| size > api::MAX_WEBDAV_DOWNLOAD_BYTES) {
-                    return None;
-                }
-                let name = file.name.clone();
-                let request = match parent {
-                    Some(parent) => json!({"name": &name, "parent": parent}),
-                    None => json!({"name": &name}),
-                };
+                let request = browse.file_request(root_id, member_id, child_id)?;
                 let path = format!("{MOUNTS_PATH}/{}/webdav-file-download", browse.key);
                 let id = Arc::new(());
                 browse.download = Some(Download::Pending(id.clone()));
-                Some((id, path, request, name, size))
+                Some((id, path, request))
             })
             .flatten()
         else {
             return;
         };
         spawn_local(async move {
-            let result = api::post_webdav_download(&path, &request, size).await;
+            let result = api::post_webdav_download(&path, &request.body, request.size).await;
             self.0.try_update(|slot| {
                 if let Some(browse) = slot.as_mut() {
-                    browse.finish_download(&id, || api::save_blob(&result?, &name));
+                    browse.finish_download(&id, || api::save_blob(&result?, &request.name));
+                }
+            });
+        });
+    }
+
+    fn checksum(self, root_id: &Arc<()>, member_id: &Arc<()>, child_id: Option<&Arc<()>>) {
+        let Some((id, path, request)) = self
+            .0
+            .try_update(|slot| {
+                let browse = slot.as_mut()?;
+                let (id, request) = browse.begin_checksum(root_id, member_id, child_id)?;
+                let path = format!("{MOUNTS_PATH}/{}/webdav-file-sha256", browse.key);
+                Some((id, path, request))
+            })
+            .flatten()
+        else {
+            return;
+        };
+        spawn_local(async move {
+            let result = api::post::<ChecksumReceipt>(&path, &request.body)
+                .await
+                .and_then(|receipt| receipt.validate(&request.name, request.size));
+            self.0.try_update(|slot| {
+                if let Some(browse) = slot.as_mut() {
+                    browse.finish_checksum(&id, result);
                 }
             });
         });
@@ -488,9 +597,18 @@ impl Panel {
             .size
             .is_some_and(|size| size > api::MAX_WEBDAV_DOWNLOAD_BYTES)
         {
-            status("文件超过 1 MiB 下载上限。").into_any()
+            status("文件超过 1 MiB 读取上限。").into_any()
         } else {
+            let checksum_root = root_id.clone();
+            let checksum_member = member_id.clone();
+            let checksum_child = child_id.clone();
             view! {
+                <button type="button" class="quiet" disabled=move || pending.get()
+                    on:click=move |_| {
+                        if !pending.get_untracked() {
+                            self.checksum(&checksum_root, &checksum_member, checksum_child.as_ref());
+                        }
+                    }>"读取 SHA-256"</button>
                 <button type="button" class="quiet" disabled=move || pending.get()
                     on:click=move |_| {
                         if !pending.get_untracked() {
@@ -516,6 +634,7 @@ impl Panel {
                     pending,
                 );
                 let member = browse.member.as_ref().map(|member| self.member_view(&browse.id, member, pending));
+                let checksum = browse.checksum.as_ref().map(checksum_details);
                 let download = browse.download.as_ref().map(|state| status(match state {
                     Download::Pending(_) => "正在读取下载内容…",
                     Download::Finished(Ok(())) => "已交给浏览器保存。",
@@ -528,6 +647,7 @@ impl Panel {
                         <h2 id="webdav-directory-heading">"WebDAV 根目录 · "<bdi>{title}</bdi></h2>
                         {root}
                         {member}
+                        {checksum}
                         {download}
                     </section>
                 })
@@ -664,6 +784,22 @@ impl Panel {
     }
 }
 
+fn checksum_details(checksum: &Checksum) -> AnyView {
+    match checksum {
+        Checksum::Pending(_) => status("正在读取文件并计算 SHA-256…").into_any(),
+        Checksum::Finished(Ok(receipt)) => {
+            let description = format!("本次读取的 SHA-256（{} 字节）", receipt.size);
+            let digest = receipt.sha256.clone();
+            view! {
+                <p class="configuration-message" role="status">{description} " " <code>{digest}</code></p>
+            }
+            .into_any()
+        }
+        Checksum::Finished(Err(Error::Http(413))) => status("文件超过 1 MiB 读取上限。").into_any(),
+        Checksum::Finished(Err(error)) => status(notice(error)).into_any(),
+    }
+}
+
 fn file_details(file: &FileEntry) -> impl IntoView + use<> {
     let size = file_size(file.size);
     let modified = file
@@ -733,6 +869,7 @@ mod tests {
             root: Some(Ok(listing)),
             member: None,
             download: None,
+            checksum: None,
         };
         assert!(
             browse
@@ -775,6 +912,7 @@ mod tests {
             root: Some(parse(json!([{"name": "团队 资料", "isDir": true}]))),
             member: None,
             download: None,
+            checksum: None,
         };
         let parent = browse.begin_member(&id, "团队 资料", true).unwrap();
         assert!(browse.begin_child_file(&id, &parent, "报告.txt").is_none());
@@ -816,6 +954,14 @@ mod tests {
         assert_eq!(verified.name, "报告.txt");
         assert_eq!(directory, Some("团队 资料"));
         assert!(browse.verified_file(&id, &parent, None).is_none());
+        let (checksum, request) = browse.begin_checksum(&id, &parent, Some(&file)).unwrap();
+        assert_eq!(
+            request.body,
+            json!({"name": "报告.txt", "parent": "团队 资料"})
+        );
+        assert_eq!(request.size, Some(12));
+        assert!(browse.file_request(&id, &parent, Some(&file)).is_none());
+        browse.finish_checksum(&checksum, Err(Error::BadResponse));
         assert!(
             browse
                 .verified_file(&Arc::new(()), &parent, Some(&file))
@@ -845,6 +991,7 @@ mod tests {
             root: Some(parse(json!([{"name": "a.txt", "isDir": false}]))),
             member: None,
             download: None,
+            checksum: None,
         };
         let member = browse.begin_member(&id, "a.txt", false).unwrap();
         assert!(browse.verified_file(&id, &member, None).is_none());
@@ -876,6 +1023,79 @@ mod tests {
         browse.finish_download(&download_id, || Err(Error::Http(403)));
         assert!(matches!(browse.root, Some(Err(Error::Http(403)))));
         assert!(browse.member.is_none());
+        assert!(browse.download.is_none());
+    }
+
+    #[test]
+    fn checksum_response_requires_the_selected_file_and_a_bounded_exact_digest() {
+        let digest = "0f".repeat(32);
+        let receipt = |name: &str, size, sha256: &str| {
+            serde_json::from_value::<ChecksumReceipt>(
+                json!({"name": name, "size": size, "sha256": sha256}),
+            )
+            .unwrap()
+            .validate("a.txt", Some(12))
+        };
+        assert_eq!(receipt("a.txt", 12_u64, &digest).unwrap().sha256, digest);
+        for invalid in [
+            receipt("b.txt", 12, &digest),
+            receipt("a.txt", 13, &digest),
+            receipt("a.txt", 12, &digest[..63]),
+            receipt("a.txt", 12, &"G".repeat(64)),
+        ] {
+            assert!(invalid.is_err());
+        }
+        assert!(
+            ChecksumReceipt {
+                name: "a.txt".into(),
+                size: api::MAX_WEBDAV_DOWNLOAD_BYTES + 1,
+                sha256: digest,
+            }
+            .validate("a.txt", None)
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn checksum_attempts_do_not_replace_current_state_with_a_stale_reply() {
+        let root_id = Arc::new(());
+        let mut browse = Browse {
+            id: root_id.clone(),
+            key: "mount".into(),
+            mount: "Trusted storage".into(),
+            root: Some(parse(json!([{"name": "a.txt", "isDir": false}]))),
+            member: None,
+            download: None,
+            checksum: None,
+        };
+        let member = browse.begin_member(&root_id, "a.txt", false).unwrap();
+        assert!(browse.begin_checksum(&root_id, &member, None).is_none());
+        browse.finish_member(
+            &member,
+            Ok(MemberDetails::File(FileEntry {
+                name: "a.txt".into(),
+                is_dir: false,
+                size: None,
+                modified: None,
+            })),
+        );
+        assert!(
+            browse
+                .begin_checksum(&Arc::new(()), &member, None)
+                .is_none()
+        );
+        let (old, request) = browse.begin_checksum(&root_id, &member, None).unwrap();
+        assert_eq!(request.body, json!({"name": "a.txt"}));
+        assert!(browse.pending());
+        browse.finish_checksum(&old, Err(Error::BadResponse));
+        let (current, _) = browse.begin_checksum(&root_id, &member, None).unwrap();
+        browse.finish_checksum(&old, Err(Error::Http(403)));
+        assert!(browse.pending());
+        assert!(matches!(browse.root, Some(Ok(_))));
+        browse.finish_checksum(&current, Err(Error::Http(403)));
+        assert!(matches!(browse.root, Some(Err(Error::Http(403)))));
+        assert!(browse.member.is_none());
+        assert!(browse.checksum.is_none());
         assert!(browse.download.is_none());
     }
 
