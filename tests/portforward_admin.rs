@@ -23,6 +23,7 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const RULES: &str = "/api/portforward/rules";
 const SETTINGS: &str = "/api/portforward/settings";
 const UDP_SESSION_USAGE: &str = "x-ferrumgate-udp-session-usage";
+const TCP_ACTIVE_CONNECTIONS: &str = "x-ferrumgate-tcp-active-connections";
 const GROUP: &str = "/api/portforward/rules-group";
 
 #[cfg(unix)]
@@ -193,6 +194,7 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
         call_with_headers(admin, Method::GET, SETTINGS, Some(&unrelated), None).await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(!headers.contains_key(UDP_SESSION_USAGE));
+    assert!(!headers.contains_key(TCP_ACTIVE_CONNECTIONS));
     let (status, before) = call(admin, Method::GET, RULES, Some(&read), None).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(before[0]["key"], "edge");
@@ -205,6 +207,7 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
     assert_eq!(headers["x-ferrumgate-saved-udp-max-sessions"], "0");
     assert_eq!(headers["x-ferrumgate-saved-udp-startup-limit"], "1024");
     assert_eq!(headers[UDP_SESSION_USAGE], "0/1024");
+    assert_eq!(headers[TCP_ACTIVE_CONNECTIONS], "0");
 
     let (status, schema) = call(admin, Method::GET, "/api/openapi.json", Some(&read), None).await?;
     assert_eq!(status, StatusCode::OK);
@@ -222,6 +225,11 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
     );
     assert_eq!(
         schema["paths"][SETTINGS]["get"]["responses"]["200"]["headers"][UDP_SESSION_USAGE]["schema"]
+            ["type"],
+        "string"
+    );
+    assert_eq!(
+        schema["paths"][SETTINGS]["get"]["responses"]["200"]["headers"][TCP_ACTIVE_CONNECTIONS]["schema"]
             ["type"],
         "string"
     );
@@ -248,6 +256,7 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
         call_with_headers(admin, Method::GET, SETTINGS, Some(&read), None).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[UDP_SESSION_USAGE], "1/1024");
+    assert_eq!(headers[TCP_ACTIVE_CONNECTIONS], "1");
 
     let group = json!({"keys": ["edge"], "group": "  Ops  "});
     let original = store.load_raw("portforward")?;
@@ -502,11 +511,27 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
             configured.min(4096).to_string()
         );
         assert!(headers[UDP_SESSION_USAGE].to_str()?.ends_with("/1024"));
+        assert_eq!(headers[TCP_ACTIVE_CONNECTIONS], "1");
     }
 
     forwarded.write_all(b"after!").await?;
     timeout(DEADLINE, upstream.read_exact(&mut buffer)).await??;
     assert_eq!(&buffer, b"after!");
+    drop(forwarded);
+    drop(upstream);
+    timeout(DEADLINE, async {
+        loop {
+            let (status, _, headers) =
+                call_with_headers(admin, Method::GET, SETTINGS, Some(&read), None).await?;
+            assert_eq!(status, StatusCode::OK);
+            if headers[TCP_ACTIVE_CONNECTIONS] == "0" {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("TCP relay activity did not return to zero after disconnect")??;
 
     let (status, _, login) = call_with_headers(
         admin,

@@ -229,6 +229,7 @@ pub struct ManagementReady {
     pub web_observations: Option<WebObservations>,
     pub directory_certificates: Option<DirectoryCertificates>,
     pub portforward_udp_budget: Option<crate::l4::portforward::SharedSessionBudget>,
+    pub portforward_tcp_usage: Option<crate::l4::portforward::TcpRelayUsage>,
     pub portforward_bans_active: bool,
     pub web_bans_active: bool,
 }
@@ -441,6 +442,7 @@ async fn serve_management_only_until(
             web_observations: None,
             directory_certificates: None,
             portforward_udp_budget: None,
+            portforward_tcp_usage: None,
             portforward_bans_active: false,
             web_bans_active: false,
         })
@@ -587,7 +589,7 @@ async fn serve_gateway(
     } else {
         None
     };
-    let l4 = if enabled.contains(L4::ID) {
+    let mut l4 = if enabled.contains(L4::ID) {
         Some(
             L4::prepare(
                 &tcp_rules,
@@ -600,6 +602,11 @@ async fn serve_gateway(
             .await
             .context("prepare portforward")?,
         )
+    } else {
+        None
+    };
+    let portforward_tcp_usage = if directory_config && ready.is_some() {
+        l4.as_mut().and_then(L4::observe_tcp)
     } else {
         None
     };
@@ -796,6 +803,7 @@ async fn serve_gateway(
                 .then(|| WebObservations(state.clone())),
             directory_certificates,
             portforward_udp_budget,
+            portforward_tcp_usage,
             portforward_bans_active,
             web_bans_active,
         });

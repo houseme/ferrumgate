@@ -34,12 +34,33 @@ pub(crate) struct ForwardStats {
 impl ForwardStats {
     pub fn open(&self) -> Active<'_> {
         self.total.fetch_add(1, Relaxed);
-        self.active.fetch_add(1, Relaxed);
-        Active(&self.active)
+        Active::open(&self.active)
+    }
+}
+
+/// Active admitted TCP relay tasks across the directory-mode listeners.
+#[derive(Clone, Default)]
+pub struct TcpRelayUsage(Arc<AtomicU64>);
+
+impl TcpRelayUsage {
+    /// Samples the active tasks including those still connecting upstream.
+    pub fn active(&self) -> u64 {
+        self.0.load(Relaxed)
+    }
+
+    pub(crate) fn open(&self) -> Active<'_> {
+        Active::open(&self.0)
     }
 }
 
 pub(crate) struct Active<'a>(&'a AtomicU64);
+
+impl<'a> Active<'a> {
+    fn open(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Relaxed);
+        Self(counter)
+    }
+}
 
 impl Drop for Active<'_> {
     fn drop(&mut self) {

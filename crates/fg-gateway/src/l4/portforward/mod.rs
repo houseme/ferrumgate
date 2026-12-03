@@ -8,7 +8,7 @@ pub mod routes;
 pub mod runtime;
 pub mod validate;
 
-pub use crate::udp_forward::SharedSessionBudget;
+pub use crate::{forward_metrics::TcpRelayUsage, udp_forward::SharedSessionBudget};
 pub use compile::{CompiledRule, Limits, RuleStats, compile};
 pub use model::{FileConfig, Protocol, ProxyProtocol, Rule, Settings};
 pub use routes::{RoutesState, mount};

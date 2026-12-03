@@ -16,7 +16,8 @@ use fg_auth::AccountManager;
 use fg_config::{ConfigStore, confirm::GuardedConfig};
 use fg_core::access_path::{PathRisk, RiskKind};
 use fg_gateway::l4::portforward::{
-    FileConfig, Protocol as ForwardProtocol, Rule, Settings, SharedSessionBudget, normalize,
+    FileConfig, Protocol as ForwardProtocol, Rule, Settings, SharedSessionBudget, TcpRelayUsage,
+    normalize,
     routes::{self, BatchEnable, Change, Enable, Failure, Group, Keys},
     startup_udp_session_limit,
 };
@@ -34,6 +35,7 @@ const TCP_APPEND_PREVIEW_DOMAIN: &[u8] = b"ferrumgate:portforward-tcp-append:v1\
 const UDP_APPEND_PREVIEW_DOMAIN: &[u8] = b"ferrumgate:portforward-udp-append:v1\0";
 const ACTIVATION: &str = "x-ferrumgate-activation";
 const UDP_SESSION_USAGE: &str = "x-ferrumgate-udp-session-usage";
+const TCP_ACTIVE_CONNECTIONS: &str = "x-ferrumgate-tcp-active-connections";
 const MAX_CONFIG_WORKERS: usize = 2;
 // The data-plane loader rejects portforward.json above 1 MiB.
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
@@ -324,6 +326,7 @@ pub(super) fn mount(
     preview_key: Option<[u8; 32]>,
     guarded: Option<(Arc<SettingsState>, Arc<AccountManager>)>,
     udp_budget: Option<SharedSessionBudget>,
+    tcp_usage: Option<TcpRelayUsage>,
 ) -> ApiRouter {
     let admin = Arc::new(PortforwardAdmin {
         store,
@@ -344,10 +347,15 @@ pub(super) fn mount(
             Method::GET,
             "/api/portforward/settings",
             "Get port forwarding settings",
-            RouteModels::default().response_header(
-                UDP_SESSION_USAGE,
-                "Occupied slots and startup limit of the directory runtime UDP session pool (active/limit)",
-            ),
+            RouteModels::default()
+                .response_header(
+                    UDP_SESSION_USAGE,
+                    "Occupied slots and startup limit of the directory runtime UDP session pool (active/limit)",
+                )
+                .response_header(
+                    TCP_ACTIVE_CONNECTIONS,
+                    "Number of admitted TCP relay tasks currently active, including upstream connection attempts",
+                ),
             move || {
                 settings.with_config(move |_, _, config| {
                     let configured = config.settings.max_udp_sessions;
@@ -366,6 +374,9 @@ pub(super) fn mount(
                         let usage = HeaderValue::from_str(&format!("{active}/{limit}"))
                             .expect("two decimal integers form a valid header");
                         headers.insert(UDP_SESSION_USAGE, usage);
+                    }
+                    if let Some(usage) = &tcp_usage {
+                        headers.insert(TCP_ACTIVE_CONNECTIONS, HeaderValue::from(usage.active()));
                     }
                     Ok((headers, Json(normalize(config).settings)))
                 })

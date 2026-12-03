@@ -18,6 +18,7 @@ use crate::{
 
 const SETTINGS_PATH: &str = "api/portforward/settings";
 const UDP_SESSION_USAGE: &str = "x-ferrumgate-udp-session-usage";
+const TCP_ACTIVE_CONNECTIONS: &str = "x-ferrumgate-tcp-active-connections";
 const MAX_LOADED_UDP_SESSIONS: u32 = 4096;
 const MAX_LISTENER_FINDINGS: usize = 128;
 const MAX_PATH_FINDINGS: usize = 8;
@@ -256,9 +257,17 @@ fn udp_session_usage(header: &str) -> Option<UdpSessionUsage> {
         .then_some(UdpSessionUsage { active, limit })
 }
 
+fn tcp_active_connections(header: &str) -> Option<u64> {
+    if !header.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    header.parse().ok()
+}
+
 struct PolicySnapshot {
     saved: SavedPolicy,
     udp: Option<UdpSessionUsage>,
+    tcp_active: Option<u64>,
 }
 
 fn load_policy(snapshot: RwSignal<Option<PolicySnapshot>>, read: RwSignal<PolicyRead>) {
@@ -267,13 +276,15 @@ fn load_policy(snapshot: RwSignal<Option<PolicySnapshot>>, read: RwSignal<Policy
     }
     read.set(PolicyRead::Pending);
     spawn_local(async move {
-        let result = api::get_with_header(SETTINGS_PATH, UDP_SESSION_USAGE).await;
+        let result =
+            api::get_with_headers(SETTINGS_PATH, [UDP_SESSION_USAGE, TCP_ACTIVE_CONNECTIONS]).await;
         batch(|| {
             let next = match result {
-                Ok((saved, header)) => {
+                Ok((saved, [udp, tcp])) => {
                     let _ = snapshot.try_set(Some(PolicySnapshot {
                         saved,
-                        udp: header.as_deref().and_then(udp_session_usage),
+                        udp: udp.as_deref().and_then(udp_session_usage),
+                        tcp_active: tcp.as_deref().and_then(tcp_active_connections),
                     }));
                     PolicyRead::Ready
                 }
@@ -327,8 +338,14 @@ fn SavedPolicyPanel() -> impl IntoView {
                 {move || snapshot.with(|value| value.as_ref().map(|snapshot| {
                     let active = snapshot.udp.map_or_else(|| "未提供".to_owned(), |usage| usage.active.to_string());
                     let limit = snapshot.udp.map_or_else(|| "未提供".to_owned(), |usage| usage.limit.to_string());
+                    let tcp_active = snapshot.tcp_active
+                        .map_or_else(|| "未提供".to_owned(), |active| active.to_string());
                     view! {
                         {saved_policy_view(&snapshot.saved)}
+                        <h3>"TCP 转发（读取时）"</h3>
+                        <dl class="perf-card-body perf-readings">
+                            <div><dt>"活动中继连接"</dt><dd>{tcp_active}</dd></div>
+                        </dl>
                         <h3>"UDP 会话池（读取时）"</h3>
                         <dl class="perf-card-body perf-readings">
                             <div><dt>"已占用会话槽位"</dt><dd>{active}</dd></div>
@@ -620,6 +637,19 @@ fn listen_label(address: &str, ports: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_activity_header_requires_an_unsigned_decimal() {
+        assert_eq!(tcp_active_connections("0"), Some(0));
+        assert_eq!(tcp_active_connections("8"), Some(8));
+        assert_eq!(
+            tcp_active_connections("18446744073709551615"),
+            Some(u64::MAX)
+        );
+        for invalid in ["", "-1", "+1", "1/2", " 1", "1, 2", "18446744073709551616"] {
+            assert_eq!(tcp_active_connections(invalid), None, "{invalid}");
+        }
+    }
 
     #[test]
     fn udp_pool_usage_requires_a_bounded_pair_from_one_read() {

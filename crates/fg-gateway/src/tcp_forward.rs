@@ -16,7 +16,7 @@ use tokio::{
 };
 
 use crate::{
-    forward_metrics::ForwardStats,
+    forward_metrics::{ForwardStats, TcpRelayUsage},
     forward_ports,
     l4::shared::{
         failover::dial_targets,
@@ -182,6 +182,7 @@ impl TcpForward {
         listener: TcpListener,
         mut drain: watch::Receiver<bool>,
         stats: Option<Arc<ForwardStats>>,
+        usage: Option<TcpRelayUsage>,
         targets_for: impl Fn(IpAddr) -> Option<Arc<[SocketAddr]>> + Send,
     ) {
         let quota = self
@@ -225,9 +226,11 @@ impl TcpForward {
                         None
                     };
                     let stats = stats.clone();
+                    let usage = usage.clone();
                     connections.spawn(async move {
                         let _lease = lease;
                         let _active = stats.as_deref().map(ForwardStats::open);
+                        let _managed_active = usage.as_ref().map(TcpRelayUsage::open);
                         let _ = timeout(self.connection_lifetime, relay(stream, peer, &targets, self.connect_timeout, self.first_data_timeout, self.proxy_protocol, stats.as_deref())).await;
                     });
                 }

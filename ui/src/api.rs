@@ -211,12 +211,21 @@ pub(crate) async fn get_with_header<T: DeserializeOwned>(
     path: &str,
     name: &str,
 ) -> Result<(T, Option<String>), Error> {
+    let (value, [header]) = get_with_headers(path, [name]).await?;
+    Ok((value, header))
+}
+
+pub(crate) async fn get_with_headers<T: DeserializeOwned, const N: usize>(
+    path: &str,
+    names: [&str; N],
+) -> Result<(T, [Option<String>; N]), Error> {
     let response = checked("GET", path, None, None).await?;
-    let value = response
-        .headers()
-        .get(name)
-        .map_err(|_| Error::BadResponse)?;
-    Ok((json(&response).await?, value))
+    let headers = response.headers();
+    let mut values = [const { None }; N];
+    for (value, name) in values.iter_mut().zip(names) {
+        *value = headers.get(name).map_err(|_| Error::BadResponse)?;
+    }
+    Ok((json(&response).await?, values))
 }
 
 pub(crate) async fn post_if_match<T: DeserializeOwned>(path: &str, id: &str) -> Result<T, Error> {

@@ -11,7 +11,7 @@ use tokio::{
 };
 
 use crate::{
-    forward_metrics::{self, ForwardStats, Series},
+    forward_metrics::{self, ForwardStats, Series, TcpRelayUsage},
     server::{Generation, GuardedListenerStartupError},
     tcp_forward::TcpForward,
     udp_forward::UdpForward,
@@ -21,6 +21,7 @@ pub(crate) struct L4 {
     tcp: Vec<(TcpForward, TcpListener)>,
     udp: Vec<(UdpForward, UdpSocket)>,
     metrics: Option<TcpListener>,
+    tcp_usage: Option<TcpRelayUsage>,
     state: Arc<ArcSwap<Generation>>,
     bans: Option<Arc<BanTable>>,
 }
@@ -70,6 +71,7 @@ impl L4 {
             tcp: tcp_listeners,
             udp: udp_sockets,
             metrics,
+            tcp_usage: None,
             state,
             bans,
         })
@@ -88,6 +90,18 @@ impl L4 {
             .as_ref()
             .map(TcpListener::local_addr)
             .transpose()
+    }
+
+    /// Exposes one shared TCP gauge to management if TCP listeners are bound.
+    pub fn observe_tcp(&mut self) -> Option<TcpRelayUsage> {
+        if self.tcp.is_empty() {
+            return None;
+        }
+        Some(
+            self.tcp_usage
+                .get_or_insert_with(TcpRelayUsage::default)
+                .clone(),
+        )
     }
 
     pub fn firewall_ports(&self) -> io::Result<Vec<fg_net::fwopen::Port>> {
@@ -180,10 +194,16 @@ impl Module for L4 {
             let listen = listener.local_addr()?;
             let stats = counters("tcp", listen);
             tracing::info!(%listen, "TCP forward ready");
-            forwarding.spawn(rule.serve(listener, drain.clone(), stats, move |ip| {
-                let generation = state.load();
-                permits(&generation, index, ip).then(|| generation.tcp_targets[index].clone())
-            }));
+            forwarding.spawn(rule.serve(
+                listener,
+                drain.clone(),
+                stats,
+                self.tcp_usage.clone(),
+                move |ip| {
+                    let generation = state.load();
+                    permits(&generation, index, ip).then(|| generation.tcp_targets[index].clone())
+                },
+            ));
         }
         let metrics = self
             .metrics
