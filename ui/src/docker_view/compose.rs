@@ -85,35 +85,63 @@ struct Container {
     #[serde(default, rename = "imageId", deserialize_with = "read_image_digest")]
     image_id: Option<String>,
     #[serde(default, deserialize_with = "read_replica_health")]
-    health: Option<ReplicaHealth>,
+    health: ReplicaHealth,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ReplicaHealth {
     Starting,
     Healthy,
     Unhealthy,
+    #[default]
+    Unreported,
 }
 
 impl ReplicaHealth {
+    const ALL: [Self; 4] = [
+        Self::Healthy,
+        Self::Unhealthy,
+        Self::Starting,
+        Self::Unreported,
+    ];
+
+    fn value(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Healthy => "healthy",
+            Self::Unhealthy => "unhealthy",
+            Self::Unreported => "unreported",
+        }
+    }
+
+    fn from_value(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|health| health.value() == value)
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Starting => "健康检查初始化中",
             Self::Healthy => "健康",
             Self::Unhealthy => "不健康",
+            Self::Unreported => "健康未报告",
         }
     }
 }
 
 fn read_replica_health<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<ReplicaHealth>, D::Error> {
+) -> Result<ReplicaHealth, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(match value.as_str() {
-        Some("starting") => Some(ReplicaHealth::Starting),
-        Some("healthy") => Some(ReplicaHealth::Healthy),
-        Some("unhealthy") => Some(ReplicaHealth::Unhealthy),
-        _ => None,
+    Ok(value
+        .as_str()
+        .and_then(ReplicaHealth::from_value)
+        .unwrap_or_default())
+}
+
+fn replica_health_counts(containers: &[Container]) -> [(ReplicaHealth, usize); 4] {
+    ReplicaHealth::ALL.map(|health| {
+        let count = containers.iter().filter(|row| row.health == health).count();
+        (health, count)
     })
 }
 
@@ -492,6 +520,13 @@ fn service_table(
             let status = service.status.label();
             let count = service.counts.container_count;
             let running = service.counts.running_containers;
+            let health_filter = RwSignal::new(None::<ReplicaHealth>);
+            let health_counts = replica_health_counts(&service.containers);
+            let health_summary = health_counts
+                .iter()
+                .map(|(health, count)| format!("{} {count}", health.label()))
+                .collect::<Vec<_>>()
+                .join(" · ");
             let distinct = service
                 .containers
                 .iter()
@@ -515,12 +550,11 @@ fn service_table(
                         id: id.clone(),
                     };
                     let state = container_state_label(&container.state);
-                    let health = container.health.map(ReplicaHealth::label);
+                    let health = container.health;
                     let image = container.image_id.clone();
                     view! {
-                        <li>
-                            <code style="overflow-wrap:anywhere">{id}</code>" · "{state}
-                            {health.map(|label| view! { " · "{label} })}
+                        <li hidden=move || health_filter.get().is_some_and(|filter| filter != health)>
+                            <code style="overflow-wrap:anywhere">{id}</code>" · "{state}" · "{health.label()}
                             <div>{match image {
                                 Some(image) => view! {
                                     "镜像 ID "<code style="overflow-wrap:anywhere">{image}</code>
@@ -536,9 +570,24 @@ fn service_table(
                 .collect_view();
             view! {
                 <tr><th scope="row">{service.name.clone()}</th><td>{status}</td>
-                    <td>{running}</td><td>{count}</td>
+                    <td>{running}</td><td>{count}</td><td>{health_summary}</td>
                     <td><details>
                         <summary>{format!("{distinct} 种镜像，{missing} 个容器未报告镜像")}</summary>
+                        <div class="list-toolbar">
+                            <label>
+                                "筛选副本健康状态"
+                                <select on:change=move |event| {
+                                    health_filter.set(ReplicaHealth::from_value(&event_target_value(&event)));
+                                }>
+                                    <option value="all">"全部"</option>
+                                    {ReplicaHealth::ALL.into_iter().map(|health| view! {
+                                        <option value=health.value()>{health.label()}</option>
+                                    }).collect_view()}
+                                </select>
+                            </label>
+                        </div>
+                        {move || health_filter.get().is_some_and(|filter| health_counts.contains(&(filter, 0)))
+                            .then(|| view! { <p class="list-empty" role="status">"暂无符合筛选的副本。"</p> })}
                         <ul>{containers}</ul>
                     </details></td>
                 </tr>
@@ -549,13 +598,15 @@ fn service_table(
         <div class="table-scroll">
             <table aria-label="Compose 服务">
                 <thead><tr><th scope="col">"服务"</th><th scope="col">"状态"</th>
-                    <th scope="col">"运行容器数"</th><th scope="col">"容器总数"</th><th scope="col">"容器和镜像"</th>
+                    <th scope="col">"运行容器数"</th><th scope="col">"容器总数"</th>
+                    <th scope="col">"副本健康"</th><th scope="col">"容器和镜像"</th>
                 </tr></thead>
                 <tbody>{rendered}</tbody>
             </table>
         </div>
         {pager.controls("Compose 服务分页", rows.len(), page.number, page.count)}
-    }.into_any()
+    }
+    .into_any()
 }
 
 #[cfg(test)]
@@ -723,18 +774,51 @@ mod tests {
             }))
             .unwrap()
             .health
-            .map(ReplicaHealth::label)
+            .label()
         };
-        assert_eq!(row(json!("starting")), Some("健康检查初始化中"));
-        assert_eq!(row(json!("healthy")), Some("健康"));
-        assert_eq!(row(json!("unhealthy")), Some("不健康"));
+        assert_eq!(row(json!("starting")), "健康检查初始化中");
+        assert_eq!(row(json!("healthy")), "健康");
+        assert_eq!(row(json!("unhealthy")), "不健康");
         for value in [
             json!(null),
             json!("none"),
             json!("private-health-probe-output"),
             json!({"Status": "healthy", "Log": "private"}),
         ] {
-            assert_eq!(row(value), None);
+            assert_eq!(row(value), "健康未报告");
         }
+    }
+
+    #[test]
+    fn replica_health_counts_keep_unreported_and_zero_separate_from_lifecycle() {
+        let rows = serde_json::from_value(json!([{
+            "name":"web","status":"partial","containerCount":4,"runningContainers":3,
+            "containers":[
+                {"id":"a".repeat(64),"state":"running","health":"healthy"},
+                {"id":"b".repeat(64),"state":"running","health":"starting"},
+                {"id":"c".repeat(64),"state":"running"},
+                {"id":"d".repeat(64),"state":"exited","health":"invalid"},
+            ],
+        }]))
+        .unwrap();
+        let services = service_snapshot(rows).unwrap();
+        assert_eq!(
+            replica_health_counts(&services[0].containers),
+            [
+                (ReplicaHealth::Healthy, 1),
+                (ReplicaHealth::Unhealthy, 0),
+                (ReplicaHealth::Starting, 1),
+                (ReplicaHealth::Unreported, 2),
+            ]
+        );
+        assert_eq!(
+            ReplicaHealth::from_value("healthy"),
+            Some(ReplicaHealth::Healthy)
+        );
+        assert_eq!(
+            ReplicaHealth::from_value("unreported"),
+            Some(ReplicaHealth::Unreported)
+        );
+        assert_eq!(ReplicaHealth::from_value("HEALTHY"), None);
     }
 }
