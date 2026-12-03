@@ -111,6 +111,7 @@ impl LocalDownloads {
         name: String,
         expected: [u8; 32],
         expected_bytes: Option<u64>,
+        expected_revision: Option<String>,
         cancel: &CancellationToken,
     ) -> Result<(bool, u64), ManagerError> {
         if parse_backup_timestamp(&name).is_none() {
@@ -126,6 +127,10 @@ impl LocalDownloads {
                 return Err(verification_canceled());
             }
             let (mut file, before) = open_download_archive(&config_dir, &name, expected_bytes)?;
+            if expected_revision.is_some_and(|revision| revision != before.archive_revision(&name))
+            {
+                return Err(ManagerError::ArchiveRevisionChanged);
+            }
             let mut hash = Sha256::new();
             let mut buffer = [0; ARCHIVE_READ_CHUNK];
             let mut remaining = before.size;
@@ -334,7 +339,16 @@ impl LocalDownloads {
     pub(crate) fn local_metadata(&self) -> Result<Vec<BackupEntry>, ManagerError> {
         let mut entries = self.scan_local_archives(
             |name| validate::is_valid_backup_filename(name).then(|| parse_backup_timestamp(name)),
-            |name, timestamp, stat| {
+            |name, timestamp, stat, owner| {
+                let archive_revision = if timestamp.is_some()
+                    && stat.st_uid == owner
+                    && stat.st_nlink == 1
+                    && stat.st_mode & 0o077 == 0
+                {
+                    FileSnapshot::from_stat(&stat).map(|snapshot| snapshot.archive_revision(name))
+                } else {
+                    None
+                };
                 let created_at = timestamp
                     .or_else(|| {
                         OffsetDateTime::from_unix_timestamp_nanos(
@@ -351,6 +365,7 @@ impl LocalDownloads {
                     encrypted: name.ends_with(".enc"),
                     sha256: String::new(),
                     target: BackupTarget::Local,
+                    archive_revision,
                 }
             },
         )?;
@@ -366,7 +381,7 @@ impl LocalDownloads {
     pub(crate) fn retention_candidates(
         &self,
     ) -> Result<Vec<(RetentionCandidate, Option<u64>)>, ManagerError> {
-        self.scan_local_archives(parse_backup_timestamp, |name, created_at, stat| {
+        self.scan_local_archives(parse_backup_timestamp, |name, created_at, stat, _| {
             (
                 RetentionCandidate {
                     name: name.into(),
@@ -380,7 +395,7 @@ impl LocalDownloads {
     fn scan_local_archives<K, T>(
         &self,
         select: impl Fn(&str) -> Option<K>,
-        project: impl Fn(&str, K, Stat) -> T,
+        project: impl Fn(&str, K, Stat, u32) -> T,
     ) -> Result<Vec<T>, ManagerError> {
         let owner = self.config_dir.metadata().map_err(io_error)?.uid();
         let Some(directory) = open_local_directory(&self.config_dir, owner)? else {
@@ -413,7 +428,7 @@ impl LocalDownloads {
                 Err(error) => return Err(open_error(error)),
             };
             if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile {
-                archives.push(project(basename, key, stat));
+                archives.push(project(basename, key, stat, owner));
             }
         }
         Ok(archives)
@@ -495,6 +510,26 @@ impl FileSnapshot {
         }
     }
 
+    #[allow(
+        clippy::useless_conversion,
+        reason = "rustix Stat field widths vary across Unix targets"
+    )]
+    fn from_stat(stat: &Stat) -> Option<Self> {
+        Some(Self {
+            device: stat.st_dev.try_into().ok()?,
+            inode: stat.st_ino.try_into().ok()?,
+            size: stat.st_size.try_into().ok()?,
+            mtime: (
+                stat.st_mtime.try_into().ok()?,
+                stat.st_mtime_nsec.try_into().ok()?,
+            ),
+            ctime: (
+                stat.st_ctime.try_into().ok()?,
+                stat.st_ctime_nsec.try_into().ok()?,
+            ),
+        })
+    }
+
     fn matches(&self, after: &Metadata, allow_unlinked: bool) -> bool {
         self.device == after.dev()
             && self.inode == after.ino()
@@ -513,6 +548,14 @@ impl FileSnapshot {
         revision.update(self.mtime.1.to_be_bytes());
         revision.update(self.ctime.0.to_be_bytes());
         revision.update(self.ctime.1.to_be_bytes());
+    }
+
+    fn archive_revision(&self, name: &str) -> String {
+        let mut revision = Sha256::new();
+        revision.update(b"ferrumgate-local-backup-archive-v1\0");
+        self.update_revision(&mut revision);
+        revision.update(name.as_bytes());
+        archive::encode_hex(&revision.finalize())
     }
 }
 
@@ -778,7 +821,7 @@ mod tests {
         ));
         assert!(matches!(
             downloads
-                .verify_archive(NAME.into(), [0; 32], None, &CancellationToken::new())
+                .verify_archive(NAME.into(), [0; 32], None, None, &CancellationToken::new())
                 .await,
             Err(ManagerError::Conflict(_))
         ));
@@ -849,22 +892,77 @@ mod tests {
         cancel.cancel();
         assert!(matches!(
             downloads
-                .verify_archive(NAME.into(), [0; 32], None, &cancel)
+                .verify_archive(NAME.into(), [0; 32], None, None, &cancel)
                 .await,
             Err(ManagerError::Conflict(_))
         ));
         assert!(matches!(
             downloads
-                .verify_archive(NAME.into(), [0; 32], None, &CancellationToken::new())
+                .verify_archive(NAME.into(), [0; 32], None, None, &CancellationToken::new())
                 .await,
             Err(ManagerError::BadRequest(_))
         ));
         assert!(matches!(
             downloads
-                .verify_archive(NAME.into(), [0; 32], Some(0), &CancellationToken::new())
+                .verify_archive(
+                    NAME.into(),
+                    [0; 32],
+                    Some(0),
+                    None,
+                    &CancellationToken::new()
+                )
                 .await,
             Err(ManagerError::ArchiveSizeChanged)
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verification_rejects_a_same_size_same_mtime_replacement() -> anyhow::Result<()> {
+        let config = tempfile::tempdir()?;
+        let directory = config.path().join(limits::LOCAL_BACKUP_DIR);
+        DirBuilder::new().mode(0o700).create(&directory)?;
+        let path = directory.join(NAME);
+        let modified = std::time::UNIX_EPOCH + Duration::from_secs(900);
+        write_private(&path, b"first")?;
+        File::open(&path)?.set_modified(modified)?;
+        let downloads = LocalDownloads::open(config.path())?;
+        let revision = downloads
+            .local_metadata()?
+            .remove(0)
+            .archive_revision
+            .unwrap();
+        let expected: [u8; 32] = Sha256::digest(b"first").into();
+        let cancel = CancellationToken::new();
+        assert_eq!(
+            downloads
+                .verify_archive(
+                    NAME.into(),
+                    expected,
+                    Some(5),
+                    Some(revision.clone()),
+                    &cancel
+                )
+                .await?,
+            (true, 5)
+        );
+
+        // Keep the original inode allocated so the replacement cannot reuse it.
+        fs::rename(&path, directory.join(".previous"))?;
+        write_private(&path, b"other")?;
+        File::open(&path)?.set_modified(modified)?;
+        assert!(matches!(
+            downloads
+                .verify_archive(NAME.into(), expected, Some(5), Some(revision), &cancel)
+                .await,
+            Err(ManagerError::ArchiveRevisionChanged)
+        ));
+        assert_eq!(
+            downloads
+                .verify_archive(NAME.into(), expected, Some(5), None, &cancel)
+                .await?,
+            (false, 5)
+        );
         Ok(())
     }
 

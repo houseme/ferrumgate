@@ -334,6 +334,11 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         assert_eq!(list["backups"][0]["name"], name);
         assert_eq!(list["backups"][0]["sha256"], "");
         assert_eq!(list["backups"][0]["target"], "local");
+        let revision = list["backups"][0]["archiveRevision"]
+            .as_str()
+            .context("listed archive revision")?;
+        assert_eq!(revision.len(), 64);
+        assert!(revision.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
         assert_eq!(list["localDownloadAvailable"], cfg!(unix));
         let backups_dir = dir.path().join("backups");
         use std::os::unix::fs::PermissionsExt as _;
@@ -419,7 +424,9 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         assert_eq!(response.status, StatusCode::OK);
         assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
         check_receipt(&body, true)?;
-        let selected = json!({"sha256": digest, "expectedBytes": bytes.len()});
+        let selected = json!({
+            "sha256": digest, "expectedBytes": bytes.len(), "expectedRevision": revision
+        });
         let (response, body) = send_once(
             address,
             verify(&archive_path, None, Some(&admin_cookie), selected)?,
@@ -440,6 +447,20 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             json!({"error": "backup archive size changed"})
         );
 
+        let stale_revision = json!({
+            "sha256": digest, "expectedBytes": bytes.len(), "expectedRevision": "0".repeat(64)
+        });
+        let (response, body) = send_once(
+            address,
+            verify(&archive_path, None, Some(&admin_cookie), stale_revision)?,
+        )
+        .await?;
+        assert_eq!(response.status, StatusCode::CONFLICT);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"error": "backup archive revision changed"})
+        );
+
         let other = json!({
             "sha256": fg_backup::archive::sha256_hex(b"other archive"),
             "expectedBytes": bytes.len()
@@ -454,6 +475,10 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         check_receipt(&body, false)?;
         for (input, expected) in [
             (json!({"sha256": "z".repeat(64)}), StatusCode::BAD_REQUEST),
+            (
+                json!({"sha256": digest, "expectedRevision": "A".repeat(64)}),
+                StatusCode::BAD_REQUEST,
+            ),
             (
                 json!({"sha256": digest, "extra": true}),
                 StatusCode::BAD_REQUEST,

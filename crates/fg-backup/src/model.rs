@@ -185,6 +185,9 @@ pub struct BackupEntry {
     pub encrypted: bool,
     pub sha256: String,
     pub target: BackupTarget,
+    /// Opaque metadata revision for an eligible local archive observed in the listing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive_revision: Option<String>,
 }
 
 /// Result of a completed SHA-256 comparison against one opened archive.

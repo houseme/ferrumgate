@@ -301,6 +301,7 @@ struct BackupEntry {
     created_at: String,
     encrypted: bool,
     target: Option<BackupTarget>,
+    archive_revision: Option<String>,
 }
 
 impl BackupEntry {
@@ -568,6 +569,7 @@ struct ArchiveToVerify {
     name: String,
     path: String,
     size: u64,
+    revision: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -581,6 +583,8 @@ struct VerificationState {
 struct VerificationRequest {
     sha256: String,
     expected_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_revision: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -1286,9 +1290,19 @@ fn archive_table(
                     }
                 })
             }).flatten();
-            let verify_action = administrator.then(|| {
+            let valid_revision = entry.archive_revision.as_ref().is_none_or(|revision| {
+                revision.len() == 64 && revision
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            });
+            let verify_action = (administrator && valid_revision).then(|| {
                 verification_path(&entry.name).map(|path| {
-                    let archive = ArchiveToVerify { name: entry.name.clone(), path, size: entry.size };
+                    let archive = ArchiveToVerify {
+                        name: entry.name.clone(),
+                        path,
+                        size: entry.size,
+                        revision: entry.archive_revision.clone(),
+                    };
                     let label = format!("核验 SHA-256 · {}", archive.name);
                     view! {
                         <button class="quiet" type="button" aria-label=label
@@ -1537,12 +1551,14 @@ fn VerificationPanel(
         });
         let path = archive.path.clone();
         let expected_bytes = archive.size;
+        let expected_revision = archive.revision.clone();
         spawn_local(async move {
             let response = api::post_with_signal::<VerificationResult>(
                 &path,
                 &VerificationRequest {
                     sha256,
                     expected_bytes,
+                    expected_revision,
                 },
                 signal.clone(),
             )
@@ -2657,6 +2673,7 @@ mod tests {
                     created_at: "2026-12-01T00:00:00Z".into(),
                     encrypted: index % 2 == 0,
                     target: Some(BackupTarget::Local),
+                    archive_revision: None,
                 })
                 .collect(),
             local_download_available: true,
@@ -2728,6 +2745,7 @@ mod tests {
             created_at: "2026-12-02T00:00:00Z".into(),
             encrypted: false,
             target: Some(BackupTarget::Local),
+            archive_revision: None,
         });
         let ordered_names = |order: ArchiveOrder| {
             let mut rows = entries.each_ref();
@@ -2768,6 +2786,7 @@ mod tests {
             created_at: "2026-12-01T00:00:00Z".into(),
             encrypted: false,
             target: Some(BackupTarget::Local),
+            archive_revision: None,
         };
         assert_eq!(
             preflight_path(&entry).as_deref(),
@@ -2845,9 +2864,23 @@ mod tests {
             serde_json::to_value(VerificationRequest {
                 sha256: "a".repeat(64),
                 expected_bytes: 12,
+                expected_revision: None,
             })
             .unwrap(),
             serde_json::json!({"sha256": "a".repeat(64), "expectedBytes": 12})
+        );
+        assert_eq!(
+            serde_json::to_value(VerificationRequest {
+                sha256: "a".repeat(64),
+                expected_bytes: 12,
+                expected_revision: Some("b".repeat(64)),
+            })
+            .unwrap(),
+            serde_json::json!({
+                "sha256": "a".repeat(64),
+                "expectedBytes": 12,
+                "expectedRevision": "b".repeat(64)
+            })
         );
 
         let invalid: VerificationResult = serde_json::from_str(

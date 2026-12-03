@@ -117,6 +117,9 @@ struct ArchiveVerification {
     sha256: String,
     /// Size from the selected archive listing, checked before hashing.
     expected_bytes: Option<u64>,
+    /// Opaque metadata revision from the selected archive listing, checked before hashing.
+    #[schemars(length(min = 64, max = 64), regex(pattern = "^[0-9a-f]{64}$"))]
+    expected_revision: Option<String>,
 }
 
 #[cfg(unix)]
@@ -403,13 +406,29 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                             "sha256 must contain 64 hexadecimal digits",
                         ));
                     }
+                    if body.expected_revision.as_ref().is_some_and(|revision| {
+                        revision.len() != 64
+                            || !revision
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    }) {
+                        return Err(ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            "expectedRevision must contain 64 lowercase hexadecimal digits",
+                        ));
+                    }
                     let (digit_pairs, _) = body.sha256.as_bytes().as_chunks::<2>();
                     for (digit_pair, byte) in digit_pairs.iter().zip(&mut expected) {
                         let digits = std::str::from_utf8(digit_pair).expect("validated ASCII hex");
                         *byte = u8::from_str_radix(digits, 16).expect("validated hex byte");
                     }
                     verify
-                        .verify_local_archive(name, expected, body.expected_bytes)
+                        .verify_local_archive(
+                            name,
+                            expected,
+                            body.expected_bytes,
+                            body.expected_revision,
+                        )
                         .await
                         .map(|receipt| {
                             (
@@ -930,6 +949,9 @@ fn preflight_error(error: ManagerError) -> ApiError {
         ManagerError::NotFound(_) => (StatusCode::NOT_FOUND, "backup not found"),
         ManagerError::Forbidden(_) => (StatusCode::FORBIDDEN, "backup not accessible"),
         ManagerError::ArchiveSizeChanged => (StatusCode::CONFLICT, "backup archive size changed"),
+        ManagerError::ArchiveRevisionChanged => {
+            (StatusCode::CONFLICT, "backup archive revision changed")
+        }
         ManagerError::UploadTimedOut => (StatusCode::REQUEST_TIMEOUT, "backup upload timed out"),
         ManagerError::Restore(RestoreError::PayloadTooLarge { .. }) => (
             StatusCode::PAYLOAD_TOO_LARGE,

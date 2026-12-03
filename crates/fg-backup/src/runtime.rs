@@ -73,6 +73,7 @@ pub enum ManagerError {
     NotFound(String),
     Conflict(String),
     ArchiveSizeChanged,
+    ArchiveRevisionChanged,
     Forbidden(String),
     StorageUnavailable(String),
     Io(String),
@@ -95,6 +96,7 @@ impl fmt::Display for ManagerError {
             Self::NotFound(msg) => write!(f, "{msg}"),
             Self::Conflict(msg) => write!(f, "{msg}"),
             Self::ArchiveSizeChanged => f.write_str("backup archive size changed"),
+            Self::ArchiveRevisionChanged => f.write_str("backup archive revision changed"),
             Self::Forbidden(msg) => write!(f, "{msg}"),
             Self::StorageUnavailable(msg) => write!(f, "{msg}"),
             Self::Io(msg) => write!(f, "{msg}"),
@@ -681,6 +683,7 @@ impl BackupManager {
             encrypted: settings.encrypt,
             sha256,
             target: settings.target,
+            archive_revision: None,
         };
         Ok((entry, pruned))
     }
@@ -801,6 +804,7 @@ impl BackupManager {
                         created_at: format_rfc3339(created_dt),
                         sha256,
                         target: BackupTarget::Mount,
+                        archive_revision: None,
                     });
                 }
                 entries.sort_by(|a, b| {
@@ -913,10 +917,17 @@ impl BackupManager {
         name: String,
         digest: [u8; 32],
         expected_bytes: Option<u64>,
+        expected_revision: Option<String>,
     ) -> std::result::Result<ArchiveVerificationReceipt, ManagerError> {
         let (matches, bytes) = self
             .downloads
-            .verify_archive(name, digest, expected_bytes, &self.cancel)
+            .verify_archive(
+                name,
+                digest,
+                expected_bytes,
+                expected_revision,
+                &self.cancel,
+            )
             .await?;
         Ok(ArchiveVerificationReceipt {
             matches,
@@ -2051,6 +2062,7 @@ fn list_local_backups(
             created_at: format_rfc3339(created_dt),
             sha256,
             target: BackupTarget::Local,
+            archive_revision: None,
         });
     }
 
