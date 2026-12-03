@@ -2,9 +2,9 @@ use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
 
-use super::{Error, Task, TaskEdit, TaskKind, TaskList, api, task_by_key, task_path};
-
-const MAX_TIMEOUT: u16 = 600;
+use super::{
+    Error, HTTP_TIMEOUT_MAX, Task, TaskEdit, TaskKind, TaskList, api, task_by_key, task_path,
+};
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 struct Timeout {
@@ -31,12 +31,12 @@ fn parse_timeout(value: &str) -> Option<u16> {
     value
         .parse::<u16>()
         .ok()
-        .filter(|seconds| (1..=MAX_TIMEOUT).contains(seconds))
+        .filter(|seconds| (1..=HTTP_TIMEOUT_MAX).contains(seconds))
 }
 
 async fn read_timeout(path: &str) -> Result<Timeout, Error> {
     let value: Timeout = api::get(path).await?;
-    if !(1..=MAX_TIMEOUT).contains(&value.timeout) {
+    if !(1..=HTTP_TIMEOUT_MAX).contains(&value.timeout) {
         return Err(Error::BadResponse);
     }
     Ok(value)

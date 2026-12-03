@@ -1,0 +1,256 @@
+use leptos::prelude::*;
+use serde::{Deserialize, Serialize};
+use wasm_bindgen_futures::spawn_local;
+
+use super::{Error, HTTP_TIMEOUT_MAX, Task, TaskKind, api, task_path, utc_timestamp_key};
+
+const CHANGED: &str = "刚才查看的执行已结束或变更。请重新读取当前执行。";
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct Execution {
+    id: String,
+    started: String,
+    timeout: u16,
+    manual: bool,
+}
+
+#[derive(Deserialize)]
+struct Snapshot {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    execution: Option<Execution>,
+}
+
+impl Snapshot {
+    fn validate(self) -> Result<Option<Execution>, Error> {
+        if self.execution.as_ref().is_some_and(|run| {
+            run.id.len() != 32
+                || !run
+                    .id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                || utc_timestamp_key(&run.started).is_none()
+                || !(1..=HTTP_TIMEOUT_MAX).contains(&run.timeout)
+        }) {
+            return Err(Error::BadResponse);
+        }
+        Ok(self.execution)
+    }
+}
+
+#[derive(Serialize)]
+struct Cancellation<'a> {
+    id: &'a str,
+}
+
+#[derive(Deserialize)]
+struct Receipt {
+    cancelled: bool,
+}
+
+async fn read_execution(path: &str) -> Result<Option<Execution>, Error> {
+    api::get::<Snapshot>(path).await?.validate()
+}
+
+enum State {
+    Unread,
+    Busy(&'static str),
+    Active(Execution),
+    Message(&'static str),
+}
+
+pub(super) fn panel(
+    task: &Task,
+    administrator: bool,
+    expanded: RwSignal<Option<String>>,
+    saving: RwSignal<bool>,
+) -> Option<AnyView> {
+    if !matches!(task.kind, TaskKind::Http) {
+        return None;
+    }
+    let path = task_path(&task.key, "http-execution")?;
+    let selection = StoredValue::new((task.key.clone(), path));
+    let state = RwSignal::new(State::Unread);
+    let load = move |_| {
+        if state.with_untracked(|value| matches!(value, State::Busy(_))) || saving.get_untracked() {
+            return;
+        }
+        let path = selection.with_value(|(_, path)| path.clone());
+        state.set(State::Busy("正在读取当前 HTTP 执行…"));
+        spawn_local(async move {
+            let next = match read_execution(&path).await {
+                Ok(Some(run)) => State::Active(run),
+                Ok(None) => State::Message("当前没有 HTTP 执行。"),
+                Err(error) => State::Message(error_notice(&error)),
+            };
+            let _ = state.try_set(next);
+        });
+    };
+    let cancel = move |_| {
+        if !administrator || saving.get_untracked() {
+            return;
+        }
+        let Some(expected) = state.with_untracked(|value| match value {
+            State::Active(run) => Some(run.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let (key, path) = selection.get_value();
+        batch(|| {
+            state.set(State::Busy("正在核对准备取消的 HTTP 执行…"));
+            saving.set(true);
+        });
+        spawn_local(async move {
+            let current = read_execution(&path).await;
+            if expanded.try_with_untracked(|selected| selected.as_ref() == Some(&key)) != Some(true)
+                || state.try_with_untracked(|_| ()).is_none()
+            {
+                let _ = saving.try_set(false);
+                return;
+            }
+            let notice = match current {
+                Ok(Some(current)) if current == expected => {
+                    let receipt = api::post::<Receipt>(
+                        &format!("{path}/cancel"),
+                        &Cancellation { id: &expected.id },
+                    )
+                    .await;
+                    let readback = read_execution(&path).await;
+                    outcome_notice(receipt, readback, &expected.id)
+                }
+                Ok(_) => CHANGED,
+                Err(error) => error_notice(&error),
+            };
+            batch(|| {
+                let _ = state.try_set(State::Message(notice));
+                let _ = saving.try_set(false);
+            });
+        });
+    };
+    Some(
+        view! {
+            <div class="perf-card-body" aria-label="当前 HTTP 执行">
+                <button type="button" class="quiet"
+                    disabled=move || saving.get() || state.with(|value| matches!(value, State::Busy(_)))
+                    on:click=load>
+                    {move || if state.with(|value| matches!(value, State::Unread)) {
+                        "读取当前 HTTP 执行"
+                    } else {
+                        "重新读取当前 HTTP 执行"
+                    }}
+                </button>
+                {move || state.with(|value| match value {
+                    State::Unread => ().into_any(),
+                    State::Busy(message) | State::Message(message) =>
+                        view! { <p class="notice" role="status">{*message}</p> }.into_any(),
+                    State::Active(run) => {
+                        let started = run.started.clone();
+                        let datetime = started.clone();
+                        let timeout = format!("{} 秒", run.timeout);
+                        let trigger = if run.manual { "手动" } else { "定时" };
+                        view! {
+                            <dl class="metrics">
+                                <div><dt>"本次执行的开始时间 (UTC)"</dt>
+                                    <dd><time datetime=datetime>{started}</time></dd></div>
+                                <div><dt>"超时"</dt><dd>{timeout}</dd></div>
+                                <div><dt>"触发方式"</dt><dd>{trigger}</dd></div>
+                            </dl>
+                            {administrator.then(|| view! {
+                                <button type="button" disabled=move || saving.get() on:click=cancel>
+                                    "确认取消本次 HTTP 执行"
+                                </button>
+                            })}
+                        }.into_any()
+                    }
+                })}
+            </div>
+        }
+        .into_any(),
+    )
+}
+
+fn error_notice(error: &Error) -> &'static str {
+    match error {
+        Error::Http(401) => "会话已失效，请重新登录。",
+        Error::Http(403) => "当前会话无权操作 HTTP 执行。",
+        Error::Http(404 | 405) => "任务不存在，或此实例未提供 HTTP 执行接口。",
+        Error::Http(409) => CHANGED,
+        _ => error.notice(),
+    }
+}
+
+fn outcome_notice(
+    receipt: Result<Receipt, Error>,
+    readback: Result<Option<Execution>, Error>,
+    expected_id: &str,
+) -> &'static str {
+    match receipt {
+        Ok(Receipt { cancelled: true }) => match readback {
+            Ok(current) if current.as_ref().is_none_or(|run| run.id != expected_id) => {
+                "已受理取消，回读确认原执行已停止。"
+            }
+            Ok(_) => "已受理取消，原执行仍在结束中。请重新读取当前执行。",
+            Err(_) => "已受理取消。当前状态读取失败，请重新读取。",
+        },
+        Err(error @ Error::Http(401 | 403 | 404 | 405 | 409)) => error_notice(&error),
+        _ => "无法确认取消结果。请重新读取当前执行。",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn sample() -> Value {
+        json!({
+            "id": "01ab".repeat(8),
+            "started": "2026-12-03T03:04:05.123Z",
+            "manual": true,
+            "timeout": 30
+        })
+    }
+
+    #[test]
+    fn only_complete_live_execution_metadata_arms_cancellation() {
+        let validate = |value| {
+            serde_json::from_value::<Snapshot>(value)
+                .unwrap()
+                .validate()
+        };
+        assert_eq!(validate(json!({"execution": null})).unwrap(), None);
+        assert!(serde_json::from_value::<Snapshot>(json!({})).is_err());
+        let parsed = validate(json!({"execution": sample()})).unwrap().unwrap();
+        assert!(parsed.manual);
+        for (name, value) in [
+            ("id", json!("A".repeat(32))),
+            ("id", json!("01ab")),
+            ("started", json!("now")),
+            ("timeout", json!(0)),
+            ("timeout", json!(601)),
+        ] {
+            let mut invalid = sample();
+            invalid[name] = value;
+            assert!(validate(json!({"execution": invalid})).is_err());
+        }
+        assert_eq!(
+            serde_json::to_value(Cancellation { id: &parsed.id }).unwrap(),
+            json!({"id": sample()["id"]})
+        );
+    }
+
+    #[test]
+    fn cancellation_receipt_and_readback_distinguish_old_and_new_execution_ids() {
+        let execution = serde_json::from_value::<Execution>(sample()).unwrap();
+        let accepted = || Ok(Receipt { cancelled: true });
+        let outcome = |receipt, readback| outcome_notice(receipt, readback, &execution.id);
+        assert!(outcome(accepted(), Ok(None)).contains("已停止"));
+        assert!(outcome(accepted(), Ok(Some(execution.clone()))).contains("仍在结束中"));
+        let mut next = execution.clone();
+        next.id = "ab".repeat(16);
+        assert!(outcome(accepted(), Ok(Some(next))).contains("原执行已停止"));
+        assert!(outcome(accepted(), Err(Error::Connection)).contains("读取失败"));
+        assert_eq!(outcome(Err(Error::Http(409)), Ok(None)), CHANGED);
+        assert!(outcome(Ok(Receipt { cancelled: false }), Ok(None)).contains("无法确认"));
+    }
+}

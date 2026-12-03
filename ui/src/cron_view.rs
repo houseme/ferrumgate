@@ -10,6 +10,7 @@ use crate::{
 };
 
 mod cleanup;
+mod http_execution;
 mod http_timeout_editor;
 mod schedule_editor;
 
@@ -20,6 +21,7 @@ const REMARK_MAX_CHARS: usize = 512;
 const PREVIEW_MAX_OCCURRENCES: u8 = 5;
 const TASK_HISTORY_LIMIT: usize = 20;
 const SPEC_MAX_BYTES: usize = 256;
+const HTTP_TIMEOUT_MAX: u16 = 600;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,6 +125,22 @@ struct HistoryRecord {
     success: bool,
     manual: bool,
     skipped: bool,
+    #[serde(default)]
+    cancelled: bool,
+}
+
+impl HistoryRecord {
+    fn outcome(&self) -> &'static str {
+        if self.cancelled {
+            "已取消"
+        } else if self.skipped {
+            "已跳过"
+        } else if self.success {
+            "成功"
+        } else {
+            "失败"
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -161,6 +179,7 @@ impl RunLogEntry {
             "succeeded" => "成功",
             "failed" => "失败",
             "skipped" => "已跳过",
+            "cancelled" => "已取消",
             _ => return None,
         };
         Some((&self.time, [kind, trigger, outcome]))
@@ -429,7 +448,7 @@ pub fn CronView(administrator: bool) -> impl IntoView {
             </section>
             {move || expanded.get().and_then(|key| tasks.with(|value| {
                 let task = task_by_key(value.as_ref()?.as_ref().ok()?, &key)?;
-                Some(history_view(task))
+                Some(history_view(task, administrator, expanded, saving))
             }))}
             {move || editing.get().and_then(|edit| tasks.with_untracked(|value| {
                 let rows = value.as_ref()?.as_ref().ok()?;
@@ -589,11 +608,17 @@ fn task_row(
     }
 }
 
-fn history_view(task: &Task) -> impl IntoView + use<> {
+fn history_view(
+    task: &Task,
+    administrator: bool,
+    expanded: RwSignal<Option<String>>,
+    saving: RwSignal<bool>,
+) -> impl IntoView + use<> {
     let title = format!("执行记录 · {}", task.name);
     let kind = task.kind.label();
     let group = task.group_label().to_owned();
     let timer = task.timer().view();
+    let execution = http_execution::panel(task, administrator, expanded, saving);
     let body = if task.history.is_empty() {
         view! { <p class="list-empty">"暂无执行记录。"</p> }.into_any()
     } else {
@@ -601,13 +626,7 @@ fn history_view(task: &Task) -> impl IntoView + use<> {
             let started = entry.started.clone();
             let elapsed = format!("{} ms", entry.duration_ms);
             let trigger = if entry.manual { "手动" } else { "定时" };
-            let outcome = if entry.skipped {
-                "已跳过"
-            } else if entry.success {
-                "成功"
-            } else {
-                "失败"
-            };
+            let outcome = entry.outcome();
             view! { <tr><td>{started}</td><td>{elapsed}</td><td>{trigger}</td><td>{outcome}</td></tr> }
         }).collect_view();
         view! {
@@ -632,6 +651,7 @@ fn history_view(task: &Task) -> impl IntoView + use<> {
                 <div><dt>"分组"</dt><dd>{group}</dd></div>
                 <div><dt>"下次运行（UTC）"</dt><dd>{timer}</dd></div>
             </dl>
+            {execution}
             {body}
         </section>
     }
@@ -947,6 +967,12 @@ mod tests {
             payload(&event).summary(),
             Some(("2026-12-01T03:04:05.123Z", ["命令", "手动", "已跳过"]))
         );
+        event["fields"]["kind"] = "http".into();
+        event["fields"]["status"] = "cancelled".into();
+        assert_eq!(
+            payload(&event).summary(),
+            Some(("2026-12-01T03:04:05.123Z", ["HTTP", "手动", "已取消"]))
+        );
 
         for (field, text) in [
             ("time", "fixture-private-command"),
@@ -960,5 +986,20 @@ mod tests {
         assert!(payload(&event).summary().is_none());
         event.as_object_mut().unwrap().remove("fields");
         assert!(payload(&event).summary().is_none());
+    }
+
+    #[test]
+    fn execution_history_displays_cancellation_and_accepts_legacy_records() {
+        let mut record = serde_json::json!({
+            "started": "2026-12-03T03:04:05Z",
+            "durationMs": 10,
+            "manual": true,
+            "success": false,
+            "skipped": false
+        });
+        let parse = |record| serde_json::from_value::<HistoryRecord>(record).unwrap();
+        assert_eq!(parse(record.clone()).outcome(), "失败");
+        record["cancelled"] = true.into();
+        assert_eq!(parse(record).outcome(), "已取消");
     }
 }
