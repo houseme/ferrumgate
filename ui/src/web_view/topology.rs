@@ -188,6 +188,10 @@ fn site_kind(kind: &str) -> &'static str {
     }
 }
 
+fn parse_listener_selection(value: &str, listeners: usize) -> Option<usize> {
+    value.parse().ok().filter(|index| *index < listeners)
+}
+
 fn show_snapshot(snapshot: &Snapshot) -> AnyView {
     let sampled_at = snapshot
         .sampled_at_unix_ms
@@ -208,6 +212,33 @@ fn show_snapshot(snapshot: &Snapshot) -> AnyView {
         .into_any();
     }
     let active = snapshot.active_requests;
+    let listener_count = snapshot.listeners.len();
+    // The selection belongs to this ready snapshot and is dropped while refreshing.
+    let selected_listener = RwSignal::new(None::<usize>);
+    let listener_filter = (listener_count > 1).then(|| {
+        let options = snapshot
+            .listeners
+            .iter()
+            .enumerate()
+            .map(|(index, listener)| {
+                let name = node_label("监听器", &listener.key, index + 1);
+                view! { <option value=index.to_string()>{name}</option> }
+            })
+            .collect_view();
+        view! {
+            <div class="list-toolbar">
+                <label for="web-topology-listener">"显示监听器"</label>
+                <select id="web-topology-listener"
+                    prop:value=move || selected_listener.get().map(|index| index.to_string()).unwrap_or_default()
+                    on:change=move |event| {
+                        selected_listener.set(parse_listener_selection(&event_target_value(&event), listener_count));
+                    }>
+                    <option value="">"全部监听器"</option>
+                    {options}
+                </select>
+            </div>
+        }
+    });
     let groups = snapshot
         .listeners
         .iter()
@@ -236,7 +267,7 @@ fn show_snapshot(snapshot: &Snapshot) -> AnyView {
                 })
                 .collect_view();
             view! {
-                <tbody>
+                <tbody hidden=move || selected_listener.get().is_some_and(|selected| selected != index)>
                     <tr>
                         <th scope="rowgroup" colspan="2">{listener_name}</th>
                         <td>{listener_active}</td>
@@ -251,6 +282,7 @@ fn show_snapshot(snapshot: &Snapshot) -> AnyView {
     view! {
         {sampled_at}
         <p>"全局处理中请求 "{active}</p>
+        {listener_filter}
         <div class="configuration-table">
             <table aria-label="Web 运行拓扑计数">
                 <thead><tr><th scope="col">"节点"</th><th scope="col">"站点类型"</th>
@@ -284,6 +316,16 @@ fn status_cells(counts: StatusCounts) -> impl IntoView {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn listener_selection_uses_only_indices_in_the_loaded_snapshot() {
+        assert_eq!(parse_listener_selection("0", 2), Some(0));
+        assert_eq!(parse_listener_selection("1", 2), Some(1));
+        for value in ["", "2", "-1", "edge", "1/2", "999999999999999999999999"] {
+            assert_eq!(parse_listener_selection(value, 2), None, "{value}");
+        }
+        assert_eq!(parse_listener_selection("0", 0), None);
+    }
 
     #[test]
     fn snapshot_uses_anonymous_counts_and_listener_local_site_keys() {
