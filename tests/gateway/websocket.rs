@@ -20,10 +20,6 @@ use tokio_tungstenite::{
 
 use super::common::*;
 
-#[expect(
-    clippy::result_large_err,
-    reason = "the Tungstenite callback owns its HTTP rejection response"
-)]
 pub(super) async fn echo(
     io: impl AsyncRead + AsyncWrite + Unpin,
     closed: Arc<Notify>,
