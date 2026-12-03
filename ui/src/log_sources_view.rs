@@ -112,15 +112,25 @@ fn encoded_source(index: usize) -> Option<String> {
 struct SourceFilter {
     level: Option<SourceLevel>,
     from: String,
+    from_time: String,
     to: String,
+    to_time: String,
 }
 
 impl SourceFilter {
     fn validation_notice(&self) -> Option<&'static str> {
         if !valid_date(&self.from) || !valid_date(&self.to) {
             Some("请输入有效的 UTC 日期。")
-        } else if !self.from.is_empty() && !self.to.is_empty() && self.from > self.to {
-            Some("结束日期必须等于或晚于起始日期。")
+        } else if !valid_minute(&self.from, &self.from_time)
+            || !valid_minute(&self.to, &self.to_time)
+        {
+            Some("请先指定日期，再输入有效的 UTC 时间。")
+        } else if !self.from.is_empty()
+            && !self.to.is_empty()
+            && (self.from.as_str(), bound_minute(&self.from_time, "00:00"))
+                > (self.to.as_str(), bound_minute(&self.to_time, "23:59"))
+        {
+            Some("结束时间必须等于或晚于起始时间。")
         } else {
             None
         }
@@ -134,23 +144,59 @@ impl SourceFilter {
         if !self.from.is_empty() {
             path.push_str("&from=");
             path.push_str(&self.from);
-            path.push_str("T00:00:00Z");
+            path.push('T');
+            path.push_str(bound_minute(&self.from_time, "00:00"));
+            path.push_str(":00Z");
         }
         if !self.to.is_empty() {
             path.push_str("&to=");
             path.push_str(&self.to);
-            path.push_str("T23:59:59.999999999Z");
+            path.push('T');
+            path.push_str(bound_minute(&self.to_time, "23:59"));
+            path.push_str(":59.999999999Z");
         }
     }
 
     fn label(&self) -> String {
         let level = self.level.map_or("全部级别", |level| level.label());
-        match (self.from.as_str(), self.to.as_str()) {
+        let from = date_label(&self.from, &self.from_time);
+        let to = date_label(&self.to, &self.to_time);
+        let inclusive = if self.to_time.is_empty() {
+            "（UTC）"
+        } else {
+            "（UTC，含结束分钟）"
+        };
+        match (from.as_ref(), to.as_ref()) {
             ("", "") => level.to_owned(),
-            ("", to) => format!("{level}，截至 {to}（UTC）"),
+            ("", to) => format!("{level}，截至 {to}{inclusive}"),
             (from, "") => format!("{level}，自 {from} 起（UTC）"),
-            (from, to) => format!("{level}，{from} 至 {to}（UTC）"),
+            (from, to) => format!("{level}，{from} 至 {to}{inclusive}"),
         }
+    }
+}
+
+fn valid_minute(date: &str, time: &str) -> bool {
+    if time.is_empty() {
+        return true;
+    }
+    let bytes = time.as_bytes();
+    !date.is_empty()
+        && matches!(
+            bytes,
+            [b'0'..=b'2', b'0'..=b'9', b':', b'0'..=b'5', b'0'..=b'9']
+        )
+        && bytes[..2] < b"24"[..]
+}
+
+fn bound_minute<'a>(time: &'a str, default: &'a str) -> &'a str {
+    if time.is_empty() { default } else { time }
+}
+
+fn date_label<'a>(date: &'a str, time: &str) -> std::borrow::Cow<'a, str> {
+    if time.is_empty() {
+        date.into()
+    } else {
+        format!("{date} {time}").into()
     }
 }
 
@@ -423,7 +469,20 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                                 prop:value=move || filter.with(|filter| filter.from.clone())
                                 disabled=move || busy.get()
                                 on:input=move |event| {
-                                    filter.update(|filter| filter.from = event_target_value(&event));
+                                    filter.update(|filter| {
+                                        filter.from = event_target_value(&event);
+                                        if filter.from.is_empty() {
+                                            filter.from_time.clear();
+                                        }
+                                    });
+                                    validation.set(None);
+                                }/>
+                            <label for="log-source-from-time">"起始时间（UTC）"</label>
+                            <input id="log-source-from-time" type="time" step="60"
+                                prop:value=move || filter.with(|filter| filter.from_time.clone())
+                                disabled=move || busy.get() || filter.with(|filter| filter.from.is_empty())
+                                on:input=move |event| {
+                                    filter.update(|filter| filter.from_time = event_target_value(&event));
                                     validation.set(None);
                                 }/>
                             <label for="log-source-to">"结束日期（UTC）"</label>
@@ -431,7 +490,20 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                                 prop:value=move || filter.with(|filter| filter.to.clone())
                                 disabled=move || busy.get()
                                 on:input=move |event| {
-                                    filter.update(|filter| filter.to = event_target_value(&event));
+                                    filter.update(|filter| {
+                                        filter.to = event_target_value(&event);
+                                        if filter.to.is_empty() {
+                                            filter.to_time.clear();
+                                        }
+                                    });
+                                    validation.set(None);
+                                }/>
+                            <label for="log-source-to-time">"结束时间（UTC，含该分钟）"</label>
+                            <input id="log-source-to-time" type="time" step="60"
+                                prop:value=move || filter.with(|filter| filter.to_time.clone())
+                                disabled=move || busy.get() || filter.with(|filter| filter.to.is_empty())
+                                on:input=move |event| {
+                                    filter.update(|filter| filter.to_time = event_target_value(&event));
                                     validation.set(None);
                                 }/>
                             <button id="log-source-read" type="button" class="quiet"
@@ -624,6 +696,7 @@ mod tests {
             level: Some(SourceLevel::Warn),
             from: "2024-02-29".into(),
             to: "2024-02-29".into(),
+            ..Default::default()
         };
         let query = "source=fgate&exactLevel=warn&from=2024-02-29T00:00:00Z&to=2024-02-29T23:59:59.999999999Z";
         assert_eq!(
@@ -656,6 +729,59 @@ mod tests {
             source_records_path(0, &draft, None).as_deref(),
             Some("api/logs?source=fgate&limit=25&exactLevel=warn&from=2024-02-29T00:00:00Z")
         );
+    }
+
+    #[test]
+    fn minute_bounds_are_inclusive_and_shared_by_queries_paging_and_exports() {
+        let filter = SourceFilter {
+            from: "2024-02-29".into(),
+            from_time: "07:09".into(),
+            to: "2024-02-29".into(),
+            to_time: "07:09".into(),
+            ..Default::default()
+        };
+        let bounds = "&from=2024-02-29T07:09:00Z&to=2024-02-29T07:09:59.999999999Z";
+        assert_eq!(
+            source_records_path(0, &filter, None).unwrap(),
+            format!("api/logs?source=fgate&limit=25{bounds}")
+        );
+        assert_eq!(
+            source_records_path(0, &filter, NonZeroU64::new(42)).unwrap(),
+            format!("api/logs?source=fgate&limit=25{bounds}&before=42")
+        );
+        let [csv, jsonl] = export_paths(0, &filter).unwrap();
+        assert_eq!(
+            csv.1,
+            format!("api/logs/export?source=fgate{bounds}&format=csv")
+        );
+        assert_eq!(
+            jsonl.1,
+            format!("api/logs/export?source=fgate{bounds}&format=jsonl")
+        );
+        assert!(filter.label().contains("含结束分钟"));
+    }
+
+    #[test]
+    fn minute_bounds_reject_orphan_malformed_and_reversed_input() {
+        for (from, from_time, to, to_time) in [
+            ("", "07:09", "", ""),
+            ("", "", "", "07:09"),
+            ("2024-02-29", "24:00", "", ""),
+            ("2024-02-29", "07:60", "", ""),
+            ("2024-02-29", "07:09:00", "", ""),
+            ("2024-02-29", "07:09&x=1", "", ""),
+            ("2024-02-29", "07:10", "2024-02-29", "07:09"),
+        ] {
+            let filter = SourceFilter {
+                from: from.into(),
+                from_time: from_time.into(),
+                to: to.into(),
+                to_time: to_time.into(),
+                ..Default::default()
+            };
+            assert!(source_records_path(0, &filter, None).is_none());
+            assert!(export_paths(0, &filter).is_none());
+        }
     }
 
     #[test]
