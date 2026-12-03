@@ -5947,3 +5947,5 @@ Chrome 在 Unix 目录管理模式下通过协议分流热追加。预检前后�
 管理台从最终源码重新编译，367 项宿主测试和 Wasm 严格 Clippy 通过，离线制品可在真实浏览器加载。Chrome 验证联合备份恢复只发出一次应用请求，三个保存字段同时更新且备份启用状态保持原值。停用 Webhook 草稿的浏览器流程核对取消清空、确认前原值及确认后的脱敏回显，3 次 GET 和 1 次 PUT 均返回 200，渠道保持停用。Cron 页面用 3 次状态读取和 1 次确认取消结束已观察的执行，本机 HTTP 上游收到断开，排程保持原值。
 
 macOS arm64 与 Rust stable 1.100.1 锁定离线全量通过 3,370 项，35 项默认忽略。另有 20 项 Pebble 回环与 15 项管理 API 契约通过。工作区全目标严格 Clippy、格式、差异和 Actionlint 通过。Windows 专用的 `windows-service 0.8.1` 及其传递依赖 `widestring 1.2.1` 已按锁定依赖树核对，许可、来源及禁用依赖检查通过。
+
+首次 Windows CI 在运行原生 CLI 前发现 systemd 部署快照被 Git 检出为 CRLF，导致原有逐字节断言失败。为该部署文件明确固定 LF，保留既有逐字节断言及真实 Windows CI 路径。[首次 Windows 作业](https://github.com/houseme/ferrumgate/actions/runs/47017262102)
