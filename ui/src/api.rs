@@ -290,11 +290,17 @@ pub(crate) async fn post_webdav_download(
     data: &impl Serialize,
     expected_size: Option<u64>,
     expected_range: Option<&str>,
-) -> Result<web_sys::Blob, Error> {
+    expected_revision: Option<&str>,
+) -> Result<(web_sys::Blob, Option<String>), Error> {
     let response = checked("POST", path, Some(encode(data)?), None).await?;
     let headers = response.headers();
     let get = |name| headers.get(name).map_err(|_| Error::BadResponse);
     check_webdav_download_range(expected_range, get("x-ferrumgate-file-range")?.as_deref())?;
+    let revision = check_webdav_download_revision(
+        expected_range.is_some(),
+        expected_revision,
+        get("x-ferrumgate-file-revision")?,
+    )?;
     let length = webdav_download_length(
         response.status(),
         get("Content-Type")?.as_deref(),
@@ -310,7 +316,26 @@ pub(crate) async fn post_webdav_download(
     if blob.size() != f64::from(length) {
         return Err(Error::BadResponse);
     }
-    Ok(blob)
+    Ok((blob, revision))
+}
+
+fn check_webdav_download_revision(
+    ranged: bool,
+    expected: Option<&str>,
+    received: Option<String>,
+) -> Result<Option<String>, Error> {
+    if (!ranged && received.is_some())
+        || expected.is_some_and(|expected| received.as_deref() != Some(expected))
+        || received.as_ref().is_some_and(|value| {
+            value.len() != 64
+                || !value
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    {
+        return Err(Error::BadResponse);
+    }
+    Ok(received)
 }
 
 fn check_webdav_download_range(
@@ -982,7 +1007,38 @@ async fn json<T: DeserializeOwned>(response: &Response) -> Result<T, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BackupPassword, check_webdav_download_range, webdav_download_length};
+    use super::{
+        BackupPassword, check_webdav_download_range, check_webdav_download_revision,
+        webdav_download_length,
+    };
+
+    #[test]
+    fn webdav_range_revision_does_not_silently_downgrade() {
+        let first = "af".repeat(32);
+        let other = "0b".repeat(32);
+        assert_eq!(
+            check_webdav_download_revision(true, None, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            check_webdav_download_revision(true, None, Some(first.clone())).unwrap(),
+            Some(first.clone())
+        );
+        assert_eq!(
+            check_webdav_download_revision(true, Some(&first), Some(first.clone())).unwrap(),
+            Some(first.clone())
+        );
+        assert!(check_webdav_download_revision(true, Some(&first), None).is_err());
+        assert!(check_webdav_download_revision(true, Some(&first), Some(other)).is_err());
+        for invalid in [
+            first.to_uppercase(),
+            first[..63].to_owned(),
+            format!("{first}, {first}"),
+        ] {
+            assert!(check_webdav_download_revision(true, None, Some(invalid)).is_err());
+        }
+        assert!(check_webdav_download_revision(false, None, Some(first)).is_err());
+    }
 
     #[test]
     fn webdav_range_response_must_echo_the_exact_requested_extent_and_total() {

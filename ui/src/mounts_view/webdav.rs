@@ -149,6 +149,7 @@ struct Browse {
     root: Option<Result<Listing, Error>>,
     member: Option<MemberRead>,
     download: Option<Download>,
+    range_revision: RangeRevision,
     checksum: Option<Checksum>,
 }
 
@@ -170,6 +171,26 @@ enum Download {
     Finished(Result<(), Error>),
 }
 
+#[derive(Default)]
+enum RangeRevision {
+    #[default]
+    Unchecked,
+    Unavailable,
+    Pinned(String),
+    Stale,
+}
+
+impl RangeRevision {
+    fn guidance(&self) -> Option<&'static str> {
+        match self {
+            Self::Unchecked => None,
+            Self::Unavailable => Some("服务端未提供文件版本，本次范围只能独立使用。"),
+            Self::Pinned(_) => Some("后续范围读取将核对已固定的文件版本。"),
+            Self::Stale => Some("请重新读取文件元数据，再下载新的范围。"),
+        }
+    }
+}
+
 enum Checksum {
     Pending(Arc<()>),
     Finished(Result<ChecksumReceipt, Error>),
@@ -180,6 +201,7 @@ struct FileRequest {
     size: Option<u64>,
     body: serde_json::Value,
     range: Option<String>,
+    expected_revision: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -256,6 +278,7 @@ impl Browse {
         }
         let member_id = Arc::new(());
         self.download = None;
+        self.range_revision = RangeRevision::Unchecked;
         self.checksum = None;
         self.member = Some(MemberRead {
             id: member_id.clone(),
@@ -304,6 +327,7 @@ impl Browse {
         }
         let file_id = Arc::new(());
         self.download = None;
+        self.range_revision = RangeRevision::Unchecked;
         self.checksum = None;
         parent.child_file = Some(ChildFileRead {
             id: file_id.clone(),
@@ -387,15 +411,24 @@ impl Browse {
             None => json!({"name": &file.name}),
         };
         if let Some(range) = range {
+            let expected_revision = match &self.range_revision {
+                RangeRevision::Pinned(revision) => Some(revision.clone()),
+                RangeRevision::Stale => return None,
+                RangeRevision::Unchecked | RangeRevision::Unavailable => None,
+            };
             let total = file.size?;
             let end = range.end(total)?;
             body["offset"] = json!(range.offset);
             body["length"] = json!(range.length);
+            if let Some(revision) = &expected_revision {
+                body["expectedRevision"] = json!(revision);
+            }
             return Some(FileRequest {
                 name: range_filename(&file.name, range.offset, end),
                 size: Some(range.length),
                 body,
                 range: Some(format!("bytes {}-{end}/{total}", range.offset)),
+                expected_revision,
             });
         }
         if file
@@ -409,10 +442,16 @@ impl Browse {
             size: file.size,
             body,
             range: None,
+            expected_revision: None,
         })
     }
 
-    fn finish_download(&mut self, requested: &Arc<()>, save: impl FnOnce() -> Result<(), Error>) {
+    fn finish_download(
+        &mut self,
+        requested: &Arc<()>,
+        ranged: bool,
+        save: impl FnOnce() -> Result<Option<String>, Error>,
+    ) {
         if !matches!(&self.download, Some(Download::Pending(id)) if Arc::ptr_eq(id, requested)) {
             return;
         }
@@ -421,9 +460,22 @@ impl Browse {
                 self.root = Some(Err(error));
                 self.member = None;
                 self.download = None;
+                self.range_revision = RangeRevision::Unchecked;
                 self.checksum = None;
             }
-            outcome => self.download = Some(Download::Finished(outcome)),
+            Ok(revision) => {
+                if ranged {
+                    self.range_revision =
+                        revision.map_or(RangeRevision::Unavailable, RangeRevision::Pinned);
+                }
+                self.download = Some(Download::Finished(Ok(())));
+            }
+            Err(error) => {
+                if ranged && matches!(error, Error::Http(409 | 416) | Error::BadResponse) {
+                    self.range_revision = RangeRevision::Stale;
+                }
+                self.download = Some(Download::Finished(Err(error)));
+            }
         }
     }
 
@@ -448,6 +500,7 @@ impl Browse {
                 self.root = Some(Err(error));
                 self.member = None;
                 self.download = None;
+                self.range_revision = RangeRevision::Unchecked;
                 self.checksum = None;
             }
             outcome => self.checksum = Some(Checksum::Finished(outcome)),
@@ -505,6 +558,7 @@ impl Panel {
                     root: None,
                     member: None,
                     download: None,
+                    range_revision: RangeRevision::default(),
                     checksum: None,
                 });
             })
@@ -622,11 +676,16 @@ impl Panel {
                 &request.body,
                 request.size,
                 request.range.as_deref(),
+                request.expected_revision.as_deref(),
             )
             .await;
             self.0.try_update(|slot| {
                 if let Some(browse) = slot.as_mut() {
-                    browse.finish_download(&id, || api::save_blob(&result?, &request.name));
+                    browse.finish_download(&id, range.is_some(), || {
+                        let (blob, revision) = result?;
+                        api::save_blob(&blob, &request.name)?;
+                        Ok(revision)
+                    });
                 }
             });
         });
@@ -663,6 +722,7 @@ impl Panel {
         member_id: &Arc<()>,
         child_id: Option<&Arc<()>>,
         file: &FileEntry,
+        revision: &RangeRevision,
         pending: Memo<bool>,
     ) -> impl IntoView + use<> {
         let root_id = root_id.clone();
@@ -674,6 +734,7 @@ impl Panel {
                 root_id.clone(),
                 member_id.clone(),
                 child_id.clone(),
+                revision,
                 pending,
             )
         });
@@ -711,15 +772,18 @@ impl Panel {
         root_id: Arc<()>,
         member_id: Arc<()>,
         child_id: Option<Arc<()>>,
+        revision: &RangeRevision,
         pending: Memo<bool>,
     ) -> impl IntoView + use<> {
         let offset = NodeRef::<html::Input>::new();
         let length = NodeRef::<html::Input>::new();
         let invalid = RwSignal::new(false);
+        let blocked = matches!(revision, RangeRevision::Stale);
+        let guidance = revision.guidance().map(status);
         let submit =
             move |event: leptos::ev::SubmitEvent| {
                 event.prevent_default();
-                if pending.get_untracked() {
+                if blocked || pending.get_untracked() {
                     return;
                 }
                 let range = offset.get_untracked().zip(length.get_untracked()).and_then(
@@ -731,20 +795,21 @@ impl Panel {
                 }
             };
         view! {
+            {guidance}
             <details>
                 <summary>"下载指定字节范围"</summary>
                 <p class="help">"按文件大小指定一段，最多 1 MiB。服务端须能核对本次读取的文件版本。"</p>
                 <form class="configuration-toolbar" on:submit=submit>
                     <label>"字节偏移（从 0 开始）"
                         <input type="text" inputmode="numeric" maxlength="20" value="0" required
-                            node_ref=offset disabled=move || pending.get()/>
+                            node_ref=offset disabled=move || blocked || pending.get()/>
                     </label>
                     <label>"字节数"
                         <input type="text" inputmode="numeric" maxlength="7" required
                             value=total.min(api::MAX_WEBDAV_DOWNLOAD_BYTES).to_string()
-                            node_ref=length disabled=move || pending.get()/>
+                            node_ref=length disabled=move || blocked || pending.get()/>
                     </label>
-                    <button type="submit" class="quiet" disabled=move || pending.get()>"下载此范围"</button>
+                    <button type="submit" class="quiet" disabled=move || blocked || pending.get()>"下载此范围"</button>
                 </form>
                 {move || invalid.get().then(|| status("请输入文件范围内的整数偏移和字节数，每段最多 1 MiB。"))}
             </details>
@@ -763,12 +828,15 @@ impl Panel {
                     None,
                     pending,
                 );
-                let member = browse.member.as_ref().map(|member| self.member_view(&browse.id, member, pending));
+                let member = browse.member.as_ref().map(|member| {
+                    self.member_view(&browse.id, member, &browse.range_revision, pending)
+                });
                 let checksum = browse.checksum.as_ref().map(checksum_details);
                 let download = browse.download.as_ref().map(|state| status(match state {
                     Download::Pending(_) => "正在读取下载内容…",
                     Download::Finished(Ok(())) => "已交给浏览器保存。",
                     Download::Finished(Err(Error::Http(413))) => "请求超过 1 MiB 下载上限。",
+                    Download::Finished(Err(Error::Http(409))) => "文件版本已变化，请重新读取文件元数据。",
                     Download::Finished(Err(Error::Http(416))) => "文件大小或范围已变化，请重新读取文件元数据。",
                     Download::Finished(Err(error)) => notice(error),
                 }));
@@ -871,6 +939,7 @@ impl Panel {
         self,
         id: &Arc<()>,
         member: &MemberRead,
+        revision: &RangeRevision,
         pending: Memo<bool>,
     ) -> impl IntoView + use<> {
         let name = member.name.clone();
@@ -895,7 +964,7 @@ impl Panel {
                         None => status("正在读取所选文件元数据…").into_any(),
                         Some(Err(error)) => status(notice(error)).into_any(),
                         Some(Ok(entry)) => self
-                            .file_view(id, &member.id, Some(&file.id), entry, pending)
+                            .file_view(id, &member.id, Some(&file.id), entry, revision, pending)
                             .into_any(),
                     };
                     let name = file.name.clone();
@@ -908,7 +977,7 @@ impl Panel {
                 .into_any()
             }
             Some(Ok(MemberDetails::File(file))) => self
-                .file_view(id, &member.id, None, file, pending)
+                .file_view(id, &member.id, None, file, revision, pending)
                 .into_any(),
         };
         view! { <h3>{heading}" · "<bdi>{name}</bdi></h3>{details} }
@@ -1000,6 +1069,7 @@ mod tests {
             root: Some(Ok(listing)),
             member: None,
             download: None,
+            range_revision: RangeRevision::default(),
             checksum: None,
         };
         assert!(
@@ -1043,6 +1113,7 @@ mod tests {
             root: Some(parse(json!([{"name": "团队 资料", "isDir": true}]))),
             member: None,
             download: None,
+            range_revision: RangeRevision::default(),
             checksum: None,
         };
         let parent = browse.begin_member(&id, "团队 资料", true).unwrap();
@@ -1114,7 +1185,9 @@ mod tests {
                 .is_none()
         );
 
+        browse.range_revision = RangeRevision::Pinned("ab".repeat(32));
         let reopened = browse.begin_member(&id, "团队 资料", true).unwrap();
+        assert!(matches!(browse.range_revision, RangeRevision::Unchecked));
         browse.finish_member(&reopened, Ok(MemberDetails::Directory(child_listing())));
         assert!(browse.begin_child_file(&id, &parent, "报告.txt").is_none());
         let (new_file, _) = browse.begin_child_file(&id, &reopened, "报告.txt").unwrap();
@@ -1169,6 +1242,7 @@ mod tests {
             root: Some(parse(json!([{"name": "a.txt", "isDir": false}]))),
             member: None,
             download: None,
+            range_revision: RangeRevision::default(),
             checksum: None,
         };
         let member = browse.begin_member(&id, "a.txt", false).unwrap();
@@ -1215,12 +1289,93 @@ mod tests {
         browse.download = Some(Download::Pending(download_id.clone()));
         assert!(browse.pending());
         assert!(browse.begin_member(&id, "a.txt", false).is_none());
-        browse.finish_download(&Arc::new(()), || panic!("stale download must not save"));
+        browse.finish_download(&Arc::new(()), true, || {
+            panic!("stale download must not save")
+        });
         assert!(browse.pending());
-        browse.finish_download(&download_id, || Err(Error::Http(403)));
+        browse.finish_download(&download_id, true, || Err(Error::Http(403)));
         assert!(matches!(browse.root, Some(Err(Error::Http(403)))));
         assert!(browse.member.is_none());
         assert!(browse.download.is_none());
+    }
+
+    #[test]
+    fn subsequent_ranges_use_the_selected_file_revision_until_metadata_is_reread() {
+        let id = Arc::new(());
+        let mut browse = Browse {
+            id: id.clone(),
+            key: "mount".into(),
+            mount: "Trusted storage".into(),
+            root: Some(parse(json!([{"name": "a.txt", "isDir": false}]))),
+            member: None,
+            download: None,
+            range_revision: RangeRevision::default(),
+            checksum: None,
+        };
+        let file_entry = || {
+            Ok(MemberDetails::File(FileEntry {
+                name: "a.txt".into(),
+                is_dir: false,
+                size: Some(12),
+                modified: None,
+            }))
+        };
+        let member = browse.begin_member(&id, "a.txt", false).unwrap();
+        browse.finish_member(&member, file_entry());
+        let range = ByteRange::parse("1", "1", 12).unwrap();
+        let first = Arc::new(());
+        browse.download = Some(Download::Pending(first.clone()));
+        browse.finish_download(&first, true, || Ok(None));
+        assert!(matches!(browse.range_revision, RangeRevision::Unavailable));
+        assert!(
+            browse
+                .file_request(&id, &member, None, Some(range))
+                .unwrap()
+                .body
+                .get("expectedRevision")
+                .is_none()
+        );
+
+        let revision = "ab".repeat(32);
+        let second = Arc::new(());
+        browse.download = Some(Download::Pending(second.clone()));
+        browse.finish_download(&second, true, || Ok(Some(revision.clone())));
+        let request = browse
+            .file_request(&id, &member, None, Some(range))
+            .unwrap();
+        assert_eq!(request.body["expectedRevision"], revision);
+        assert_eq!(
+            request.expected_revision.as_deref(),
+            Some(revision.as_str())
+        );
+        assert!(
+            browse
+                .file_request(&id, &member, None, None)
+                .unwrap()
+                .expected_revision
+                .is_none()
+        );
+
+        let third = Arc::new(());
+        browse.download = Some(Download::Pending(third.clone()));
+        browse.finish_download(&second, true, || panic!("late range must not save"));
+        browse.finish_download(&third, true, || Err(Error::Http(409)));
+        assert!(matches!(browse.range_revision, RangeRevision::Stale));
+        assert!(
+            browse
+                .file_request(&id, &member, None, Some(range))
+                .is_none()
+        );
+        let reread = browse.begin_member(&id, "a.txt", false).unwrap();
+        browse.finish_member(&reread, file_entry());
+        assert!(matches!(browse.range_revision, RangeRevision::Unchecked));
+        assert!(
+            browse
+                .file_request(&id, &reread, None, Some(range))
+                .unwrap()
+                .expected_revision
+                .is_none()
+        );
     }
 
     #[test]
@@ -1263,6 +1418,7 @@ mod tests {
             root: Some(parse(json!([{"name": "a.txt", "isDir": false}]))),
             member: None,
             download: None,
+            range_revision: RangeRevision::default(),
             checksum: None,
         };
         let member = browse.begin_member(&root_id, "a.txt", false).unwrap();
