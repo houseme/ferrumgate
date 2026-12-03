@@ -20,6 +20,8 @@ struct Connection {
     kind: Kind,
     enable: bool,
     ssh_prerequisites: Option<Prerequisite>,
+    auth_kind: Option<AuthKind>,
+    trusted: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +62,16 @@ enum Prerequisite {
     Unknown,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum AuthKind {
+    Password,
+    Key,
+    Preset,
+    #[serde(other)]
+    Unknown,
+}
+
 impl Connection {
     fn prerequisite_label(&self) -> &'static str {
         match (&self.kind, self.enable, &self.ssh_prerequisites) {
@@ -75,6 +87,28 @@ impl Connection {
             (Kind::Ssh, true, Some(Prerequisite::IncompleteCredential)) => "凭据配置不完整",
             (Kind::Ssh | Kind::Unknown, true, _) => "配置状态未知",
         }
+    }
+
+    fn ssh_details(&self) -> Option<(&'static str, &'static str)> {
+        if !matches!(self.kind, Kind::Ssh) {
+            return None;
+        }
+        let auth = match &self.auth_kind {
+            Some(AuthKind::Password) => "密码认证",
+            Some(AuthKind::Key) => "密钥认证",
+            Some(AuthKind::Preset) => "凭据预设",
+            Some(AuthKind::Unknown) | None => "未知",
+        };
+        let host_key = match (&self.ssh_prerequisites, self.trusted) {
+            (Some(Prerequisite::MissingHostKey), Some(true))
+            | (Some(Prerequisite::Configured), Some(false)) => "声明状态未知",
+            (Some(Prerequisite::MissingHostKey), _) => "缺少指纹",
+            (Some(Prerequisite::InvalidHostKey), _) => "指纹格式无效",
+            (_, Some(true)) => "已登记指纹",
+            (_, Some(false)) => "未报告可用指纹",
+            (_, None) => "声明状态未知",
+        };
+        Some((auth, host_key))
     }
 }
 
@@ -177,10 +211,23 @@ fn connection_table(connections: &[Connection], query: &str, pager: Pager) -> An
             let kind = row.kind.label();
             let enabled = if row.enable { "已启用" } else { "已停用" };
             let prerequisites = row.prerequisite_label();
+            let ssh_details = row.ssh_details();
             view! {
                 <tr>
                     <th scope="row">{name}</th>
-                    <td>{kind}</td><td>{enabled}</td><td>{prerequisites}</td>
+                    <td>{kind}</td><td>{enabled}</td>
+                    <td>
+                        {prerequisites}
+                        {ssh_details.map(|(auth, host_key)| view! {
+                            <details>
+                                <summary>"查看 SSH 配置详情"</summary>
+                                <dl>
+                                    <dt>"配置的认证方式"</dt><dd>{auth}</dd>
+                                    <dt>"配置的主机密钥声明"</dt><dd>{host_key}</dd>
+                                </dl>
+                            </details>
+                        })}
+                    </td>
                 </tr>
             }
         })
@@ -243,5 +290,34 @@ mod tests {
         assert_eq!(connections[0].name, "local inventory");
         let excessive = serde_json::from_value(json!(vec![wire; MAX_CONNECTIONS + 1])).unwrap();
         assert!(matches!(inventory(excessive), Err(Error::BadResponse)));
+    }
+
+    #[test]
+    fn ssh_details_use_only_known_declared_authentication_and_trust() {
+        let wire = json!([
+            {"name":"password","kind":"ssh","enable":true,"authKind":"password","trusted":true,"sshPrerequisites":"configured","host":"internal.test","password":"secret-fixture"},
+            {"name":"invalid pin","kind":"ssh","enable":true,"authKind":"key","trusted":true,"sshPrerequisites":"invalidHostKey"},
+            {"name":"disabled","kind":"ssh","enable":false,"authKind":"preset","trusted":false,"sshPrerequisites":"disabled"},
+            {"name":"legacy","kind":"ssh","enable":true},
+            {"name":"future auth","kind":"ssh","enable":true,"authKind":"future","trusted":false,"sshPrerequisites":"configured"},
+            {"name":"conflicting missing pin","kind":"ssh","enable":true,"trusted":true,"sshPrerequisites":"missingHostKey"},
+            {"name":"telnet","kind":"telnet","enable":true,"authKind":"password","trusted":true},
+        ]);
+        let result = inventory(serde_json::from_value(wire).unwrap()).unwrap();
+        assert_eq!(
+            result
+                .iter()
+                .map(Connection::ssh_details)
+                .collect::<Vec<_>>(),
+            [
+                Some(("密码认证", "已登记指纹")),
+                Some(("密钥认证", "指纹格式无效")),
+                Some(("凭据预设", "未报告可用指纹")),
+                Some(("未知", "声明状态未知")),
+                Some(("未知", "声明状态未知")),
+                Some(("未知", "声明状态未知")),
+                None,
+            ],
+        );
     }
 }
