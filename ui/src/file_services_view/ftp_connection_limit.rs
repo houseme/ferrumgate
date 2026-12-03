@@ -6,7 +6,7 @@ use crate::api::{self, Error};
 
 const SETTINGS: &str = "api/ftp/settings";
 const PREVIEW: &str = "api/ftp/settings/preview";
-const MAX_CONNECTIONS: u16 = 512;
+pub(super) const MAX_CONNECTIONS: u16 = 512;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

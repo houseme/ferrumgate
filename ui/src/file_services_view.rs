@@ -77,12 +77,30 @@ impl Service {
             ),
         };
         let state = runtime_label(status.running, status.last_error);
+        // The runtime samples the data counters independently of the control count.
+        let ftp_data = match (
+            self,
+            status.active_data_transfers,
+            status.data_idle_timeouts,
+        ) {
+            (Self::Ftp, Some(active), Some(idle_timeouts))
+                if active <= u64::from(ftp_connection_limit::MAX_CONNECTIONS) =>
+            {
+                Some(FtpDataTransfers {
+                    active,
+                    idle_timeouts,
+                })
+            }
+            (Self::Ftp, None, None) | (Self::Webdav | Self::Smb, _, _) => None,
+            (Self::Ftp, _, _) => return Err(Error::BadResponse),
+        };
         Ok(Snapshot {
             state,
             security,
             count_label,
             count: count.ok_or(Error::BadResponse)?,
             restarts,
+            ftp_data,
         })
     }
 }
@@ -127,6 +145,10 @@ struct RuntimeStatus {
     #[serde(default, deserialize_with = "error_present")]
     last_error: bool,
     active_connections: Option<u64>,
+    #[serde(default, deserialize_with = "present_counter")]
+    active_data_transfers: Option<u64>,
+    #[serde(default, deserialize_with = "present_counter")]
+    data_idle_timeouts: Option<u64>,
     tls_mode: Option<u8>,
     tls: Option<bool>,
     require_encryption: Option<bool>,
@@ -138,12 +160,23 @@ fn error_present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::
     Ok(Option::<IgnoredAny>::deserialize(deserializer)?.is_some())
 }
 
+fn present_counter<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(deserializer).map(Some)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FtpDataTransfers {
+    active: u64,
+    idle_timeouts: u64,
+}
+
 struct Snapshot {
     state: &'static str,
     security: &'static str,
     count_label: &'static str,
     count: u64,
     restarts: Option<u64>,
+    ftp_data: Option<FtpDataTransfers>,
 }
 
 enum SavedPolicy {
@@ -286,7 +319,7 @@ fn ServiceCard(service: Service, #[prop(default = false)] administrator: bool) -
                     status.value().with(|value| match value {
                         None => view! { <p class="help">"尚未读取状态。"</p> }.into_any(),
                         Some(Err(error)) => view! { <p class="help">{notice(error)}</p> }.into_any(),
-                        Some(Ok(snapshot)) => snapshot_details(snapshot).into_any(),
+                        Some(Ok(snapshot)) => snapshot_details(service, snapshot).into_any(),
                     })
                 }}
             </div>
@@ -302,13 +335,14 @@ fn ServiceCard(service: Service, #[prop(default = false)] administrator: bool) -
     }
 }
 
-fn snapshot_details(snapshot: &Snapshot) -> impl IntoView + use<> {
+fn snapshot_details(service: Service, snapshot: &Snapshot) -> impl IntoView + use<> {
     let Snapshot {
         state,
         security,
         count_label,
         count,
         restarts,
+        ftp_data,
     } = *snapshot;
     view! {
         <dl class="metrics">
@@ -316,6 +350,15 @@ fn snapshot_details(snapshot: &Snapshot) -> impl IntoView + use<> {
             <div><dt>"传输安全"</dt><dd>{security}</dd></div>
             <div><dt>{count_label}</dt><dd>{count}</dd></div>
             {restarts.map(|count| view! { <div><dt>"重启次数"</dt><dd>{count}</dd></div> })}
+            {matches!(service, Service::Ftp).then(|| match ftp_data {
+                Some(data) => view! {
+                    <div><dt>"活动数据传输"</dt><dd>{data.active}</dd></div>
+                    <div><dt>"运行期数据通道空闲超时次数"</dt><dd>{data.idle_timeouts}</dd></div>
+                }.into_any(),
+                None => view! {
+                    <div><dt>"数据传输统计"</dt><dd>"不可用"</dd></div>
+                }.into_any(),
+            })}
         </dl>
     }
 }
@@ -426,6 +469,7 @@ mod tests {
             (ftp.state, ftp.security, ftp.count),
             ("运行中", "隐式 FTPS", 3)
         );
+        assert_eq!(ftp.ftp_data, None);
         let dav = Service::Webdav
             .snapshot(parse(
                 r#"{"running":false,"activeConnections":0,"tls":true,"lastError":"/private/config"}"#,
@@ -445,6 +489,72 @@ mod tests {
             )),
             Err(Error::BadResponse)
         ));
+    }
+
+    #[test]
+    fn ftp_data_counters_keep_zero_and_do_not_use_the_control_connection_sample() {
+        let parse = |body| serde_json::from_str::<RuntimeStatus>(body).unwrap();
+        let stopped = Service::Ftp
+            .snapshot(parse(
+                r#"{"running":false,"activeConnections":0,"tlsMode":0,
+                    "activeDataTransfers":0,"dataIdleTimeouts":0}"#,
+            ))
+            .unwrap();
+        assert_eq!(stopped.state, "未运行");
+        assert_eq!(
+            stopped.ftp_data,
+            Some(FtpDataTransfers {
+                active: 0,
+                idle_timeouts: 0,
+            })
+        );
+
+        let sampled = Service::Ftp
+            .snapshot(parse(
+                r#"{"running":true,"activeConnections":1,"tlsMode":1,
+                    "activeDataTransfers":2,"dataIdleTimeouts":18446744073709551615}"#,
+            ))
+            .unwrap();
+        assert_eq!(
+            sampled.ftp_data,
+            Some(FtpDataTransfers {
+                active: 2,
+                idle_timeouts: u64::MAX,
+            })
+        );
+        assert_eq!(sampled.state, "运行中");
+    }
+
+    #[test]
+    fn ftp_data_counters_require_a_complete_bounded_integer_pair() {
+        for fields in [
+            r#""activeDataTransfers":1"#,
+            r#""dataIdleTimeouts":2"#,
+            r#""activeDataTransfers":513,"dataIdleTimeouts":2"#,
+        ] {
+            let status = serde_json::from_str(&format!(
+                r#"{{"running":true,"activeConnections":1,"tlsMode":0,{fields}}}"#,
+            ))
+            .unwrap();
+            assert!(matches!(
+                Service::Ftp.snapshot(status),
+                Err(Error::BadResponse)
+            ));
+        }
+        for fields in [
+            r#""activeDataTransfers":null,"dataIdleTimeouts":2"#,
+            r#""activeDataTransfers":-1,"dataIdleTimeouts":2"#,
+            r#""activeDataTransfers":1.5,"dataIdleTimeouts":2"#,
+            r#""activeDataTransfers":1,"dataIdleTimeouts":"2""#,
+            r#""activeDataTransfers":1,"dataIdleTimeouts":18446744073709551616"#,
+        ] {
+            assert!(
+                serde_json::from_str::<RuntimeStatus>(&format!(
+                    r#"{{"running":true,"activeConnections":1,"tlsMode":0,{fields}}}"#,
+                ))
+                .is_err()
+            );
+        }
     }
 
     #[test]
