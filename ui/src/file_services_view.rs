@@ -1,5 +1,6 @@
 use leptos::prelude::*;
 use serde::{Deserialize, Deserializer, de::IgnoredAny};
+use serde_json::Value;
 
 use crate::api::{self, Error};
 
@@ -118,6 +119,7 @@ impl Service {
             ftp_data,
             ftp_control_tls,
             ftp_payload,
+            smb_program: matches!(self, Self::Smb).then(|| status.smb_program_labels()),
         })
     }
 }
@@ -179,6 +181,43 @@ struct RuntimeStatus {
     require_encryption: Option<bool>,
     active_shares: Option<u64>,
     restarts: Option<u64>,
+    pid: Option<Value>,
+    program_pin_configured: Option<Value>,
+    running_program_verified: Option<Value>,
+}
+
+impl RuntimeStatus {
+    fn smb_program_labels(&self) -> (&'static str, &'static str) {
+        let configured = self
+            .program_pin_configured
+            .as_ref()
+            .and_then(Value::as_bool);
+        let verified = self
+            .running_program_verified
+            .as_ref()
+            .and_then(Value::as_bool);
+        let has_valid_pid = self
+            .pid
+            .as_ref()
+            .and_then(Value::as_u64)
+            .is_some_and(|pid| (1..=u64::from(u32::MAX)).contains(&pid));
+        let pin = match configured {
+            Some(true) => "启动时已配置摘要校验",
+            Some(false) => "启动时未配置摘要校验",
+            None => "启动时的摘要配置未知",
+        };
+        let evidence = match (self.running, configured, verified) {
+            (true, Some(true), Some(true)) if has_valid_pid && !self.last_error => {
+                "进程由已校验副本启动"
+            }
+            (true, Some(false), Some(false)) if has_valid_pid && !self.last_error => {
+                "进程启动时未校验"
+            }
+            (false, Some(_), Some(false)) if self.pid.is_none() => "无运行进程",
+            _ => "运行程序校验状态未知",
+        };
+        (pin, evidence)
+    }
 }
 
 fn error_present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
@@ -216,6 +255,7 @@ struct Snapshot {
     ftp_data: Option<FtpDataTransfers>,
     ftp_control_tls: Option<FtpControlTls>,
     ftp_payload: Option<FtpPayloadBytes>,
+    smb_program: Option<(&'static str, &'static str)>,
 }
 
 enum SavedPolicy {
@@ -384,6 +424,7 @@ fn snapshot_details(service: Service, snapshot: &Snapshot) -> impl IntoView + us
         ftp_data,
         ftp_control_tls,
         ftp_payload,
+        smb_program,
     } = *snapshot;
     view! {
         <dl class="metrics">
@@ -391,6 +432,10 @@ fn snapshot_details(service: Service, snapshot: &Snapshot) -> impl IntoView + us
             <div><dt>"传输安全"</dt><dd>{security}</dd></div>
             <div><dt>{count_label}</dt><dd>{count}</dd></div>
             {restarts.map(|count| view! { <div><dt>"重启次数"</dt><dd>{count}</dd></div> })}
+            {smb_program.map(|(pin, evidence)| view! {
+                <div><dt>"启动摘要策略"</dt><dd>{pin}</dd></div>
+                <div><dt>"运行程序校验"</dt><dd>{evidence}</dd></div>
+            })}
             {matches!(service, Service::Ftp).then(|| match ftp_data {
                 Some(data) => view! {
                     <div><dt>"活动数据传输"</dt><dd>{data.active}</dd></div>
@@ -531,6 +576,7 @@ mod tests {
         assert_eq!(ftp.ftp_data, None);
         assert_eq!(ftp.ftp_control_tls, None);
         assert_eq!(ftp.ftp_payload, None);
+        assert_eq!(ftp.smb_program, None);
         let dav = Service::Webdav
             .snapshot(parse(
                 r#"{"running":false,"activeConnections":0,"tls":true,"lastError":"/private/config",
@@ -539,6 +585,7 @@ mod tests {
             .unwrap();
         assert_eq!((dav.state, dav.security), ("运行异常", "启用 TLS"));
         assert_eq!(dav.ftp_payload, None);
+        assert_eq!(dav.smb_program, None);
         let smb = Service::Smb
             .snapshot(parse(
                 r#"{"running":false,"activeShares":7,"requireEncryption":true,"restarts":2,
@@ -546,12 +593,59 @@ mod tests {
             ))
             .unwrap();
         assert_eq!((smb.state, smb.count, smb.restarts), ("未运行", 7, Some(2)));
+        assert_eq!(
+            smb.smb_program,
+            Some(("启动时的摘要配置未知", "运行程序校验状态未知"))
+        );
         assert!(matches!(
             Service::Smb.snapshot(parse(
                 r#"{"running":true,"tls":false,"activeConnections":2}"#
             )),
             Err(Error::BadResponse)
         ));
+    }
+
+    #[test]
+    fn smb_program_requires_consistent_managed_process_evidence() {
+        let labels = |evidence: &str| {
+            let status = serde_json::from_str(&format!(
+                r#"{{"activeShares":3,"requireEncryption":true,"restarts":1,{evidence}}}"#
+            ))
+            .unwrap();
+            let snapshot = Service::Smb.snapshot(status).unwrap();
+            assert_eq!((snapshot.security, snapshot.count), ("要求加密", 3));
+            snapshot.smb_program.unwrap()
+        };
+        assert_eq!(
+            labels(
+                r#""running":true,"pid":12,"programPinConfigured":true,"runningProgramVerified":true"#
+            ),
+            ("启动时已配置摘要校验", "进程由已校验副本启动")
+        );
+        assert_eq!(
+            labels(
+                r#""running":true,"pid":12,"programPinConfigured":false,"runningProgramVerified":false"#
+            ),
+            ("启动时未配置摘要校验", "进程启动时未校验")
+        );
+        assert_eq!(
+            labels(r#""running":false,"programPinConfigured":true,"runningProgramVerified":false"#),
+            ("启动时已配置摘要校验", "无运行进程")
+        );
+        for evidence in [
+            r#""running":true,"programPinConfigured":true,"runningProgramVerified":true"#,
+            r#""running":true,"pid":0,"programPinConfigured":true,"runningProgramVerified":true"#,
+            r#""running":true,"pid":"12","programPinConfigured":true,"runningProgramVerified":true"#,
+            r#""running":true,"pid":4294967296,"programPinConfigured":true,"runningProgramVerified":true"#,
+            r#""running":true,"pid":12,"programPinConfigured":true,"runningProgramVerified":"true""#,
+            r#""running":true,"pid":12,"programPinConfigured":true"#,
+            r#""running":true,"pid":12,"programPinConfigured":false,"runningProgramVerified":true"#,
+            r#""running":true,"pid":12,"programPinConfigured":true,"runningProgramVerified":true,"lastError":"managed SMB failed""#,
+            r#""running":false,"pid":12,"programPinConfigured":true,"runningProgramVerified":false"#,
+            r#""running":false,"programPinConfigured":true,"runningProgramVerified":true"#,
+        ] {
+            assert_eq!(labels(evidence).1, "运行程序校验状态未知", "{evidence}");
+        }
     }
 
     #[test]
