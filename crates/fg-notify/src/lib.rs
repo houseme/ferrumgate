@@ -645,12 +645,14 @@ impl Dispatcher {
 
     /// Pending delivery counts and retry times for configured channels,
     /// with an aggregate count for entries whose channel is no longer configured.
+    /// Pending deadlines use one wall-clock sample, rounded up to whole seconds.
     fn pending_summary(&self, configured: &[Channel]) -> serde_json::Value {
         let configured_keys: BTreeSet<&str> = configured
             .iter()
             .map(|channel| channel.key.as_str())
             .collect();
         let state = self.lock();
+        let observed_at = SystemTime::now();
         let mut total = 0;
         let channels: Vec<serde_json::Value> = configured
             .iter()
@@ -661,12 +663,20 @@ impl Dispatcher {
                     return None;
                 }
                 total += count;
-                Some(serde_json::json!({
+                let mut summary = serde_json::json!({
                     "key": channel.key,
                     "name": channel.name,
                     "count": count,
                     "nextAttempt": backlog.next_attempt.map(rfc3339),
-                }))
+                });
+                if let Some(next) = backlog.next_attempt {
+                    let remaining = next.duration_since(observed_at).unwrap_or_default();
+                    let seconds = remaining
+                        .as_secs()
+                        .saturating_add(u64::from(remaining.subsec_nanos() != 0));
+                    summary["retryDelaySeconds"] = seconds.into();
+                }
+                Some(summary)
             })
             .collect();
         let unconfigured_count: usize = state

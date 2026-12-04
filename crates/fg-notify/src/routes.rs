@@ -47,7 +47,7 @@
 //! | GET | `/api/notify/history` | optional `event`, `outcome`, `limit` (1–200) | `[{"at","event","channel","outcome","attempts","error"}]` with fixed failure text |
 //! | GET | `/api/notify/channels/{key}/delivery-summary` (managed API) | optional `limit` of 5, 10, or 20 (default 20) | counts and latest result, excluding test sends. Explicit limits are returned as `sampleLimit` |
 //! | GET | `/api/notify/pending` | — | `{"channels":[{key,count,waitSeconds,nextAttempt,messages}],"total":N}` (read identities may view) |
-//! | GET | `/api/notify/pending?summary=true` | — | `{"channels":[{key,name,count,nextAttempt}],"total":N,"unconfiguredCount":M}` with the configured total and a count for unconfigured channels |
+//! | GET | `/api/notify/pending?summary=true` | — | `{"channels":[{key,name,count,nextAttempt,retryDelaySeconds?}],"total":N,"unconfiguredCount":M}` with the configured total and a count for unconfigured channels |
 //! | DELETE | `/api/notify/pending` | — | `{"ok":true,"cleared":N}` |
 //! | GET | `/api/notify/settings` | — | normalized `Settings` (custom proxy masked) |
 //! | PUT | `/api/notify/settings` | `Settings` (masked custom proxy keeps the stored URL) | normalized `Settings` (custom proxy masked) |
@@ -2749,6 +2749,7 @@ mod tests {
                     "name": "Operations",
                     "count": 1,
                     "nextAttempt": rfc3339(SystemTime::UNIX_EPOCH + Duration::from_secs(60)),
+                    "retryDelaySeconds": 0,
                 }],
                 "total": 1,
                 "unconfiguredCount": 2
@@ -2762,6 +2763,7 @@ mod tests {
             existing["channels"][0]["messages"][0]["title"],
             "private-title"
         );
+        assert!(existing["channels"][0].get("retryDelaySeconds").is_none());
         assert_eq!(
             send_request(
                 addr,
@@ -2789,15 +2791,38 @@ mod tests {
             );
         }
         assert_eq!(module.dispatcher.lock().pending, before);
-        {
+        let deadline = {
             let mut state = module.dispatcher.lock();
             state.pending.drop_channel("unconfigured-a");
             state.pending.drop_channel("unconfigured-b");
-        }
+            state
+                .pending
+                .push("quiet", crate::PendingMessage::default());
+            let deadline = SystemTime::now() + Duration::from_millis(300_500);
+            state.pending.channels.get_mut("ops").unwrap().next_attempt = Some(deadline);
+            deadline
+        };
+        let before_read = SystemTime::now();
         let (status, summary) = send_request(addr, "GET", SUMMARY, "reader", None).await;
+        let after_read = SystemTime::now();
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(summary["total"], 1);
+        assert_eq!(summary["total"], 2);
         assert_eq!(summary["unconfiguredCount"], 0);
+        let delay = summary["channels"][0]["retryDelaySeconds"]
+            .as_u64()
+            .unwrap();
+        let minimum = deadline
+            .duration_since(after_read)?
+            .as_nanos()
+            .div_ceil(1_000_000_000);
+        let maximum = deadline
+            .duration_since(before_read)?
+            .as_nanos()
+            .div_ceil(1_000_000_000);
+        assert!(delay > 0 && (minimum..=maximum).contains(&u128::from(delay)));
+        assert_eq!(summary["channels"][0]["nextAttempt"], rfc3339(deadline));
+        assert!(summary["channels"][1]["nextAttempt"].is_null());
+        assert!(summary["channels"][1].get("retryDelaySeconds").is_none());
         server.abort();
         Ok(())
     }
