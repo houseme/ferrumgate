@@ -138,6 +138,16 @@ fn service_cli_json_status_is_available_on_supported_service_managers() -> anyho
                 status,
                 serde_json::json!({"state": state, "checkpoint": checkpoint, "waitHintMs": wait_hint_ms})
             );
+        } else if state == "stopped"
+            && let Some(code) = status["exitCode"].as_u64()
+        {
+            assert!((1..=u64::from(u32::MAX)).contains(&code), "{status}");
+            let kind = status["exitCodeKind"].as_str().unwrap_or_default();
+            assert!(matches!(kind, "win32" | "service-specific"), "{status}");
+            assert_eq!(
+                status,
+                serde_json::json!({"state": state, "exitCodeKind": kind, "exitCode": code})
+            );
         } else {
             assert_eq!(status, serde_json::json!({"state": state}));
         }

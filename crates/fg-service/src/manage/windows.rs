@@ -9,7 +9,9 @@ use anyhow::{Context, Error, Result, anyhow, bail, ensure};
 
 #[cfg(windows)]
 use windows_service::{
-    service::{Service, ServiceAccess, ServiceStartType, ServiceState, ServiceType},
+    service::{
+        Service, ServiceAccess, ServiceExitCode, ServiceStartType, ServiceState, ServiceType,
+    },
     service_manager::{ServiceManager, ServiceManagerAccess},
 };
 
@@ -74,15 +76,29 @@ pub(crate) fn status_json(out: &mut dyn Write) -> Result<()> {
             ServiceState::PausePending => "pause-pending",
             ServiceState::Paused => "paused",
         };
-        Ok(status_report(state, status.checkpoint, status.wait_hint))
+        let exit_code = match status.exit_code {
+            ServiceExitCode::Win32(code) => ("win32", code),
+            ServiceExitCode::ServiceSpecific(code) => ("service-specific", code),
+        };
+        Ok(status_report(
+            state,
+            status.checkpoint,
+            status.wait_hint,
+            exit_code,
+        ))
     })?
-    .unwrap_or_else(|| status_report("not-installed", 0, Duration::ZERO));
+    .unwrap_or_else(|| serde_json::json!({ "state": "not-installed" }));
     writeln!(out, "{report}")?;
     Ok(())
 }
 
 #[cfg(any(windows, test))]
-fn status_report(state: &str, checkpoint: u32, wait_hint: Duration) -> serde_json::Value {
+fn status_report(
+    state: &str,
+    checkpoint: u32,
+    wait_hint: Duration,
+    (exit_code_kind, exit_code): (&str, u32),
+) -> serde_json::Value {
     if matches!(
         state,
         "start-pending" | "stop-pending" | "continue-pending" | "pause-pending"
@@ -92,6 +108,12 @@ fn status_report(state: &str, checkpoint: u32, wait_hint: Duration) -> serde_jso
             "state": state,
             "checkpoint": checkpoint,
             "waitHintMs": wait_hint_ms,
+        })
+    } else if state == "stopped" && exit_code != 0 {
+        serde_json::json!({
+            "state": state,
+            "exitCodeKind": exit_code_kind,
+            "exitCode": exit_code,
         })
     } else {
         serde_json::json!({ "state": state })
@@ -467,24 +489,29 @@ mod tests {
             "pause-pending",
         ] {
             assert_eq!(
-                status_report(state, 2, Duration::from_millis(1500)),
+                status_report(state, 2, Duration::from_millis(1500), ("win32", 5)),
                 serde_json::json!({"state": state, "checkpoint": 2, "waitHintMs": 1500})
             );
         }
         for state in ["running", "stopped", "paused", "not-installed"] {
             assert_eq!(
-                status_report(state, 2, Duration::from_millis(1500)),
+                status_report(state, 2, Duration::from_millis(1500), ("win32", 0)),
                 serde_json::json!({"state": state})
             );
         }
 
         assert_eq!(
-            status_report("start-pending", 0, Duration::ZERO),
+            status_report("start-pending", 0, Duration::ZERO, ("win32", 0)),
             serde_json::json!({"state": "start-pending", "checkpoint": 0, "waitHintMs": 0})
         );
         let max_wait_ms = u64::from(u32::MAX);
         assert_eq!(
-            status_report("stop-pending", u32::MAX, Duration::from_millis(max_wait_ms)),
+            status_report(
+                "stop-pending",
+                u32::MAX,
+                Duration::from_millis(max_wait_ms),
+                ("win32", 0)
+            ),
             serde_json::json!({
                 "state": "stop-pending",
                 "checkpoint": u32::MAX,
@@ -492,9 +519,34 @@ mod tests {
             })
         );
         assert_eq!(
-            status_report("stop-pending", 2, Duration::from_millis(max_wait_ms + 1)),
+            status_report(
+                "stop-pending",
+                2,
+                Duration::from_millis(max_wait_ms + 1),
+                ("win32", 0)
+            ),
             serde_json::json!({"state": "stop-pending"})
         );
+    }
+
+    #[test]
+    fn status_reports_nonzero_stopped_exit_codes_with_their_native_kind() {
+        for (kind, code) in [("win32", 5), ("service-specific", u32::MAX)] {
+            assert_eq!(
+                status_report("stopped", 0, Duration::ZERO, (kind, code)),
+                serde_json::json!({"state": "stopped", "exitCodeKind": kind, "exitCode": code})
+            );
+            assert_eq!(
+                status_report("stopped", 0, Duration::ZERO, (kind, 0)),
+                serde_json::json!({"state": "stopped"})
+            );
+            for state in ["running", "paused", "not-installed"] {
+                assert_eq!(
+                    status_report(state, 0, Duration::ZERO, (kind, code)),
+                    serde_json::json!({"state": state})
+                );
+            }
+        }
     }
 
     #[test]
