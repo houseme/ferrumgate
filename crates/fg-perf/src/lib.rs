@@ -41,7 +41,7 @@ pub use alerts::{
 };
 pub use history::{ExtraMetric, History, ProcPoint, ProcValues, Sample, SiteValues, Values};
 pub use model::{AlertRule, CmpOp, FileConfig, Level, Metric, Window, limits, presets};
-pub use procs::{ProcHandle, ProcTracker, ProcView, RawProc, RawReader, sys_reader};
+pub use procs::{ProcHandle, ProcLaunch, ProcTracker, ProcView, RawProc, RawReader, sys_reader};
 pub use routes::{RoutesState, mount};
 pub use runtime::{
     ActiveAlertView, AlertsSummary, BackendSnapshot, Clock, Deps, ManagedProcsReader, OverviewView,

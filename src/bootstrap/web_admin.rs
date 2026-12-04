@@ -88,20 +88,7 @@ fn check_batch_listeners_with(
         batch.enable,
         &batch.keys,
     );
-    let config = raw
-        .as_deref()
-        .map(serde_json::from_slice::<FileConfig>)
-        .transpose()
-        .map_err(|_| internal())?
-        .unwrap_or_default();
-    let findings = routes::batch_enable_listeners(config, batch)
-        .map(probe)
-        .map_err(|error| match error {
-            routes::Failure::Api(status, message) => ApiError::new(status, message),
-            routes::Failure::Problems(_) => {
-                ApiError::new(StatusCode::BAD_REQUEST, "invalid Web configuration")
-            }
-        });
+    let findings = batch_listener_bindings(raw.as_deref(), batch).map(probe);
     if !store
         .raw_matches(CONFIG, raw.as_deref())
         .map_err(|_| internal())?
@@ -114,6 +101,23 @@ fn check_batch_listeners_with(
     findings.map(|findings| {
         let receipt = findings.is_empty().then(|| receipt(mac));
         (findings, receipt)
+    })
+}
+
+pub(super) fn batch_listener_bindings(
+    raw: Option<&[u8]>,
+    batch: BatchEnable,
+) -> Result<Vec<fg_gateway::web::model::ListenerBind>, ApiError> {
+    let config = raw
+        .map(serde_json::from_slice::<FileConfig>)
+        .transpose()
+        .map_err(|_| internal())?
+        .unwrap_or_default();
+    routes::batch_enable_listeners(config, batch).map_err(|error| match error {
+        routes::Failure::Api(status, message) => ApiError::new(status, message),
+        routes::Failure::Problems(_) => {
+            ApiError::new(StatusCode::BAD_REQUEST, "invalid Web configuration")
+        }
     })
 }
 

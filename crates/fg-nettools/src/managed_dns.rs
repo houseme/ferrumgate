@@ -1,4 +1,4 @@
-//! The production lifecycle for scoped DNS and loopback diagnostics.
+//! The production lifecycle for scoped diagnostics.
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -37,6 +37,7 @@ pub struct DnsDiagnostics {
 pub struct DnsService {
     resolver: Option<SocketAddr>,
     loopback_ping: bool,
+    local_interfaces: bool,
     deny: Vec<DenyEntry>,
     registry: Arc<JobRegistry>,
     settings: watch::Receiver<Arc<HostSettings>>,
@@ -78,7 +79,7 @@ impl DnsDiagnostics {
                 Ok(ServerSpec::Udp(addr)) => Some(addr),
                 _ => anyhow::bail!("nettools settings.dnsServer requires a numeric UDP resolver"),
             },
-            None if config.settings.loopback_ping => None,
+            None if config.settings.loopback_ping || config.settings.local_interfaces => None,
             None => anyhow::bail!("nettools settings.dnsServer requires a numeric UDP resolver"),
         };
         if let Some(resolver) = resolver {
@@ -95,6 +96,7 @@ impl DnsDiagnostics {
         let service = Arc::new(DnsService {
             resolver,
             loopback_ping: config.settings.loopback_ping,
+            local_interfaces: config.settings.local_interfaces,
             deny: validate::parse_deny_list(&config.settings.deny_list),
             registry: Arc::new(JobRegistry::new(caps)),
             settings,
@@ -196,6 +198,11 @@ impl DnsService {
     /// Whether this instance permits a fixed loopback echo.
     pub fn loopback_ping_enabled(&self) -> bool {
         self.loopback_ping
+    }
+
+    /// Whether this instance publishes the local interface inventory route.
+    pub fn local_interfaces_enabled(&self) -> bool {
+        self.local_interfaces
     }
 
     fn check_admission(&self) -> Result<(), DiagnosticStartError> {

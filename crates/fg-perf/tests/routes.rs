@@ -214,11 +214,13 @@ async fn harness() -> Harness {
                     key: "frp:main".to_owned(),
                     name: "frpc".to_owned(),
                     pid: Some(101),
+                    launch: None,
                 },
                 ProcHandle {
                     key: "tailscale:node1".to_owned(),
                     name: "tailscaled".to_owned(),
                     pid: Some(202),
+                    launch: None,
                 },
             ]
         })),

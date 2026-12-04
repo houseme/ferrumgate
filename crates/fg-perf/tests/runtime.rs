@@ -279,6 +279,7 @@ async fn sample_loop_reads_site_stats_and_proc_registry() {
         key: "frp:main".to_owned(),
         name: "frpc".to_owned(),
         pid: Some(4242),
+        launch: None,
     }]));
 
     let now_secs = Arc::new(AtomicU64::new(1_700_000_000));
@@ -630,6 +631,7 @@ fn sys_reader_runs_safely_on_current_platform() {
         key: "self:test".to_owned(),
         name: "test".to_owned(),
         pid: Some(std::process::id()),
+        launch: None,
     };
     let reading = reader(&handle);
     if let Some(cpu) = reading.cpu_percent {
@@ -643,6 +645,7 @@ fn sys_reader_runs_safely_on_current_platform() {
         key: "self:stopped".to_owned(),
         name: "test".to_owned(),
         pid: None,
+        launch: None,
     };
     assert_eq!(reader(&none_pid), RawProc::default());
 }

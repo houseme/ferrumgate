@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod dns_lookup;
+pub mod interfaces;
 pub mod jobs;
 pub mod lan_scan;
 mod managed_dns;

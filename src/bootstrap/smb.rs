@@ -1,4 +1,9 @@
-use std::{net::Ipv4Addr, sync::Arc};
+use std::{
+    net::Ipv4Addr,
+    num::NonZeroU32,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use anyhow::Result;
 use axum::{
@@ -9,7 +14,9 @@ use axum::{
 use fg_admin::{ApiError, ApiJson, ApiRouter, RouteModels, SettingsState};
 use fg_config::ConfigStore;
 use fg_core::events::EventBus;
-use fg_smb::{CONFIG_NAME, Module, RoutesState, Settings, routes, validate};
+use fg_smb::{
+    CONFIG_NAME, Module, RestartError, RoutesState, Settings, SmbRuntime, routes, validate,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
@@ -38,6 +45,7 @@ pub(super) fn prepare(
 pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
     let settings = module.routes_state();
     let status = module.runtime();
+    let restart = status.clone();
     let workers = Arc::new(Semaphore::new(2));
     let encryption_settings = settings.clone();
     let encryption_workers = workers.clone();
@@ -107,6 +115,92 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
             "Get managed SMB supervisor status",
             move || async move { routes::managed_status(&status) },
         )
+        .modeled_upload_route(
+            Method::POST,
+            "/api/smb/restart",
+            "Restart the observed Samba daemon from its verified program snapshot",
+            1024,
+            RouteModels::default()
+                .request::<RestartObservation>()
+                .response::<RestartReceipt>()
+                .error_response(StatusCode::BAD_REQUEST, "Invalid process observation")
+                .error_response(
+                    StatusCode::CONFLICT,
+                    "Observation is stale or no running verified daemon exists",
+                )
+                .error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Restart JSON exceeds 1024 bytes",
+                )
+                .error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Supervisor could not finish the restart",
+                )
+                .error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "SMB runtime is busy or draining",
+                ),
+            move |ApiJson(observation): ApiJson<RestartObservation>| {
+                restart_managed_daemon(restart, observation)
+            },
+        )
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestartObservation {
+    /// PID of the supervised daemon in the status response.
+    expected_pid: NonZeroU32,
+    /// UTC start time from the same status response, including fractional seconds.
+    #[schemars(extend("format" = "date-time"))]
+    expected_since: String,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+struct RestartReceipt {
+    /// The supervisor has spawned the replacement daemon.
+    ok: bool,
+}
+
+async fn restart_managed_daemon(
+    runtime: Arc<SmbRuntime>,
+    observation: RestartObservation,
+) -> Result<Json<RestartReceipt>, ApiError> {
+    let since = time::OffsetDateTime::parse(
+        &observation.expected_since,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()
+    .filter(|timestamp| timestamp.offset().is_utc())
+    .and_then(|timestamp| {
+        let seconds = u64::try_from(timestamp.unix_timestamp()).ok()?;
+        SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, timestamp.nanosecond()))
+    })
+    .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid process start time"))?;
+
+    // Client disconnects must not interrupt a transition after it signals the child.
+    tokio::spawn(async move {
+        runtime
+            .restart_observed(observation.expected_pid, since)
+            .await
+    })
+    .await
+    .unwrap_or(Err(RestartError::Failed))
+    .map_err(|error| match error {
+        RestartError::Unavailable => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SMB runtime is busy or draining",
+        ),
+        RestartError::Stale => ApiError::new(
+            StatusCode::CONFLICT,
+            "SMB daemon changed or has no running verified program",
+        ),
+        RestartError::Failed => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "SMB daemon restart failed",
+        ),
+    })?;
+    Ok(Json(RestartReceipt { ok: true }))
 }
 
 #[derive(Deserialize)]

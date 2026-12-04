@@ -117,14 +117,8 @@ fn check_saved_candidate<T>(
     store: &ConfigStore,
     check: impl FnOnce(FileConfig) -> Result<T, Failure>,
 ) -> Result<(T, Option<Vec<u8>>), ApiError> {
-    let error = |failure| match failure {
-        Failure::Api(status, message) => ApiError::new(status, message),
-        Failure::Problems(_) => {
-            ApiError::new(StatusCode::BAD_REQUEST, "invalid portforward configuration")
-        }
-    };
-    let (raw, config) = load_config(store).map_err(error)?;
-    let outcome = check(config).map_err(error);
+    let (raw, config) = load_config(store).map_err(preflight_error)?;
+    let outcome = check(config).map_err(preflight_error);
     if !store.raw_matches(CONFIG, raw.as_deref()).map_err(|_| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -137,6 +131,24 @@ fn check_saved_candidate<T>(
         ));
     }
     outcome.map(|outcome| (outcome, raw))
+}
+
+fn preflight_error(failure: Failure) -> ApiError {
+    match failure {
+        Failure::Api(status, message) => ApiError::new(status, message),
+        Failure::Problems(_) => {
+            ApiError::new(StatusCode::BAD_REQUEST, "invalid portforward configuration")
+        }
+    }
+}
+
+pub(super) fn batch_listener_bindings(
+    raw: Option<&[u8]>,
+    batch: BatchEnable,
+) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>), ApiError> {
+    parse_config(raw)
+        .and_then(|config| routes::batch_enable_listeners(config, batch))
+        .map_err(preflight_error)
 }
 
 fn replacement_listeners(
@@ -290,21 +302,21 @@ fn load_config(store: &ConfigStore) -> Result<(Option<Vec<u8>>, FileConfig), Fai
     let raw = store
         .load_raw(CONFIG)
         .map_err(|_| internal("could not read port forwarding configuration"))?;
-    if raw
-        .as_ref()
-        .is_some_and(|bytes| bytes.len() > MAX_CONFIG_BYTES)
-    {
+    let config = parse_config(raw.as_deref())?;
+    Ok((raw, config))
+}
+
+fn parse_config(raw: Option<&[u8]>) -> Result<FileConfig, Failure> {
+    if raw.is_some_and(|bytes| bytes.len() > MAX_CONFIG_BYTES) {
         return Err(internal(
             "saved port forwarding configuration exceeds 1 MiB",
         ));
     }
-    let config = raw
-        .as_deref()
+    Ok(raw
         .map(serde_json::from_slice::<FileConfig>)
         .transpose()
         .map_err(|_| internal("invalid saved port forwarding configuration"))?
-        .unwrap_or_default();
-    Ok((raw, config))
+        .unwrap_or_default())
 }
 
 struct PortforwardAdmin {

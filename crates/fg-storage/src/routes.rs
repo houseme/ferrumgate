@@ -24,6 +24,7 @@
 //! and upstream `/api/storage/files/{key}/*` paths):
 //! - `GET  /api/storage/{mounts,files}/{key}/list?path=...`
 //! - `GET  /api/storage/{mounts,files}/{key}/download?path=...` (streaming + HTTP `Range`)
+//! - `GET  /api/storage/files/{key}/webdav-stream?path=...&expectedSize=...` (version-checked attachment)
 //! - `POST /api/storage/files/{key}/sha256` (confined local regular file, read-only on disk)
 //! - `POST /api/storage/{mounts,files}/{key}/upload?path=...` (constant-memory streaming)
 //! - `POST /api/storage/{mounts,files}/{key}/mkdir`
@@ -38,12 +39,13 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{Path, rejection::PathRejection},
+    extract::{Path, Query, rejection::PathRejection},
     http::{
         HeaderMap, HeaderValue, Method, StatusCode, Uri,
         header::{
@@ -62,13 +64,15 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::{
     io::{AsyncRead, ReadBuf},
-    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
 };
 
 use crate::{
     fs::{
-        ByteRange, FsError, join_segments, normalize_rel_path,
-        webdav::{MANAGED_COLLECTION_DEPTH, valid_managed_child_name},
+        ByteRange, ChannelAsyncReader, FsError, join_segments, normalize_rel_path,
+        webdav::{
+            MANAGED_COLLECTION_DEPTH, ManagedDavStream, STREAM_FILE_LIMIT, valid_managed_child_name,
+        },
     },
     manager::{ManagerError, StorageManager},
     model::{Mount, MountKind, limits},
@@ -79,6 +83,9 @@ const WEBDAV_FILE_RANGE: &str = "x-ferrumgate-file-range";
 const WEBDAV_FILE_REVISION: &str = "x-ferrumgate-file-revision";
 // Covers the maximum number of names, JSON escaping and range parameters.
 const WEBDAV_PATH_BODY_LIMIT: u64 = 8192;
+const WEBDAV_STREAM_QUERY_LIMIT: usize = 8192;
+const WEBDAV_STREAM_DEADLINE: Duration = Duration::from_secs(300);
+const WEBDAV_STREAM_IDLE: Duration = Duration::from_secs(15);
 
 /// The production surface includes confined local operations and fixed WebDAV root reads.
 pub(crate) fn mount_admin(
@@ -233,12 +240,7 @@ pub(crate) fn mount_admin(
             else {
                 return bad_request("WebDAV range reads require valid names and a single range in JSON");
             };
-            if range.expected_revision.as_ref().is_some_and(|revision| {
-                revision.len() != 64
-                    || !revision
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            }) {
+            if range.expected_revision.as_deref().is_some_and(|revision| !valid_webdav_revision(revision)) {
                 return bad_request("invalid WebDAV file revision");
             }
             let Some(end) = range.offset.checked_add(range.length).filter(|_| range.length != 0) else {
@@ -257,6 +259,87 @@ pub(crate) fn mount_admin(
                 range_outbound,
                 path,
                 WebDavOperation::FileRange(file, range.offset..end, range.expected_revision),
+            )
+            .await
+        },
+    );
+    let remote = manager.clone();
+    let remote_budget = budget.clone();
+    let stream_outbound = outbound.clone();
+    let router = router.modeled_route(
+        Method::GET,
+        "/api/storage/files/{key}/webdav-stream",
+        "Stream a verified file of at most 1 GiB from a trusted read-only HTTPS WebDAV mount",
+        RouteModels::default()
+            .query::<WebDavStreamQuery>()
+            .stream(StreamPolicy::WritersOnly, &["application/octet-stream"])
+            .response_header("content-length", "Verified length in bytes")
+            .response_header("content-disposition", "Validated file attachment name")
+            .response_header(
+                WEBDAV_FILE_REVISION,
+                "Opaque SHA-256 revision of the verified file",
+            )
+            .error_response(
+                StatusCode::CONFLICT,
+                "Observed file size or revision changed",
+            )
+            .error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "File exceeds the WebDAV streaming limit",
+            )
+            .error_response(
+                StatusCode::NOT_IMPLEMENTED,
+                "Upstream size or strong ETag is unavailable",
+            ),
+        move |key: Result<Path<String>, PathRejection>,
+              method: Method,
+              uri: Uri,
+              headers: HeaderMap| async move {
+            if method != Method::GET {
+                return StatusCode::METHOD_NOT_ALLOWED.into_response();
+            }
+            if !same_origin_webdav_stream(&headers) {
+                return fg_admin::ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "cross-origin WebDAV download is forbidden",
+                )
+                .into_response();
+            }
+            if !uri
+                .query()
+                .is_some_and(|query| query.len() <= WEBDAV_STREAM_QUERY_LIMIT)
+                || headers.contains_key(RANGE)
+            {
+                return bad_request(
+                    "WebDAV streaming requires a bounded query and no Range header",
+                );
+            }
+            let Ok(Query(query)) = Query::<WebDavStreamQuery>::try_from_uri(&uri) else {
+                return bad_request("invalid WebDAV streaming query");
+            };
+            let (name, ancestors) = query.path.rsplit_once('/').map_or_else(
+                || (query.path.as_str(), Vec::new()),
+                |(parents, name)| (name, parents.split('/').map(str::to_owned).collect()),
+            );
+            let Some(file) = WebDavTarget::new(name.to_owned(), Some(ancestors), None, None) else {
+                return bad_request("invalid WebDAV streaming path");
+            };
+            if query.expected_size == 0 || !valid_webdav_revision(&query.expected_revision) {
+                return bad_request("invalid WebDAV file size or revision");
+            }
+            if query.expected_size > STREAM_FILE_LIMIT {
+                return webdav_stream_too_large();
+            }
+            managed_webdav(
+                remote,
+                remote_budget,
+                stream_outbound,
+                key,
+                WebDavOperation::FileStream {
+                    file,
+                    expected_size: query.expected_size,
+                    expected_revision: query.expected_revision,
+                },
             )
             .await
         },
@@ -861,6 +944,36 @@ struct WebDavFileMetadata {
     entry: crate::fs::webdav::ManagedDavFile,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WebDavStreamQuery {
+    /// Root-relative path made of up to eight observed directory names and one basename.
+    path: String,
+    /// File size observed in the last metadata response.
+    #[schemars(range(min = 1, max = 1_073_741_824))]
+    expected_size: u64,
+    /// Exact strong revision from the same file's observed metadata.
+    #[schemars(length(min = 64, max = 64), regex(pattern = "^[0-9a-f]{64}$"))]
+    expected_revision: String,
+}
+
+fn valid_webdav_revision(revision: &str) -> bool {
+    revision.len() == 64
+        && revision
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn same_origin_webdav_stream(headers: &HeaderMap) -> bool {
+    let mut sites = headers.get_all("sec-fetch-site").iter();
+    let valid_site = sites
+        .next()
+        .is_none_or(|site| matches!(site.as_bytes(), b"same-origin" | b"none"));
+    // Native browser GET downloads omit Origin. When present, fetch metadata
+    // must point at the management origin or a browser-initiated navigation.
+    valid_site && sites.next().is_none() && !headers.contains_key("origin")
+}
+
 #[derive(serde::Serialize, schemars::JsonSchema)]
 struct WebDavFileDigest {
     name: String,
@@ -875,6 +988,11 @@ enum WebDavOperation {
     FileStat(WebDavTarget),
     FileDownload(WebDavTarget),
     FileRange(WebDavTarget, Range<u64>, Option<String>),
+    FileStream {
+        file: WebDavTarget,
+        expected_size: u64,
+        expected_revision: String,
+    },
     FileSha256(WebDavTarget),
 }
 
@@ -884,10 +1002,15 @@ fn managed_webdav_attachment(
     permit: OwnedSemaphorePermit,
 ) -> Response {
     let length = bytes.len();
-    let mut response = Response::new(Body::new(AsyncReadHttpBody::new(
+    let body = Body::new(AsyncReadHttpBody::new(
         Box::new(io::Cursor::new(bytes)),
         Some(permit),
-    )));
+    ));
+    webdav_attachment_response(body, length as u64, filename)
+}
+
+fn webdav_attachment_response(body: Body, length: u64, filename: &str) -> Response {
+    let mut response = Response::new(body);
     let headers = response.headers_mut();
     headers.insert(
         CONTENT_TYPE,
@@ -900,6 +1023,88 @@ fn managed_webdav_attachment(
     response
 }
 
+fn webdav_stream_too_large() -> Response {
+    fg_admin::ApiError::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "WebDAV file exceeds the 1 GiB streaming limit",
+    )
+    .into_response()
+}
+
+fn webdav_stream_attachment(
+    stream: ManagedDavStream,
+    length: u64,
+    filename: &str,
+    mut policy: watch::Receiver<Arc<Settings>>,
+    permit: OwnedSemaphorePermit,
+) -> Response {
+    let ManagedDavStream { response, revision } = stream;
+    let (tx, rx) = mpsc::channel(limits::STREAM_CHANNEL_CAPACITY);
+    tokio::spawn(async move {
+        let result = tokio::select! {
+            biased;
+            _ = tx.closed() => return,
+            _ = policy.wait_for(|settings| settings.restrict_outbound) => Err(io::Error::other("outbound WebDAV streaming is restricted")),
+            result = tokio::time::timeout(WEBDAV_STREAM_DEADLINE, pump_webdav_stream(response, length, &tx)) => {
+                result.unwrap_or_else(|_| Err(io::Error::other("WebDAV stream deadline elapsed")))
+            }
+        };
+        if let Err(error) = result {
+            // Dropping the sender still ends a full channel with a short body.
+            let _ = tx.try_send(Err(error));
+        }
+    });
+    let body = Body::new(AsyncReadHttpBody::new(
+        Box::new(ChannelAsyncReader::new(rx)),
+        Some(permit),
+    ));
+    let mut response = webdav_attachment_response(body, length, filename);
+    response.headers_mut().insert(
+        WEBDAV_FILE_REVISION,
+        HeaderValue::from_str(&revision).expect("valid hex revision"),
+    );
+    response
+}
+
+async fn pump_webdav_stream(
+    mut response: reqwest::Response,
+    mut remaining: u64,
+    tx: &mpsc::Sender<io::Result<Bytes>>,
+) -> io::Result<()> {
+    let mut last_byte = None;
+    loop {
+        let chunk = tokio::time::timeout(WEBDAV_STREAM_IDLE, response.chunk())
+            .await
+            .map_err(|_| io::Error::other("WebDAV stream read timed out"))?
+            .map_err(|_| io::Error::other("WebDAV stream read failed"))?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        remaining = remaining
+            .checked_sub(chunk.len() as u64)
+            .ok_or_else(|| io::Error::other("WebDAV stream exceeds its verified length"))?;
+        let body = if remaining == 0 {
+            // Verify the upstream end before sending the last byte of the
+            // announced downstream Content-Length, including chunked origins.
+            last_byte = chunk.last().copied();
+            &chunk[..chunk.len() - 1]
+        } else {
+            &chunk[..]
+        };
+        for part in body.chunks(limits::STREAM_CHUNK_BYTES) {
+            if tx.send(Ok(Bytes::copy_from_slice(part))).await.is_err() {
+                return Ok(());
+            }
+        }
+    }
+    let last_byte = last_byte.ok_or_else(|| io::Error::other("WebDAV stream ended early"))?;
+    let _ = tx.send(Ok(Bytes::copy_from_slice(&[last_byte]))).await;
+    Ok(())
+}
+
 async fn managed_webdav(
     manager: Arc<StorageManager>,
     budget: Arc<Semaphore>,
@@ -907,8 +1112,6 @@ async fn managed_webdav(
     path: Result<Path<String>, PathRejection>,
     operation: WebDavOperation,
 ) -> Response {
-    use std::time::Duration;
-
     let key = match extract_key(path) {
         Ok(key) => key,
         Err(response) => return response,
@@ -934,10 +1137,11 @@ async fn managed_webdav(
     let Ok(permit) = budget.try_acquire_owned() else {
         return managed_busy();
     };
+    let stream_policy = policy.clone();
     let request = async {
         use crate::fs::webdav::{
             check_managed_root, download_managed_file, download_managed_range,
-            list_managed_collection, stat_managed_file,
+            list_managed_collection, open_managed_stream, stat_managed_file,
         };
         match &operation {
             WebDavOperation::Check => {
@@ -991,6 +1195,27 @@ async fn managed_webdav(
                 );
                 Ok(response)
             }
+            WebDavOperation::FileStream {
+                file,
+                expected_size,
+                expected_revision,
+            } => {
+                let stream = open_managed_stream(
+                    &mount,
+                    &file.ancestors,
+                    &file.name,
+                    *expected_size,
+                    expected_revision,
+                )
+                .await?;
+                Ok(webdav_stream_attachment(
+                    stream,
+                    *expected_size,
+                    &file.name,
+                    stream_policy,
+                    permit,
+                ))
+            }
             WebDavOperation::FileSha256(file) => {
                 use std::fmt::Write as _;
 
@@ -1026,7 +1251,8 @@ async fn managed_webdav(
                 };
                 fg_admin::ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, message).into_response()
             }
-            Ok(Err(FsError::SourceChanged)) if matches!(operation, WebDavOperation::FileRange(..)) => {
+            Ok(Err(FsError::TooLarge { .. })) if matches!(operation, WebDavOperation::FileStream { .. }) => webdav_stream_too_large(),
+            Ok(Err(FsError::SourceChanged)) if matches!(operation, WebDavOperation::FileRange(..) | WebDavOperation::FileStream { .. }) => {
                 fg_admin::ApiError::new(StatusCode::CONFLICT, "WebDAV file revision changed").into_response()
             }
             Ok(Err(error)) => fs_error_response(error),
@@ -1038,6 +1264,7 @@ async fn managed_webdav(
                     WebDavOperation::FileStat(_) => "WebDAV file metadata timed out",
                     WebDavOperation::FileDownload(_) => "WebDAV file download timed out",
                     WebDavOperation::FileRange(..) => "WebDAV range read timed out",
+                    WebDavOperation::FileStream { .. } => "WebDAV stream preflight timed out",
                     WebDavOperation::FileSha256(_) => "WebDAV file checksum timed out",
                 };
                 fg_admin::ApiError::new(StatusCode::GATEWAY_TIMEOUT, message).into_response()

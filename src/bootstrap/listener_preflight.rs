@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use data_encoding::BASE64URL_NOPAD;
-use fg_admin::ApiError;
+use fg_admin::{ApiError, ListenerPreflightCandidate, ListenerPreflightModule};
 use fg_core::access_path::{PathRisk, RiskKind};
 use hmac::{KeyInit, Mac, SimpleHmac};
 use sha2::Sha256;
@@ -76,6 +76,16 @@ pub(super) fn probe_with_tcp_families(
     tcp: impl IntoIterator<Item = (SocketAddr, bool)>,
     udp: Vec<SocketAddr>,
 ) -> Vec<PathRisk> {
+    probe_bindings(&mut Vec::new(), module, fields, tcp, udp)
+}
+
+fn probe_bindings(
+    held: &mut Vec<Socket>,
+    module: &str,
+    fields: &[&str],
+    tcp: impl IntoIterator<Item = (SocketAddr, bool)>,
+    udp: Vec<SocketAddr>,
+) -> Vec<PathRisk> {
     let sockets = tcp
         .into_iter()
         .map(|(addr, ipv6_only)| (addr, ipv6_only, Type::STREAM, Protocol::TCP, "TCP"))
@@ -83,7 +93,7 @@ pub(super) fn probe_with_tcp_families(
             udp.into_iter()
                 .map(|addr| (addr, false, Type::DGRAM, Protocol::UDP, "UDP")),
         );
-    let mut held = Vec::with_capacity(sockets.size_hint().0);
+    held.reserve(sockets.size_hint().0);
     let mut findings = Vec::new();
     for (address, ipv6_only, kind, protocol, name) in sockets {
         let reason = if address.port() == 0 {
@@ -116,4 +126,191 @@ pub(super) fn probe_with_tcp_families(
         });
     }
     findings
+}
+
+type Bindings = (Vec<(SocketAddr, bool)>, Vec<SocketAddr>);
+type CombinedFindings = [Result<Vec<PathRisk>, ApiError>; 2];
+
+pub(super) fn check_combined(
+    store: &fg_config::ConfigStore,
+    candidates: &[ListenerPreflightCandidate; 2],
+) -> Result<CombinedFindings, ApiError> {
+    let mut held = Vec::new();
+    check_combined_with(store, candidates, |module, fields, (tcp, udp)| {
+        probe_bindings(&mut held, module, fields, tcp, udp)
+    })
+}
+
+fn check_combined_with(
+    store: &fg_config::ConfigStore,
+    candidates: &[ListenerPreflightCandidate; 2],
+    mut probe: impl FnMut(&str, &[&str], Bindings) -> Vec<PathRisk>,
+) -> Result<CombinedFindings, ApiError> {
+    use ListenerPreflightModule::{Portforward, Webservice};
+
+    let details = |module| match module {
+        Webservice => ("webservice", &["listenIp", "port"]),
+        Portforward => ("portforward", &["listen_address", "listen_ports"]),
+    };
+    let first_name = details(candidates[0].module).0;
+    let second_name = details(candidates[1].module).0;
+    let read_failed = |_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not read saved listener configurations",
+        )
+    };
+    let first = store.load_raw(first_name).map_err(read_failed)?;
+    let second = store.load_raw(second_name).map_err(read_failed)?;
+    let snapshots = [
+        (first_name, first.as_deref()),
+        (second_name, second.as_deref()),
+    ];
+    // Compile both edits before holding any addresses.
+    let compile = |candidate: &ListenerPreflightCandidate, raw| {
+        let ListenerPreflightCandidate {
+            module,
+            keys,
+            enable,
+        } = candidate;
+        match module {
+            Webservice => super::web_admin::batch_listener_bindings(
+                raw,
+                fg_gateway::web::routes::BatchEnable {
+                    keys: keys.clone(),
+                    enable: *enable,
+                },
+            )
+            .map(|tcp| {
+                (
+                    tcp.into_iter()
+                        .map(|bind| (bind.address, bind.ipv6_only))
+                        .collect(),
+                    Vec::new(),
+                )
+            }),
+            Portforward => super::portforward_admin::batch_listener_bindings(
+                raw,
+                fg_gateway::l4::portforward::routes::BatchEnable {
+                    keys: keys.clone(),
+                    enable: *enable,
+                },
+            )
+            .map(|(tcp, udp)| (tcp.into_iter().map(|addr| (addr, false)).collect(), udp)),
+        }
+    };
+    let findings = [
+        (
+            candidates[0].module,
+            compile(&candidates[0], snapshots[0].1),
+        ),
+        (
+            candidates[1].module,
+            compile(&candidates[1], snapshots[1].1),
+        ),
+    ]
+    .map(|(module, bindings)| {
+        bindings.map(|bindings| {
+            let (name, fields) = details(module);
+            probe(name, fields, bindings)
+        })
+    });
+    if !store.raw_matches_all(&snapshots).map_err(read_failed)? {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "a saved listener configuration changed during combined preflight",
+        ));
+    }
+    Ok(findings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ListenerPreflightModule::{Portforward, Webservice};
+    use fg_config::ConfigStore;
+    use serde_json::json;
+
+    fn save_pair(store: &ConfigStore, port: u16, network: &str) -> anyhow::Result<()> {
+        store.save(
+            "webservice",
+            &json!({"settings":{"enable":true}, "listeners":[{
+                "key":"edge", "enable":false, "network":network, "listenIp":"::", "port":port
+            }]}),
+        )?;
+        store.save(
+            "portforward",
+            &json!({"rules":[{
+                "key":"edge", "enable":false, "protocols":["tcp"], "listen_address":"127.0.0.1",
+                "listen_ports":port.to_string(), "target_addresses":["127.0.0.1:1"]
+            }]}),
+        )?;
+        Ok(())
+    }
+
+    fn candidates() -> [ListenerPreflightCandidate; 2] {
+        [Webservice, Portforward].map(|module| ListenerPreflightCandidate {
+            module,
+            keys: vec!["edge".into()],
+            enable: true,
+        })
+    }
+
+    #[test]
+    fn combined_preflight_rejects_either_saved_snapshot_drifting() -> anyhow::Result<()> {
+        for changed in ["webservice", "portforward"] {
+            let directory = tempfile::tempdir()?;
+            let store = ConfigStore::open(directory.path())?;
+            save_pair(&store, 12345, "tcp6")?;
+            let mut edited = store.load_raw(changed)?.expect("saved fixture");
+            let last = edited.last_mut().expect("serialized fixture");
+            assert_eq!(*last, b'\n');
+            *last = b' ';
+            let mut calls = 0;
+            let result = check_combined_with(&store, &candidates(), |_, _, _| {
+                calls += 1;
+                if calls == 2 {
+                    store.write_raw(changed, &edited).expect("concurrent save");
+                }
+                Vec::new()
+            });
+            assert_eq!(calls, 2);
+            assert_eq!(
+                result.expect_err("drifted snapshots").status,
+                StatusCode::CONFLICT
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn combined_preflight_respects_ipv6_only_and_dual_stack_wildcards() -> anyhow::Result<()> {
+        match std::net::TcpListener::bind("[::1]:0") {
+            Ok(socket) => drop(socket),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::AddrNotAvailable
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let tcp = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+        let platform_ipv6_only = tcp.only_v6()?;
+        let reserve = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = reserve.local_addr()?.port();
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        drop(reserve);
+        for (network, conflict) in [("tcp6", false), ("tcp", !platform_ipv6_only)] {
+            save_pair(&store, port, network)?;
+            let [web, forward] = check_combined(&store, &candidates()).expect("combined preflight");
+            assert!(web.expect("valid Web listener").is_empty());
+            let risks = forward.expect("valid forwarding rule");
+            assert_eq!(risks.len(), usize::from(conflict), "{network}: {risks:?}");
+        }
+        Ok(())
+    }
 }

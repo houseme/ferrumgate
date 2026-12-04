@@ -43,6 +43,7 @@ fn main() {
     if Path::new(&args[0]).file_name().unwrap() == "smbpasswd" {
         assert_eq!(args[1], "-c");
         assert_eq!(&args[3..], ["-s", "-a", "shared"]);
+        assert!(!Path::new(&args[2]).with_file_name("reject-password-sync").exists());
         let mut input = String::new();
         io::stdin().read_to_string(&mut input).unwrap();
         assert_eq!(input, "Fixture-shared-smb$123\nFixture-shared-smb$123\n");
@@ -326,6 +327,23 @@ async fn directory_smb_masks_settings_and_activates_staged_encryption_after_rest
 
     let path = "/api/smb/settings/encryption";
     let writer = format!("Bearer {writer}");
+    let restart = "/api/smb/restart";
+    let observed = |status: &Value| {
+        json!({"expectedPid":status["pid"], "expectedSince":status["since"]}).to_string()
+    };
+    assert_eq!(
+        api_with_body(
+            admin,
+            Method::POST,
+            restart,
+            Some(&writer),
+            Some(&observed(&status))
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT,
+        "an unverified daemon is ineligible for an API restart"
+    );
     let enable = r#"{"expectedRequireEncryption":false,"requireEncryption":true}"#;
     let stale = r#"{"expectedRequireEncryption":true,"requireEncryption":true}"#;
     let raw = store.load_raw("smb")?.context("initial SMB settings")?;
@@ -443,6 +461,71 @@ async fn directory_smb_masks_settings_and_activates_staged_encryption_after_rest
     assert_eq!(fs::metadata(&snapshot)?.permissions().mode() & 0o777, 0o500);
     assert_eq!(Sha256::digest(fs::read(&snapshot)?), sha256);
     fs::write(&executable, b"replaced original synthetic smbd")?;
+
+    expected.port = if smb.port() == 19001 { 19002 } else { 19001 };
+    store.save("smb", &expected)?;
+    let staged = store.load_raw("smb")?;
+    let versions = store.versions("smb")?.len();
+    let loaded_bundle = fs::read(&rendered)?;
+    fs::write(rendered.with_file_name("reject-password-sync"), [])?;
+    let request = observed(&first);
+    let stale_observation =
+        json!({"expectedPid": first["pid"], "expectedSince":"2000-01-01T00:00:00Z"}).to_string();
+    let invalid_observation =
+        json!({"expectedPid": first["pid"], "expectedSince":"invalid"}).to_string();
+    let oversized =
+        json!({"expectedPid":first["pid"], "expectedSince":"a".repeat(1024)}).to_string();
+    for (authorization, payload, expected) in [
+        (None, request.as_str(), StatusCode::UNAUTHORIZED),
+        (Some(bearer.as_str()), &request, StatusCode::FORBIDDEN),
+        (
+            Some(writer.as_str()),
+            &stale_observation,
+            StatusCode::CONFLICT,
+        ),
+        (
+            Some(writer.as_str()),
+            &invalid_observation,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            &oversized,
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        assert_eq!(
+            api_with_body(admin, Method::POST, restart, authorization, Some(payload))
+                .await?
+                .0,
+            expected
+        );
+    }
+    let (_, body) = api(admin, Method::GET, "/api/smb/status", Some(&bearer)).await?;
+    let still_first: Value = serde_json::from_slice(&body)?;
+    assert_eq!(observed(&still_first), request);
+
+    let (status, body) =
+        api_with_body(admin, Method::POST, restart, Some(&writer), Some(&request)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&body)?, json!({"ok":true}));
+    wait_for_smb(admin, smb, &bearer, true).await?;
+    let (_, body) = api(admin, Method::GET, "/api/smb/status", Some(&bearer)).await?;
+    let replacement: Value = serde_json::from_slice(&body)?;
+    assert_ne!(observed(&replacement), request);
+    assert_eq!(replacement["runningProgramVerified"], true);
+    assert_eq!(replacement["port"], smb.port());
+    assert_eq!(
+        api_with_body(admin, Method::POST, restart, Some(&writer), Some(&request))
+            .await?
+            .0,
+        StatusCode::CONFLICT,
+        "a successful restart invalidates the prior process observation"
+    );
+    assert_eq!(store.load_raw("smb")?, staged);
+    assert_eq!(store.versions("smb")?.len(), versions);
+    assert_eq!(fs::read(&rendered)?, loaded_bundle);
+
     fs::write(rendered.with_file_name("restart-once"), [])?;
     timeout(DEADLINE, async {
         loop {
@@ -450,7 +533,7 @@ async fn directory_smb_masks_settings_and_activates_staged_encryption_after_rest
             assert_eq!(status, StatusCode::OK);
             let state: Value = serde_json::from_slice(&body)?;
             if state["restarts"] == 1 && state["running"] == true {
-                assert_ne!(state["pid"], first["pid"]);
+                assert_ne!(state["pid"], replacement["pid"]);
                 assert_eq!(state["runningProgramVerified"], true);
                 return Ok::<_, anyhow::Error>(());
             }

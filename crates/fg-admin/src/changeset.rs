@@ -78,10 +78,17 @@ pub type PortforwardListenerCheck = fn(
     &[u8],
 ) -> Result<PathCheck, ApiError>;
 
+/// Each result belongs to the candidate at the same position in the request.
+pub type CombinedListenerCheck = fn(
+    &fg_config::ConfigStore,
+    &[ListenerPreflightCandidate; 2],
+) -> Result<[Result<Vec<PathRisk>, ApiError>; 2], ApiError>;
+
 #[derive(Default)]
 pub struct ListenerBatchChecks {
     pub portforward: Option<PortforwardListenerCheck>,
     pub webservice: Option<ListenerBatchCheck>,
+    pub combined: Option<CombinedListenerCheck>,
 }
 
 pub struct ChangesetState {
@@ -131,27 +138,32 @@ pub struct ApplyView {
 struct ListenerPreflightRequest {
     #[schemars(length(min = 1, max = "LISTENER_PREFLIGHT_CANDIDATES"))]
     candidates: Vec<ListenerPreflightCandidate>,
+    /// Combined checks hold new binds together and issue no save receipts.
+    #[serde(default)]
+    scope: ListenerPreflightScope,
 }
 
-#[derive(serde::Deserialize, JsonSchema)]
+#[derive(Debug, serde::Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct ListenerPreflightCandidate {
-    module: ListenerPreflightModule,
-    keys: Vec<String>,
-    enable: bool,
+pub struct ListenerPreflightCandidate {
+    pub module: ListenerPreflightModule,
+    pub keys: Vec<String>,
+    pub enable: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
-enum ListenerPreflightModule {
+pub enum ListenerPreflightModule {
     Webservice,
     Portforward,
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 enum ListenerPreflightScope {
+    #[default]
     IndividualCandidates,
+    CombinedCandidates,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -174,6 +186,8 @@ struct ListenerPreflightResult {
     rename_all_fields = "camelCase"
 )]
 enum ListenerPreflightOutcome {
+    /// A combined preflight checked this candidate's new bindings.
+    Checked,
     Ready {
         receipt_header: &'static str,
         receipt: String,
@@ -190,9 +204,7 @@ enum ListenerPreflightOutcome {
 impl ListenerPreflightOutcome {
     fn from_check(check: Result<PathCheck, ApiError>, receipt_header: &'static str) -> Self {
         match check {
-            Ok((findings, _)) if !findings.is_empty() => Self::Findings {
-                risks: findings.iter().map(RiskView::from).collect(),
-            },
+            Ok((findings, _)) if !findings.is_empty() => Self::findings(&findings),
             Ok((_, Some(receipt))) => match receipt.to_str() {
                 Ok(value) => Self::Ready {
                     receipt_header,
@@ -200,9 +212,30 @@ impl ListenerPreflightOutcome {
                 },
                 Err(_) => Self::Unavailable,
             },
-            Err(error) if error.status == StatusCode::NOT_FOUND => Self::Missing,
-            Err(error) if error.status == StatusCode::CONFLICT => Self::ConfigurationChanged,
-            Err(error) if error.status == StatusCode::BAD_REQUEST => Self::Invalid,
+            Ok((_, None)) => Self::Unavailable,
+            Err(error) => Self::from_error(error),
+        }
+    }
+
+    fn from_combined(check: Result<Vec<PathRisk>, ApiError>) -> Self {
+        match check {
+            Ok(risks) if risks.is_empty() => Self::Checked,
+            Ok(risks) => Self::findings(&risks),
+            Err(error) => Self::from_error(error),
+        }
+    }
+
+    fn findings(risks: &[PathRisk]) -> Self {
+        Self::Findings {
+            risks: risks.iter().map(RiskView::from).collect(),
+        }
+    }
+
+    fn from_error(error: ApiError) -> Self {
+        match error.status {
+            StatusCode::NOT_FOUND => Self::Missing,
+            StatusCode::CONFLICT => Self::ConfigurationChanged,
+            StatusCode::BAD_REQUEST => Self::Invalid,
             _ => Self::Unavailable,
         }
     }
@@ -315,16 +348,17 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
         .modeled_upload_route(
             Method::POST,
             "/api/system/changeset/listeners/preflight",
-            "Preflight Web and port forwarding listener candidates independently",
+            "Preflight Web and port forwarding listener candidates",
             LISTENER_PREFLIGHT_BODY_LIMIT,
             RouteModels::default()
                 .request::<ListenerPreflightRequest>()
                 .response::<ListenerPreflightView>()
-                .error_response(StatusCode::BAD_REQUEST, "Provide one or two distinct module candidates")
+                .error_response(StatusCode::BAD_REQUEST, "Provide distinct module candidates. Combined checks require both modules.")
+                .error_response(StatusCode::CONFLICT, "A saved listener configuration changed during combined preflight")
                 .error_response(StatusCode::PAYLOAD_TOO_LARGE, "Listener preflight request exceeds 32 KiB")
                 .error_response(StatusCode::SERVICE_UNAVAILABLE, "The listener probe slot is busy"),
             move |ApiJson(request): ApiJson<ListenerPreflightRequest>| async move {
-                let candidates = request.candidates;
+                let ListenerPreflightRequest { candidates, scope } = request;
                 if !(1..=LISTENER_PREFLIGHT_CANDIDATES).contains(&candidates.len())
                     || (candidates.len() == 2 && candidates[0].module == candidates[1].module)
                 {
@@ -333,16 +367,29 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
                         "listener preflight requires one or two distinct module candidates",
                     ));
                 }
-                run_blocking(&grouped_checks, PATH_CHECK_BUSY, move || {
-                    Json(ListenerPreflightView {
-                        scope: ListenerPreflightScope::IndividualCandidates,
-                        results: candidates
-                            .into_iter()
-                            .map(|candidate| check_listener_candidate(&grouped_preflight, candidate))
-                            .collect(),
-                    })
-                })
-                .await
+                if scope == ListenerPreflightScope::CombinedCandidates {
+                    let candidates: [ListenerPreflightCandidate; 2] = candidates.try_into()
+                        .map_err(|_| ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            "combined listener preflight requires both modules",
+                        ))?;
+                    let check = grouped_preflight.listener_batch_checks.combined.ok_or(CHECK_UNAVAILABLE)?;
+                    return run_blocking(&grouped_checks, PATH_CHECK_BUSY, move || {
+                        let findings = check(&grouped_preflight.confirm.store, &candidates)?;
+                        let results = candidates.into_iter().zip(findings)
+                            .map(|(candidate, finding)| ListenerPreflightResult {
+                                module: candidate.module,
+                                outcome: ListenerPreflightOutcome::from_combined(finding),
+                            }).collect();
+                        Ok(Json(ListenerPreflightView { scope, results }))
+                    }).await?;
+                }
+                run_blocking(&grouped_checks, PATH_CHECK_BUSY, move || Json(ListenerPreflightView {
+                    scope,
+                    results: candidates.into_iter()
+                        .map(|candidate| check_listener_candidate(&grouped_preflight, candidate))
+                        .collect(),
+                })).await
             },
         )
         .modeled_route(

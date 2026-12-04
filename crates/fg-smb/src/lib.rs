@@ -41,7 +41,8 @@ pub use model::{
 };
 pub use routes::{PersistFn, RoutesState, mount};
 pub use runtime::{
-    ApplyOutcome, DisconnectUserFn, PasswordSyncFn, RuntimeStatus, SharedUsersAction, SmbRuntime,
+    ApplyOutcome, DisconnectUserFn, PasswordSyncFn, RestartError, RuntimeStatus, SharedUsersAction,
+    SmbRuntime,
 };
 pub use shares::{
     ConnectionAddresses, ShareSpec, ShareView, build_shares, compute_veto_files,
@@ -330,6 +331,7 @@ impl fg_core::module::Module for Module {
             } else {
                 let _ = drain.wait_for(|stopping| *stopping).await;
             }
+            self.runtime.begin_drain();
             // The stop future owns the supervisor after removing active state.
             // Dropping it on timeout triggers the supervisor's kill-on-drop guard.
             let _ = tokio::time::timeout(Duration::from_secs(2), self.runtime.stop()).await;

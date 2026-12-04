@@ -6,7 +6,7 @@
 use std::{
     collections::HashMap,
     io::{self, Read, Seek, Write},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -16,18 +16,19 @@ use std::{
 use arc_swap::ArcSwap;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use fg_files::{
-    AuthError, DirError, EntryInfo, FileUsersStore, MultiRoot, ResolvedAuth, ResolvedMount,
-    authenticate_local_or_shared, verify_password,
+    AuthError, ChangeError, DirError, EntryInfo, FileUsersStore, MultiRoot, ResolvedAuth,
+    ResolvedMount, authenticate_local_or_shared, verify_password,
 };
 use fg_net::client_addr;
 use http_body_util::{BodyExt, Either, Full};
 use hyper::{
-    HeaderMap, Request, Response, StatusCode,
+    HeaderMap, Method, Request, Response, StatusCode, Uri,
     body::{Body, Bytes, Frame, Incoming},
     header::{
         self, ACCEPT_RANGES, ALLOW, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_RANGE,
         CONTENT_TYPE, ETAG, HeaderValue, LAST_MODIFIED, RANGE, RETRY_AFTER, WWW_AUTHENTICATE,
     },
+    http::uri::Authority,
 };
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use time::{OffsetDateTime, format_description::well_known::Rfc2822};
@@ -50,6 +51,9 @@ const HREF_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'`')
     .add(b'{')
     .add(b'}');
+
+const PASSWORD_PATH: &str = "/__ferrumgate_auth/password";
+const MAX_PASSWORD_BODY: usize = 1024;
 
 /// Streaming file response body backed by a bounded blocking reader channel.
 pub struct FileBody {
@@ -134,10 +138,24 @@ impl WebDavHandler {
         }
     }
 
-    /// Handles a single HTTP/1.1 WebDAV request from `peer`.
-    pub async fn handle(&self, req: Request<Incoming>, peer: SocketAddr) -> Response<DavBody> {
+    /// Handles a WebDAV request using the actual accepted connection scheme.
+    pub(crate) async fn handle(
+        &self,
+        req: Request<Incoming>,
+        peer: SocketAddr,
+        scheme: &str,
+    ) -> Response<DavBody> {
         let snap = self.snapshot.load_full();
         let client_ip = resolve_client_ip(peer, req.headers(), &snap.proxy_trust);
+        if req.method() == Method::POST && req.uri().path() == PASSWORD_PATH {
+            let mut response = self
+                .change_password(req, peer, client_ip, scheme, &snap)
+                .await;
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return response;
+        }
 
         // Authenticate and open the confined root on a bounded blocking worker.
         let (owner_key, multi_root) = match self.authenticate_and_open(&req, client_ip, snap).await
@@ -193,6 +211,121 @@ impl WebDavHandler {
                     .insert(ALLOW, HeaderValue::from_static(ALLOW_HEADER));
                 resp
             }
+        }
+    }
+
+    async fn change_password(
+        &self,
+        req: Request<Incoming>,
+        peer: SocketAddr,
+        client_ip: IpAddr,
+        scheme: &str,
+        snapshot: &RuntimeSnapshot,
+    ) -> Response<DavBody> {
+        let headers = req.headers();
+        if !(scheme == "https" || peer.ip().is_loopback() && client_ip.is_loopback())
+            || !password_origin_allowed(headers, scheme)
+        {
+            return empty_response(StatusCode::FORBIDDEN);
+        }
+        if req.uri().query().is_some() || req.uri().authority().is_some() {
+            return empty_response(StatusCode::BAD_REQUEST);
+        }
+        let authorization = headers.get_all(AUTHORIZATION);
+        let mut authorization = authorization.iter();
+        let Some(credentials) = authorization.next() else {
+            return unauthorized_challenge();
+        };
+        if authorization.next().is_some() {
+            return empty_response(StatusCode::BAD_REQUEST);
+        }
+        let throttle = self.shared_users.throttle();
+        if !throttle.allows_now(client_ip) {
+            return too_many_requests();
+        }
+        let Some((name, old)) = parse_basic_auth(credentials) else {
+            throttle.record_failure_now(client_ip);
+            return unauthorized_challenge();
+        };
+        let lower = name.to_lowercase();
+        let settings = &snapshot.settings;
+        if !settings.shared_users
+            || settings.denied_shared_users.contains(&lower)
+            || settings
+                .users
+                .iter()
+                .any(|user| user.name.to_lowercase() == lower)
+        {
+            throttle.record_failure_now(client_ip);
+            if !old.is_empty() {
+                self.shared_users
+                    .reporter()
+                    .report_now("webdav", client_ip, Some(&name));
+            }
+            return unauthorized_challenge();
+        }
+        if !headers.get(CONTENT_TYPE).is_some_and(|content_type| {
+            content_type.to_str().ok().is_some_and(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+            })
+        }) {
+            return empty_response(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        }
+        let bytes = match tokio::time::timeout(
+            self.timeouts.header_read,
+            drain_small_body(req.into_body(), MAX_PASSWORD_BODY),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(())) => return empty_response(StatusCode::PAYLOAD_TOO_LARGE),
+            Err(_) => return empty_response(StatusCode::REQUEST_TIMEOUT),
+        };
+        let Ok(update) = serde_json::from_slice::<PasswordChange>(&bytes) else {
+            return empty_response(StatusCode::BAD_REQUEST);
+        };
+        let Ok(permit) = self.auth_sem.clone().try_acquire_owned() else {
+            return empty_response(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let shared = self.shared_users.clone();
+        match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            shared.change_password(&name, &old, &update.new_password, Some(client_ip))
+        })
+        .await
+        {
+            Ok(Ok(())) => {
+                let mut response = empty_response(StatusCode::NO_CONTENT);
+                response.headers_mut().remove(CONTENT_LENGTH);
+                response
+            }
+            Ok(Err(ChangeError::InvalidCredentials)) => unauthorized_challenge(),
+            Ok(Err(ChangeError::Disabled)) => empty_response(StatusCode::FORBIDDEN),
+            Ok(Err(ChangeError::InvalidNewPassword(message))) => {
+                text_response(StatusCode::BAD_REQUEST, &message)
+            }
+            Ok(Err(ChangeError::Throttled)) => too_many_requests(),
+            Ok(Err(ChangeError::Cooldown { retry_after })) => {
+                let mut response = text_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "password was changed recently",
+                );
+                let seconds = retry_after.as_secs() + u64::from(retry_after.subsec_nanos() != 0);
+                response
+                    .headers_mut()
+                    .insert(RETRY_AFTER, HeaderValue::from(seconds));
+                response
+            }
+            Ok(Err(ChangeError::Conflict | ChangeError::UnsupportedPasswordScheme)) => {
+                text_response(StatusCode::CONFLICT, "shared account cannot be updated")
+            }
+            Ok(Err(ChangeError::StoreBroken(_) | ChangeError::Persist(_))) => {
+                empty_response(StatusCode::SERVICE_UNAVAILABLE)
+            }
+            Err(_) => empty_response(StatusCode::INTERNAL_SERVER_ERROR),
         }
     }
 
@@ -270,6 +403,67 @@ impl WebDavHandler {
             Err(_) => Err(Box::new(empty_response(StatusCode::INTERNAL_SERVER_ERROR))),
         }
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PasswordChange {
+    new_password: String,
+}
+
+fn password_origin_allowed(headers: &HeaderMap, scheme: &str) -> bool {
+    let hosts = headers.get_all(header::HOST);
+    let mut hosts = hosts.iter();
+    let Some(host) = hosts
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<Authority>().ok())
+    else {
+        return false;
+    };
+    if hosts.next().is_some() || host.as_str().contains('@') {
+        return false;
+    }
+    if scheme == "http"
+        && !host.host().eq_ignore_ascii_case("localhost")
+        && !host
+            .host()
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+    {
+        return false;
+    }
+    let fetch_site = headers.get_all("sec-fetch-site");
+    let mut fetch_site = fetch_site.iter();
+    if fetch_site
+        .next()
+        .is_some_and(|value| value != "same-origin" && value != "none")
+        || fetch_site.next().is_some()
+    {
+        return false;
+    }
+    let origins = headers.get_all(header::ORIGIN);
+    let mut origins = origins.iter();
+    let Some(origin) = origins.next() else {
+        return true;
+    };
+    if origins.next().is_some() {
+        return false;
+    }
+    let Some(origin) = origin
+        .to_str()
+        .ok()
+        .and_then(|text| text.parse::<Uri>().ok())
+    else {
+        return false;
+    };
+    origin.scheme_str() == Some(scheme)
+        && origin.path() == "/"
+        && origin.query().is_none()
+        && origin
+            .authority()
+            .is_some_and(|authority| host.as_str().eq_ignore_ascii_case(authority.as_str()))
 }
 
 fn resolve_client_ip(

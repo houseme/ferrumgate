@@ -121,6 +121,12 @@ pub struct ProcessRowView {
     pub key: String,
     pub name: String,
     pub pid: Option<u32>,
+    /// UTC start time when the supervisor identified this launch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    /// Automatic restart count on the supervisor for this launch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restarts: Option<u32>,
     pub cpu: Option<f64>,
     pub rss: Option<u64>,
     pub gone: bool,
@@ -467,10 +473,11 @@ impl PerfService {
             }
 
             let mut sample_procs = BTreeMap::new();
-            for view in &proc_views {
+            for view in proc_views.iter().filter(|view| !view.gone) {
                 sample_procs.insert(
                     view.key.clone(),
                     ProcValues {
+                        generation: view.generation,
                         cpu: view.cpu,
                         rss: view.rss.map(|bytes| bytes as f64),
                     },
@@ -656,7 +663,7 @@ impl PerfService {
         state.last_sites.iter().map(SiteView::from).collect()
     }
 
-    /// Snapshot of managed processes and their ~60 s mini curves for
+    /// Snapshot of managed processes and their per-launch ~60 s mini curves for
     /// `GET /api/perf/processes`. When `scope` is non-empty, only processes
     /// whose key equals `scope` or starts with `"{scope}:"` are returned.
     pub fn processes(&self, scope: Option<&str>) -> ProcessesView {
@@ -686,6 +693,8 @@ impl PerfService {
                 key: view.key.clone(),
                 name: view.name.clone(),
                 pid: view.pid,
+                started_at: view.launch.map(|launch| rfc3339(launch.since)),
+                restarts: view.launch.map(|launch| launch.restarts),
                 cpu: view.cpu,
                 rss: view.rss,
                 gone: view.gone,
@@ -697,7 +706,7 @@ impl PerfService {
                     ProcessSampleStatus::Unavailable
                 },
                 sampled_at: view.sampled_at.map(rfc3339),
-                history: state.history.proc_history(&view.key),
+                history: state.history.proc_history(&view.key, view.generation),
             });
         }
         ProcessesView {

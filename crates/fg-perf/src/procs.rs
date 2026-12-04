@@ -2,7 +2,7 @@
 //! registry (WP-43) lists the running programs. Production managed-process
 //! sampling reads a bounded registry snapshot on Linux and macOS. A process that
 //! vanished keeps its row for one window grace ([`limits::GONE_GRACE`]).
-//! CPU deltas use a stable kernel start time for the same PID.
+//! CPU deltas use the kernel start time and supervisor launch identity.
 //!
 //! The raw reader is injectable so the tracker logic is testable without
 //! processes; the managed readers keep per-PID CPU baselines.
@@ -29,6 +29,14 @@ pub struct ProcHandle {
     pub key: String,
     pub name: String,
     pub pid: Option<u32>,
+    pub launch: Option<ProcLaunch>,
+}
+
+/// Start time and automatic restart count from the supervisor's registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcLaunch {
+    pub since: SystemTime,
+    pub restarts: u32,
 }
 
 /// One raw platform reading. Missing metrics stay `None` (no error value
@@ -56,24 +64,31 @@ pub struct ProcView {
     /// Timestamp associated with the numeric readings, when any are available.
     #[serde(skip)]
     pub(crate) sampled_at: Option<SystemTime>,
+    #[serde(skip)]
+    pub(crate) launch: Option<ProcLaunch>,
+    #[serde(skip)]
+    pub(crate) generation: u64,
 }
 
 #[derive(Debug, Default)]
 struct Tracked {
     name: String,
     pid: Option<u32>,
+    launch: Option<ProcLaunch>,
+    generation: u64,
     cpu: Option<f64>,
     rss: Option<u64>,
     sampled_at: Option<SystemTime>,
     gone_since: Option<SystemTime>,
 }
 
-/// Keeps the registry rows aligned across samples: restarts (PID change)
-/// reset the row, disappearances hold one window before dropping.
+/// Keeps registry rows aligned across samples. A replacement process creates
+/// a new history generation and disappearances retain a row for one window.
 #[derive(Debug)]
 pub struct ProcTracker {
     grace: Duration,
     tracked: BTreeMap<String, Tracked>,
+    generation: u64,
 }
 
 impl Default for ProcTracker {
@@ -87,6 +102,7 @@ impl ProcTracker {
         Self {
             grace,
             tracked: BTreeMap::new(),
+            generation: 0,
         }
     }
 
@@ -102,11 +118,17 @@ impl ProcTracker {
         for handle in list {
             let raw = read(handle);
             let tracked = self.tracked.entry(handle.key.clone()).or_default();
-            if tracked.pid != handle.pid {
-                tracked.gone_since = None; // restart: fresh row
+            if tracked.pid != handle.pid
+                || tracked.launch != handle.launch
+                || tracked.name != handle.name
+                || tracked.generation == 0
+            {
+                self.generation = self.generation.wrapping_add(1);
+                tracked.generation = self.generation;
             }
             tracked.name = handle.name.clone();
             tracked.pid = handle.pid;
+            tracked.launch = handle.launch;
             tracked.cpu = raw.cpu_percent;
             tracked.rss = raw.rss_bytes;
             tracked.sampled_at =
@@ -120,6 +142,8 @@ impl ProcTracker {
                 rss: raw.rss_bytes,
                 gone: false,
                 sampled_at: tracked.sampled_at,
+                launch: tracked.launch,
+                generation: tracked.generation,
             });
         }
         // Registry entries that vanished: keep for one window grace.
@@ -139,6 +163,8 @@ impl ProcTracker {
                     rss: tracked.rss,
                     gone: true,
                     sampled_at: tracked.sampled_at,
+                    launch: tracked.launch,
+                    generation: tracked.generation,
                 });
                 true
             } else {
@@ -174,6 +200,7 @@ pub(crate) fn self_stats() -> Arc<dyn Sysstat> {
             key: String::new(),
             name: String::new(),
             pid: Some(std::process::id()),
+            launch: None,
         },
     })
 }
@@ -199,7 +226,7 @@ impl Sysstat for SelfStats {
 }
 
 #[cfg(target_os = "linux")]
-type LinuxBaselines = Arc<Mutex<BTreeMap<u32, (LinuxProc, Instant)>>>;
+type LinuxBaselines = Arc<Mutex<BTreeMap<u32, (LinuxProc, Instant, Option<ProcLaunch>)>>>;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn managed_readers() -> (crate::ManagedProcsReader, RawReader) {
@@ -245,6 +272,10 @@ fn registered_process(proc: fg_proc::RunningProc) -> Option<ProcHandle> {
         key: format!("{}:{}", proc.module, proc.instance),
         name: proc.program,
         pid: Some(pid),
+        launch: proc.since.map(|since| ProcLaunch {
+            since,
+            restarts: proc.restarts,
+        }),
     })
 }
 
@@ -267,14 +298,18 @@ fn linux_reader(parent: Option<u32>, baselines: LinuxBaselines) -> RawReader {
             baselines.remove(&pid);
             return RawProc::default();
         };
-        let cpu_percent = baselines
-            .insert(pid, (stat, now))
-            .and_then(|(previous, at)| {
-                let elapsed = now.duration_since(at).as_secs_f64();
-                let ticks = stat.cpu_delta(previous)?;
-                (elapsed > 0.0 && clock_ticks_per_second > 0.0)
-                    .then(|| ticks as f64 / clock_ticks_per_second / elapsed * 100.0)
-            });
+        let cpu_percent =
+            baselines
+                .insert(pid, (stat, now, handle.launch))
+                .and_then(|(previous, at, launch)| {
+                    if launch != handle.launch {
+                        return None;
+                    }
+                    let elapsed = now.duration_since(at).as_secs_f64();
+                    let ticks = stat.cpu_delta(previous)?;
+                    (elapsed > 0.0 && clock_ticks_per_second > 0.0)
+                        .then(|| ticks as f64 / clock_ticks_per_second / elapsed * 100.0)
+                });
         RawProc {
             cpu_percent,
             rss_bytes: stat
@@ -335,6 +370,20 @@ struct MacSample {
     cpu_centis: u64,
     at: Instant,
     value: RawProc,
+    launch: Option<ProcLaunch>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacSample {
+    fn cpu_since(&self, previous: &Self) -> Option<f64> {
+        let elapsed = self.at.duration_since(previous.at).as_secs_f64();
+        if self.start != previous.start || self.launch != previous.launch || elapsed == 0.0 {
+            return None;
+        }
+        let centis = self.cpu_centis.checked_sub(previous.cpu_centis)?;
+        // One centisecond per elapsed second is one percent.
+        Some(centis as f64 / elapsed)
+    }
 }
 
 /// Take one process table snapshot per tick for at most MANAGED_PROCESS_MAX
@@ -366,18 +415,11 @@ pub(crate) fn managed_readers() -> (crate::ManagedProcsReader, RawReader) {
                 .take(limits::MANAGED_PROCESS_MAX)
                 .filter_map(|line| {
                     let (pid, mut sample) = macos_task(line, std::process::id(), now)?;
-                    if !pids.contains(&pid) {
-                        return None;
-                    }
-                    sample.value.cpu_percent = samples.get(&pid).and_then(|previous| {
-                        let elapsed = now.duration_since(previous.at).as_secs_f64();
-                        if sample.start != previous.start || elapsed == 0.0 {
-                            return None;
-                        }
-                        let centis = sample.cpu_centis.checked_sub(previous.cpu_centis)?;
-                        // One centisecond per elapsed second is one percent.
-                        Some(centis as f64 / elapsed)
-                    });
+                    let handle = handles.iter().find(|handle| handle.pid == Some(pid))?;
+                    sample.launch = handle.launch;
+                    sample.value.cpu_percent = samples
+                        .get(&pid)
+                        .and_then(|previous| sample.cpu_since(previous));
                     Some((pid, sample))
                 })
                 .collect();
@@ -439,6 +481,7 @@ fn macos_task(line: &str, parent: u32, at: Instant) -> Option<(u32, MacSample)> 
                 cpu_percent: None,
                 rss_bytes: Some(rss),
             },
+            launch: None,
         },
     ))
 }
@@ -515,6 +558,7 @@ mod tests {
             key: key.to_owned(),
             name: "frpc".to_owned(),
             pid,
+            launch: None,
         }
     }
 
@@ -548,6 +592,24 @@ mod tests {
         ] {
             assert!(macos_task(invalid, 2, now).is_none(), "{invalid}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_ignores_previous_cpu_baseline_for_reused_pid_within_one_second() {
+        let now = Instant::now();
+        let line = "10 2 Wed Dec 2 12:00:12 2026 0:00.01 4096 S";
+        let (_, mut previous) = macos_task(line, 2, now).unwrap();
+        let (_, mut sample) = macos_task(line, 2, now + Duration::from_secs(1)).unwrap();
+        previous.launch = Some(ProcLaunch {
+            since: at(1),
+            restarts: 0,
+        });
+        sample.launch = previous.launch;
+        sample.cpu_centis += 10;
+        assert_eq!(sample.cpu_since(&previous), Some(10.0));
+        sample.launch.as_mut().unwrap().restarts += 1;
+        assert_eq!(sample.cpu_since(&previous), None);
     }
 
     #[test]
@@ -597,6 +659,27 @@ mod tests {
         assert_eq!(views[0].sampled_at, Some(at(15)));
     }
 
+    #[test]
+    fn tracker_starts_new_history_generation_on_same_pid_restart() {
+        let mut tracker = ProcTracker::default();
+        let read = reader(Some(1.0), Some(1024));
+        let mut process = handle("frp:main", Some(7));
+        process.launch = Some(ProcLaunch {
+            since: at(0),
+            restarts: 0,
+        });
+        let first = tracker.sample(&[process.clone()], &read, at(1));
+        let retained = tracker.sample(&[], &read, at(2));
+        assert!(retained[0].gone);
+        assert_eq!(retained[0].launch, first[0].launch);
+        assert_eq!(retained[0].generation, first[0].generation);
+
+        process.launch.as_mut().unwrap().restarts += 1;
+        let restarted = tracker.sample(&[process], &read, at(3));
+        assert_eq!(restarted[0].pid, first[0].pid);
+        assert!(!restarted[0].gone);
+        assert_ne!(restarted[0].generation, first[0].generation);
+    }
     #[test]
     fn tracker_orders_registry_rows_then_gone() {
         let mut tracker = ProcTracker::new(limits::GONE_GRACE);

@@ -499,6 +499,13 @@ async fn perf_samples_opt_in_site_counters_and_reloads_site_identity() -> Result
         OffsetDateTime::parse(sampled_at, &time::format_description::well_known::Rfc3339)?;
         assert!(payload["sampleAgeMs"].as_u64().is_some(), "{payload}");
         assert_eq!(row["sampledAt"], sampled_at);
+        let started_at = row["startedAt"].as_str().context("process start time")?;
+        let started_at =
+            OffsetDateTime::parse(started_at, &time::format_description::well_known::Rfc3339)?;
+        let sampled_at =
+            OffsetDateTime::parse(sampled_at, &time::format_description::well_known::Rfc3339)?;
+        assert!(started_at <= sampled_at);
+        assert_eq!(row["restarts"], 0);
         assert!(row["rss"].as_u64().is_some_and(|rss| rss > 0));
         assert!(row["cpu"].as_f64().is_some_and(|cpu| cpu >= 0.0));
         assert!(

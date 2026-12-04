@@ -174,6 +174,19 @@ async fn ssh_host_key_check_requires_admin_session_and_live_outbound_permission(
     )?;
     let original = store.load_raw("webterminal")?;
     let (mut child, addr) = start(&store).await?;
+    let (status, connections) = request_with_auth(
+        addr,
+        Method::GET,
+        CONNECTIONS,
+        Some((header::COOKIE, admin_cookie.clone())),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(connections[0]["sftpDirectoryConfigured"], true);
+    assert_eq!(connections[1]["sftpDirectoryConfigured"], false);
+    assert_eq!(connections[2]["sftpDirectoryConfigured"], false);
+    assert!(!connections.to_string().contains("fixture-directory"));
+    assert!(!connections.to_string().contains("fixture-sftp-password"));
     for path in [
         HOST_KEY_CHECK,
         SFTP_CHECK,

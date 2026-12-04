@@ -7,8 +7,10 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::SystemTime,
 };
 
 use anyhow::{Context, Result, anyhow};
@@ -43,6 +45,9 @@ pub struct RuntimeStatus {
     pub running: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// Exact UTC start time for the PID in this status snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
     pub restarts: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listen: Option<String>,
@@ -61,6 +66,17 @@ pub struct RuntimeStatus {
     pub last_error: Option<String>,
     pub program_pin_configured: bool,
     pub running_program_verified: bool,
+}
+
+/// Rejection or failure of an observed Samba restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestartError {
+    /// A runtime operation is already in progress, or shutdown has begun.
+    Unavailable,
+    /// The verified running daemon does not match the observation.
+    Stale,
+    /// The supervisor could not finish the restart.
+    Failed,
 }
 
 /// Outcome returned by [`SmbRuntime::apply`].
@@ -139,6 +155,7 @@ pub struct SmbRuntime {
     active: Mutex<Option<ActiveState>>,
     meta: Mutex<MetaSnapshot>,
     startup_pin: Option<StartupPin>,
+    draining: CancellationToken,
 }
 
 impl SmbRuntime {
@@ -202,6 +219,7 @@ impl SmbRuntime {
                 last_error: None,
             }),
             startup_pin,
+            draining: CancellationToken::new(),
         })
     }
 
@@ -289,6 +307,43 @@ impl SmbRuntime {
             return Ok(());
         }
         self.apply_locked(current, true).await.map(|_| ())
+    }
+
+    /// Restarts the observed startup-pinned daemon using its current rendered configuration.
+    ///
+    /// # Errors
+    /// Returns an error when the observation is stale, the runtime is busy or draining,
+    /// or the supervisor fails to stop or spawn the daemon.
+    pub async fn restart_observed(
+        &self,
+        pid: NonZeroU32,
+        since: SystemTime,
+    ) -> Result<(), RestartError> {
+        let _op = self
+            .op_lock
+            .try_lock()
+            .map_err(|_| RestartError::Unavailable)?;
+        let supervisor = self
+            .active
+            .lock()
+            .expect("smb active lock poisoned")
+            .as_ref()
+            .filter(|_| self.startup_pin.is_some())
+            .map(|state| Arc::clone(&state.supervisor))
+            .ok_or(RestartError::Stale)?;
+        tokio::select! {
+            biased;
+            _ = self.draining.cancelled() => Err(RestartError::Unavailable),
+            result = supervisor.restart_if_current(pid, since) => match result {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(RestartError::Stale),
+                Err(_) => Err(RestartError::Failed),
+            },
+        }
+    }
+
+    pub(crate) fn begin_drain(&self) {
+        self.draining.cancel();
     }
 
     /// Gracefully stops mDNS (sending TTL=0 goodbye), stops supervised `smbd`,
@@ -409,7 +464,7 @@ impl SmbRuntime {
         let meta = self.meta.lock().expect("smb meta lock poisoned");
         let active = self.active.lock().expect("smb active lock poisoned");
 
-        let (running, pid, restarts, mdns_active, mdns_error, sup_failed) =
+        let (running, pid, since, restarts, mdns_active, mdns_error, sup_failed) =
             if let Some(st) = active.as_ref() {
                 let proc_state = st.supervisor.state();
                 let (m_act, m_err) = match &st.mdns {
@@ -419,13 +474,18 @@ impl SmbRuntime {
                 (
                     proc_state.running,
                     proc_state.pid,
+                    proc_state.since.and_then(|since| {
+                        time::OffsetDateTime::from(since)
+                            .format(&time::format_description::well_known::Rfc3339)
+                            .ok()
+                    }),
                     proc_state.restarts,
                     m_act,
                     m_err,
                     proc_state.failed,
                 )
             } else {
-                (false, None, 0, false, None, None)
+                (false, None, None, 0, false, None, None)
             };
 
         let listen = if running {
@@ -449,6 +509,7 @@ impl SmbRuntime {
         RuntimeStatus {
             running,
             pid,
+            since,
             restarts,
             listen,
             port: settings.port,

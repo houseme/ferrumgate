@@ -261,6 +261,21 @@ impl CompiledInstance {
     }
 }
 
+/// Compiled rules awaiting publication against the snapshot they were prepared from.
+pub struct NativeRuleSwap {
+    base: Arc<HashMap<String, Arc<CompiledInstance>>>,
+    compiled: Arc<CompiledInstance>,
+}
+
+/// Why a native rule replacement could not be prepared.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NativeRuleSwapError {
+    /// The instance is inactive or no longer in the required mode.
+    Unavailable,
+    /// The candidate rules could not be compiled.
+    InvalidRules,
+}
+
 /// Live WAF instance manager holding an atomically swappable map of compiled
 /// instances, per-instance counters, hit logs, and optional `EventBus`.
 pub struct WafManager {
@@ -386,6 +401,61 @@ impl WafManager {
             .snapshot
             .compare_and_swap(&snapshot, Arc::new(replacement));
         Arc::ptr_eq(&snapshot, &previous)
+    }
+
+    /// Compiles a native candidate against the active instance and reuses its counters.
+    ///
+    /// # Errors
+    /// Returns an error for an unavailable instance or a candidate that fails compilation.
+    pub fn prepare_native_rule_swap(
+        &self,
+        candidate: &Instance,
+    ) -> Result<NativeRuleSwap, NativeRuleSwapError> {
+        let base = self.snapshot.load_full();
+        let active = base
+            .get(&candidate.key)
+            .filter(|active| {
+                active.is_active_native()
+                    && candidate.enable
+                    && !candidate.safeline.enable
+                    && active.mode == candidate.mode
+                    && active.body_policy
+                        == BodyPolicy::new(
+                            candidate.effective_body_limit_bytes(),
+                            candidate.body_limit_action,
+                            candidate.parsed_skip_body_paths(),
+                        )
+            })
+            .ok_or(NativeRuleSwapError::Unavailable)?;
+        let mut compiled = compile_instance(
+            candidate,
+            Arc::clone(&active.counters),
+            Arc::clone(&self.transport),
+        );
+        let Some((candidate_waf, active_waf)) = compiled.waf.as_mut().zip(active.waf.as_ref())
+        else {
+            return Err(NativeRuleSwapError::InvalidRules);
+        };
+        if !candidate_waf.warnings().is_empty() {
+            return Err(NativeRuleSwapError::InvalidRules);
+        }
+        if !candidate_waf.retain_inspection_state(active_waf) {
+            return Err(NativeRuleSwapError::Unavailable);
+        }
+        Ok(NativeRuleSwap {
+            base,
+            compiled: Arc::new(compiled),
+        })
+    }
+
+    /// Atomically publishes a prepared rule set if the base snapshot is still current.
+    pub fn publish_native_rule_swap(&self, swap: NativeRuleSwap) -> bool {
+        let mut replacement = (*swap.base).clone();
+        replacement.insert(swap.compiled.key.clone(), swap.compiled);
+        let previous = self
+            .snapshot
+            .compare_and_swap(&swap.base, Arc::new(replacement));
+        Arc::ptr_eq(&swap.base, &previous)
     }
 
     /// Body policy for an enabled instance with a usable inspection engine.

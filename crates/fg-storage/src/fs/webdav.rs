@@ -69,11 +69,11 @@ const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 const CHECK_BODY_LIMIT: usize = 64 * 1024;
 const CHECK_CA_LIMIT: usize = 16 * 1024;
 pub(crate) const DOWNLOAD_BODY_LIMIT: usize = 1024 * 1024;
+pub(crate) const STREAM_FILE_LIMIT: u64 = 1024 * 1024 * 1024;
 pub(crate) const MANAGED_COLLECTION_DEPTH: usize = 8;
 const MANAGED_LIST_LIMIT: usize = 256;
 const MANAGED_MEMBER_NAME_LIMIT: usize = 255;
 const MANAGED_LIST_BODY: &str = r#"<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/></D:prop></D:propfind>"#;
-const MANAGED_FILE_STAT_BODY: &str = r#"<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/><D:getlastmodified/></D:prop></D:propfind>"#;
 const MANAGED_FILE_DOWNLOAD_BODY: &str = r#"<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/><D:getlastmodified/><D:getetag/></D:prop></D:propfind>"#;
 
 #[derive(serde::Serialize)]
@@ -92,11 +92,19 @@ pub(crate) struct ManagedDavFile {
     size: Option<u64>,
     /// Last-modified timestamp reported by the server, in UTC RFC 3339.
     modified: Option<String>,
+    /// Opaque strong file version usable for a conditional streaming download.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
 }
 
 pub(crate) struct ManagedDavRange {
     pub bytes: Vec<u8>,
     pub content_range: String,
+    pub revision: String,
+}
+
+pub(crate) struct ManagedDavStream {
+    pub response: reqwest::Response,
     pub revision: String,
 }
 
@@ -138,8 +146,13 @@ pub(crate) async fn stat_managed_file(
     name: &str,
 ) -> Result<ManagedDavFile, FsError> {
     let (client, target) = managed_endpoint(mount, ManagedDavTarget::File { ancestors, name })?;
-    let xml = managed_propfind(&client, mount, &target, "0", MANAGED_FILE_STAT_BODY).await?;
-    parse_managed_file(&xml, &target, name, false).map(|(file, _)| file)
+    let xml = managed_propfind(&client, mount, &target, "0", MANAGED_FILE_DOWNLOAD_BODY).await?;
+    let (mut file, validator) = parse_managed_file(&xml, &target, name, false)?;
+    file.revision = file
+        .size
+        .zip(validator)
+        .map(|(size, etag)| managed_range_revision(mount, &target, &etag, size));
+    Ok(file)
 }
 
 /// Buffers one verified file so an incomplete or oversized response is never forwarded.
@@ -216,6 +229,44 @@ pub(crate) async fn download_managed_range(
     })
 }
 
+/// Opens a whole-file body only after the server confirms the observed representation.
+pub(crate) async fn open_managed_stream(
+    mount: &Mount,
+    ancestors: &[String],
+    name: &str,
+    expected_size: u64,
+    expected_revision: &str,
+) -> Result<ManagedDavStream, FsError> {
+    let (client, target) = managed_endpoint(mount, ManagedDavTarget::File { ancestors, name })?;
+    let xml = managed_propfind(&client, mount, &target, "0", MANAGED_FILE_DOWNLOAD_BODY).await?;
+    let (metadata, validator) = parse_managed_file(&xml, &target, name, true)?;
+    let (Some(size), Some(validator)) = (metadata.size, validator) else {
+        return Err(FsError::Unsupported(
+            "WebDAV streaming requires a known file size and a strong ETag".into(),
+        ));
+    };
+    if size > STREAM_FILE_LIMIT {
+        return Err(FsError::TooLarge {
+            limit: STREAM_FILE_LIMIT,
+        });
+    }
+    let revision = managed_range_revision(mount, &target, &validator, size);
+    if size != expected_size || expected_revision != revision {
+        return Err(FsError::SourceChanged);
+    }
+    let response = managed_request(&client, mount, Method::GET, target)
+        .header(ACCEPT_ENCODING, "identity")
+        .header(IF_MATCH, validator.clone())
+        .send()
+        .await
+        .map_err(|_| download_failed())?;
+    if response.status() == StatusCode::PRECONDITION_FAILED {
+        return Err(FsError::SourceChanged);
+    }
+    validate_download_headers(&response, Some(&validator), Some(size), None)?;
+    Ok(ManagedDavStream { response, revision })
+}
+
 fn managed_range_revision(
     mount: &Mount,
     target: &Url,
@@ -249,8 +300,42 @@ async fn read_managed_download(
     expected_length: Option<u64>,
     expected_range: Option<&str>,
 ) -> Result<Vec<u8>, FsError> {
-    let failed = || FsError::Backend("WebDAV file download failed".into());
-    let mut response = request.send().await.map_err(|_| failed())?;
+    let mut response = request.send().await.map_err(|_| download_failed())?;
+    let length = response.content_length();
+    let limit = DOWNLOAD_BODY_LIMIT as u64;
+    validate_download_headers(&response, validator, None, expected_range)?;
+    if length.is_some_and(|size| size > limit) {
+        return Err(FsError::TooLarge { limit });
+    }
+    if matches!((expected_length, length), (Some(expected), Some(actual)) if expected != actual) {
+        return Err(download_failed());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| download_failed())? {
+        if chunk.len() > DOWNLOAD_BODY_LIMIT - bytes.len() {
+            return Err(FsError::TooLarge { limit });
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let actual = bytes.len() as u64;
+    if expected_length.is_some_and(|size| size != actual)
+        || length.is_some_and(|size| size != actual)
+    {
+        return Err(download_failed());
+    }
+    Ok(bytes)
+}
+
+fn download_failed() -> FsError {
+    FsError::Backend("WebDAV file download failed".into())
+}
+
+fn validate_download_headers(
+    response: &reqwest::Response,
+    validator: Option<&HeaderValue>,
+    expected_length: Option<u64>,
+    expected_range: Option<&str>,
+) -> Result<(), FsError> {
     let status = if expected_range.is_some() {
         StatusCode::PARTIAL_CONTENT
     } else {
@@ -266,37 +351,19 @@ async fn read_managed_download(
             .iter()
             .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
     {
-        return Err(failed());
+        return Err(download_failed());
     }
     if let Some(expected) = validator {
         let mut returned = response.headers().get_all(ETAG).iter();
         if returned.next() != Some(expected) || returned.next().is_some() {
-            return Err(failed());
+            return Err(download_failed());
         }
     }
-    let limit = DOWNLOAD_BODY_LIMIT as u64;
     let length = response.content_length();
-    if length.is_some_and(|size| size > limit) {
-        return Err(FsError::TooLarge { limit });
-    }
     if matches!((expected_length, length), (Some(expected), Some(actual)) if expected != actual) {
-        return Err(failed());
+        return Err(download_failed());
     }
-
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| failed())? {
-        if chunk.len() > DOWNLOAD_BODY_LIMIT - bytes.len() {
-            return Err(FsError::TooLarge { limit });
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    let actual = bytes.len() as u64;
-    if expected_length.is_some_and(|size| size != actual)
-        || length.is_some_and(|size| size != actual)
-    {
-        return Err(failed());
-    }
-    Ok(bytes)
+    Ok(())
 }
 
 pub(crate) fn valid_managed_child_name(name: &str) -> bool {
@@ -494,7 +561,7 @@ fn parse_managed_file(
     xml: &str,
     target: &Url,
     name: &str,
-    check_validator: bool,
+    strict_validator: bool,
 ) -> Result<(ManagedDavFile, Option<HeaderValue>), FsError> {
     let multistatus = extract_all_elements(xml, "multistatus");
     let [multistatus] = multistatus.as_slice() else {
@@ -514,6 +581,7 @@ fn parse_managed_file(
     }
     let mut modified = None;
     let mut validator = None;
+    let mut invalid_validator = false;
     for part in extract_all_elements(response, "propstat") {
         if let Some(props) = successful_member_properties(&part)? {
             for timestamp in extract_all_elements(&props, "getlastmodified") {
@@ -527,16 +595,17 @@ fn parse_managed_file(
                     return Err(check_failed());
                 }
             }
-            if check_validator {
-                for value in extract_all_elements(&props, "getetag") {
-                    let decoded = managed_entity_tag(&value)?;
-                    if validator
-                        .as_ref()
-                        .is_some_and(|existing| existing != &decoded)
+            for value in extract_all_elements(&props, "getetag") {
+                match managed_entity_tag(&value) {
+                    Ok(decoded)
+                        if validator
+                            .as_ref()
+                            .is_none_or(|existing| existing == &decoded) =>
                     {
-                        return Err(check_failed());
+                        validator = Some(decoded);
                     }
-                    validator = Some(decoded);
+                    _ if strict_validator => return Err(check_failed()),
+                    _ => invalid_validator = true,
                 }
             }
         }
@@ -551,8 +620,9 @@ fn parse_managed_file(
             is_dir,
             size,
             modified,
+            revision: None,
         },
-        validator.and_then(|(value, strong)| strong.then_some(value)),
+        validator.and_then(|(value, strong)| (strong && !invalid_validator).then_some(value)),
     ))
 }
 

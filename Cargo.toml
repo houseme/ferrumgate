@@ -295,6 +295,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 if-addrs.workspace = true
+instant-acme.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 serde_json.workspace = true

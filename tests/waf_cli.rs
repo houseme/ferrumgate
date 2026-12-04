@@ -200,6 +200,8 @@ async fn request_json(
 async fn active_native_waf_can_apply_saved_blocking_enforcement_without_restart() -> Result<()> {
     const ENFORCEMENT: &str = "/api/waf/instances/fixture/enforcement";
     const APPLY: &str = "/api/waf/instances/fixture/enforcement/apply";
+    const RULES: &str = "/api/waf/instances/fixture/rules";
+    const APPLY_RULES: &str = "/api/waf/instances/fixture/rules/apply";
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
     let (accounts, _) = AccountManager::open(store.clone(), Some("Fixture-waf$321"))?;
@@ -246,7 +248,7 @@ async fn active_native_waf_can_apply_saved_blocking_enforcement_without_restart(
 
     let (mut child, admin) = start(&store).await?;
     let upstream = tokio::spawn(async move {
-        for _ in 0..4 {
+        for _ in 0..6 {
             let (stream, _) = backend.accept().await?;
             hyper::server::conn::http1::Builder::new()
                 .keep_alive(false)
@@ -491,6 +493,93 @@ async fn active_native_waf_can_apply_saved_blocking_enforcement_without_restart(
     .await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(already_applied, applied);
+
+    let (status, rules) = request(admin, Method::GET, RULES, Some(&read)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rules["pending"], false);
+    let rule_count = rules["loadedRuleCount"]
+        .as_u64()
+        .context("loaded rule count")?;
+    assert!(rule_count > 0);
+    drifted["instances"][0]["bodyLimitMb"] = json!(0);
+    drifted["instances"][0]["ruleSets"][0]["param"] = json!(
+        "SecRule REQUEST_HEADERS:X-Ferrumgate-Fixture \"@rx [\" \"id:10001,phase:1,deny,status:403\""
+    );
+    store.save("waf", &drifted)?;
+    let (status, invalid) = request(admin, Method::GET, RULES, Some(&read)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(invalid["pending"], true);
+    assert_eq!(invalid["loadedRuleCount"], rule_count);
+    assert!(!invalid.to_string().contains("SecRule"));
+    let invalid_ticket = json!({"revision":invalid["revision"]});
+    for (credential, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (
+            Some((header::AUTHORIZATION, format!("Bearer {write}"))),
+            StatusCode::FORBIDDEN,
+        ),
+        (cookie(), StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let (status, _, body) = request_json(
+            admin,
+            Method::POST,
+            APPLY_RULES,
+            credential,
+            Some(invalid_ticket.clone()),
+        )
+        .await?;
+        assert_eq!(status, expected);
+        assert!(!body.to_string().contains("SecRule"));
+    }
+    assert_eq!(visit("match").await?.0, StatusCode::FORBIDDEN);
+    assert_eq!(visit("next").await?.0, StatusCode::OK);
+
+    drifted["instances"][0]["ruleSets"][0]["param"] = json!(
+        "SecRule REQUEST_HEADERS:X-Ferrumgate-Fixture \"@streq next\" \"id:10002,phase:1,deny,status:403\""
+    );
+    store.save("waf", &drifted)?;
+    assert_eq!(
+        request_json(
+            admin,
+            Method::POST,
+            APPLY_RULES,
+            cookie(),
+            Some(invalid_ticket)
+        )
+        .await?
+        .0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    let (status, candidate) = request(admin, Method::GET, RULES, Some(&read)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(candidate["pending"], true);
+    let ticket = json!({"revision":candidate["revision"]});
+    let saved_policy = store.load_raw("waf")?;
+    let history = store.versions("waf")?.len();
+    let (status, headers, live) = request_json(
+        admin,
+        Method::POST,
+        APPLY_RULES,
+        cookie(),
+        Some(ticket.clone()),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(live, json!({"pending":false,"loadedRuleCount":rule_count}));
+    assert_eq!(store.load_raw("waf")?, saved_policy);
+    assert_eq!(store.versions("waf")?.len(), history);
+    assert_eq!(visit("match").await?.0, StatusCode::OK);
+    assert_eq!(visit("next").await?.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        request_json(admin, Method::POST, APPLY_RULES, cookie(), Some(ticket))
+            .await?
+            .0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    let (status, enforcement) = request(admin, Method::GET, ENFORCEMENT, Some(&read)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(enforcement["loadedMode"], "block");
     child.kill().await?;
 
     let (mut child, admin) = start(&store).await?;
@@ -498,7 +587,7 @@ async fn active_native_waf_can_apply_saved_blocking_enforcement_without_restart(
     assert_eq!(status, StatusCode::OK);
     assert_eq!(current["loadedMode"], "block");
     assert_eq!(current["savedMode"], "block");
-    assert_eq!(visit("match").await?.0, StatusCode::FORBIDDEN);
+    assert_eq!(visit("next").await?.0, StatusCode::FORBIDDEN);
     assert_eq!(
         visit("different").await?,
         (StatusCode::OK, Bytes::from_static(b"upstream"))

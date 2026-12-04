@@ -51,6 +51,7 @@ pub struct ConnectionEntry {
     port: Option<u16>,
     auth_kind: AuthKind,
     trusted: bool,
+    sftp_directory_configured: bool,
     ssh_prerequisites: SshPrerequisites,
     #[serde(skip)]
     host_key_target: Option<HostKeyTarget>,
@@ -175,6 +176,7 @@ impl WebTerminalInventory {
             mut settings,
             connections,
             credentials,
+            security,
             ..
         } = serde_json::from_slice(&bytes).map_err(|error| {
             anyhow!(
@@ -193,7 +195,9 @@ impl WebTerminalInventory {
         Ok(Some(Self {
             connections: connections
                 .iter()
-                .map(|connection| ConnectionEntry::new(connection, &credentials))
+                .map(|connection| {
+                    ConnectionEntry::new(connection, &credentials, security.two_fa_enabled)
+                })
                 .collect(),
             credentials: credentials
                 .iter()
@@ -364,19 +368,9 @@ fn sftp_config(
         .into_iter()
         .find(|connection| connection.key == key)
         .ok_or(HostKeyCheckError::NotConfigured)?;
-    let username = connection.username.trim();
-    if connection.auth.kind != AuthKind::Password
-        || username.is_empty()
-        || username
-            .chars()
-            .take(limits::USERNAME_MAX_CHARS + 1)
-            .count()
-            > limits::USERNAME_MAX_CHARS
-        || username.chars().any(char::is_control)
-        || is_secret_placeholder(connection.auth.password.trim())
-    {
-        return Err(HostKeyCheckError::NotConfigured.into());
-    }
+    let username = password_sftp_username(&connection)
+        .ok_or(HostKeyCheckError::NotConfigured)?
+        .to_owned();
     let directory = if directory_check {
         Some(
             connection
@@ -387,11 +381,25 @@ fn sftp_config(
     } else {
         None
     };
-    Ok((username.to_owned(), connection.auth.password, directory))
+    Ok((username, connection.auth.password, directory))
+}
+
+fn password_sftp_username(connection: &Connection) -> Option<&str> {
+    let username = connection.username.trim();
+    (connection.auth.kind == AuthKind::Password
+        && !username.is_empty()
+        && username
+            .chars()
+            .take(limits::USERNAME_MAX_CHARS + 1)
+            .count()
+            <= limits::USERNAME_MAX_CHARS
+        && !username.chars().any(char::is_control)
+        && !is_secret_placeholder(connection.auth.password.trim()))
+    .then_some(username)
 }
 
 impl ConnectionEntry {
-    fn new(connection: &Connection, presets: &[Preset]) -> Self {
+    fn new(connection: &Connection, presets: &[Preset], two_fa_enabled: bool) -> Self {
         let host = connection.host.trim();
         let host_is_address = !host.is_empty()
             && host.len() <= limits::HOST_MAX_CHARS
@@ -403,6 +411,13 @@ impl ConnectionEntry {
         let host_key_target = (key == connection.key)
             .then(|| HostKeyTarget::of(connection))
             .flatten();
+        let sftp_directory_configured = !two_fa_enabled
+            && host_key_target.is_some()
+            && password_sftp_username(connection).is_some()
+            && connection
+                .sftp_directory
+                .as_deref()
+                .is_some_and(valid_sftp_directory);
         Self {
             key,
             name: label(&connection.name, limits::NAME_MAX_CHARS),
@@ -418,6 +433,7 @@ impl ConnectionEntry {
                     .as_ref()
                     .is_some_and(|key| valid_fingerprint(&key.fingerprint)),
             ssh_prerequisites: SshPrerequisites::of(connection, presets),
+            sftp_directory_configured,
             host_key_target,
         }
     }

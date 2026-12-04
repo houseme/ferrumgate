@@ -1,4 +1,4 @@
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::BTreeSet};
 
 use leptos::prelude::*;
 use serde::Deserialize;
@@ -12,16 +12,20 @@ const CONNECTIONS_PATH: &str = "api/webterminal/connections";
 // Matches the production Web Terminal inventory limits.
 const MAX_CONNECTIONS: usize = 500;
 const MAX_NAME_CHARS: usize = 128;
+const MAX_SFTP_ENTRIES: usize = 128;
+const MAX_SFTP_NAME_BYTES: usize = 255;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Connection {
+    key: Option<String>,
     name: String,
     kind: Kind,
     enable: bool,
     ssh_prerequisites: Option<Prerequisite>,
     auth_kind: Option<AuthKind>,
     trusted: Option<bool>,
+    sftp_directory_configured: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -140,8 +144,26 @@ fn notice(error: &Error) -> &'static str {
     }
 }
 
+fn sftp_key(connection: &Connection, connections: &[Connection]) -> Option<String> {
+    let key = connection.key.as_ref()?;
+    (connection.enable
+        && matches!(connection.kind, Kind::Ssh)
+        && connection.sftp_directory_configured == Some(true)
+        && !key.is_empty()
+        && key.len() <= MAX_NAME_CHARS
+        && key
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_'))
+        && connections
+            .iter()
+            .filter(|row| row.key.as_ref() == Some(key))
+            .count()
+            == 1)
+        .then(|| key.clone())
+}
+
 #[component]
-pub fn WebTerminalView() -> impl IntoView {
+pub fn WebTerminalView(administrator: bool) -> impl IntoView {
     let read = Action::new_local(|_: &()| async { inventory(api::get(CONNECTIONS_PATH).await?) });
     let query = RwSignal::new(String::new());
     let pager = Pager::new("gately.pageSize.webterminal.connections");
@@ -179,7 +201,7 @@ pub fn WebTerminalView() -> impl IntoView {
                                         pager.reset();
                                     }/>
                             </div>
-                            {connection_table(connections, &query.get(), pager)}
+                            {connection_table(connections, &query.get(), pager, administrator)}
                         </section>
                     }.into_any(),
                 })
@@ -192,7 +214,12 @@ fn message(text: &'static str) -> impl IntoView {
     view! { <p class="help" role="status">{text}</p> }
 }
 
-fn connection_table(connections: &[Connection], query: &str, pager: Pager) -> AnyView {
+fn connection_table(
+    connections: &[Connection],
+    query: &str,
+    pager: Pager,
+    administrator: bool,
+) -> AnyView {
     let matching = filter_sorted(
         connections,
         query,
@@ -212,6 +239,7 @@ fn connection_table(connections: &[Connection], query: &str, pager: Pager) -> An
             let enabled = if row.enable { "已启用" } else { "已停用" };
             let prerequisites = row.prerequisite_label();
             let ssh_details = row.ssh_details();
+            let sftp = administrator.then(|| sftp_key(row, connections)).flatten();
             view! {
                 <tr>
                     <th scope="row">{name}</th>
@@ -227,6 +255,7 @@ fn connection_table(connections: &[Connection], query: &str, pager: Pager) -> An
                                 </dl>
                             </details>
                         })}
+                        {sftp.map(|key| view! { <SftpDirectory key/> })}
                     </td>
                 </tr>
             }
@@ -245,10 +274,214 @@ fn connection_table(connections: &[Connection], query: &str, pager: Pager) -> An
     .into_any()
 }
 
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum EntryKind {
+    Directory,
+    File,
+    Symlink,
+    Other,
+}
+
+impl EntryKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Directory => "目录",
+            Self::File => "文件",
+            Self::Symlink => "符号链接",
+            Self::Other => "其他",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct SftpEntry {
+    name: String,
+    kind: EntryKind,
+}
+
+#[derive(Deserialize)]
+struct SftpListing {
+    entries: Vec<SftpEntry>,
+}
+
+#[derive(Deserialize)]
+struct SftpFile {
+    name: String,
+    kind: EntryKind,
+    size: u64,
+}
+
+fn valid_entry_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && name.len() <= MAX_SFTP_NAME_BYTES
+        && !name
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
+}
+
+fn validate_listing(listing: SftpListing) -> Result<SftpListing, Error> {
+    let mut seen = BTreeSet::new();
+    if listing.entries.len() > MAX_SFTP_ENTRIES
+        || listing
+            .entries
+            .iter()
+            .any(|entry| !valid_entry_name(&entry.name) || !seen.insert(&entry.name))
+    {
+        return Err(Error::BadResponse);
+    }
+    Ok(listing)
+}
+
+fn can_inspect(entry: &SftpEntry) -> bool {
+    entry.kind == EntryKind::File
+        && valid_entry_name(&entry.name)
+        && !entry.name.contains(':')
+        && !entry.name.ends_with('.')
+        && entry.name.trim() == entry.name
+}
+
+fn validate_file(file: SftpFile, name: &str) -> Result<SftpFile, Error> {
+    if file.kind == EntryKind::File && file.name == name {
+        Ok(file)
+    } else {
+        Err(Error::BadResponse)
+    }
+}
+
+fn sftp_notice(error: &Error) -> &'static str {
+    match error {
+        Error::Http(403) => "SFTP 读取受权限或出站策略限制。",
+        Error::Http(404) => "配置的目录或所选文件不可用。",
+        Error::Http(409) => "连接配置或主机密钥已变化。",
+        _ => error.notice(),
+    }
+}
+
+#[component]
+fn SftpDirectory(key: String) -> impl IntoView {
+    let list_path = format!("api/webterminal/security/sftp-directory-list/{key}");
+    let stat_path = format!("api/webterminal/security/sftp-file-stat/{key}");
+    let list = Action::new_local(move |_: &()| {
+        let path = list_path.clone();
+        async move { validate_listing(api::post_without_body(&path).await?) }
+    });
+    let stat = Action::new_local(move |name: &String| {
+        let path = stat_path.clone();
+        let name = name.clone();
+        async move {
+            let file = api::post(&path, &serde_json::json!({"name": name})).await?;
+            validate_file(file, &name)
+        }
+    });
+    let busy = move || list.pending().get() || stat.pending().get();
+
+    view! {
+        <details>
+            <summary>"SFTP 目录"</summary>
+            <button type="button" class="quiet" disabled=busy on:click=move |_| {
+                if !busy() {
+                    stat.value().set(None);
+                    list.value().set(None);
+                    list.dispatch(());
+                }
+            }>"读取目录"</button>
+            {move || list.pending().get().then(|| message("正在读取 SFTP 目录…"))}
+            {move || list.value().with(|result| match result.as_ref() {
+                None => ().into_any(),
+                Some(Err(error)) => message(sftp_notice(error)).into_any(),
+                Some(Ok(listing)) if listing.entries.is_empty() => message("目录为空。").into_any(),
+                Some(Ok(listing)) => view! {
+                    <ul>
+                        {listing.entries.iter().map(|entry| {
+                            let name = entry.name.clone();
+                            let label = entry.kind.label();
+                            let inspect = can_inspect(entry).then(|| {
+                                let name = name.clone();
+                                view! {
+                                    <button type="button" class="quiet" disabled=busy
+                                        aria-label=format!("读取 {name} 的文件信息")
+                                        on:click=move |_| {
+                                            if !busy() {
+                                                stat.value().set(None);
+                                                stat.dispatch(name.clone());
+                                            }
+                                        }>"文件信息"</button>
+                                }
+                            });
+                            view! { <li><bdi>{name}</bdi> " · " {label} {inspect}</li> }
+                        }).collect_view()}
+                    </ul>
+                }.into_any(),
+            })}
+            {move || stat.pending().get().then(|| message("正在读取文件信息…"))}
+            {move || stat.value().with(|result| match result.as_ref() {
+                None => ().into_any(),
+                Some(Err(error)) => message(sftp_notice(error)).into_any(),
+                Some(Ok(file)) => view! {
+                    <p class="help" role="status"><bdi>{file.name.clone()}</bdi> " · " {file.size} " 字节"</p>
+                }.into_any(),
+            })}
+        </details>
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn directory_action_requires_an_unambiguous_route_safe_configured_target() {
+        let row = |key, configured| {
+            json!({
+                "key": key, "name": "target", "kind": "ssh", "enable": true,
+                "sftpDirectoryConfigured": configured
+            })
+        };
+        let connections: Vec<Connection> = serde_json::from_value(json!([
+            row("ready_1", true),
+            row("../other", true),
+            row("old", false),
+            row("duplicate", true),
+            row("duplicate", false),
+        ]))
+        .unwrap();
+        assert_eq!(
+            sftp_key(&connections[0], &connections).as_deref(),
+            Some("ready_1")
+        );
+        for connection in &connections[1..] {
+            assert!(sftp_key(connection, &connections).is_none());
+        }
+    }
+
+    #[test]
+    fn directory_observations_offer_only_safe_regular_names_for_metadata() {
+        let listing = serde_json::from_value(json!({"entries":[
+            {"name":"report.txt", "kind":"file"},
+            {"name":"nested", "kind":"directory"},
+            {"name":"report-link.txt", "kind":"symlink"},
+            {"name":"drive:alias", "kind":"file"}
+        ]}))
+        .unwrap();
+        let listing = validate_listing(listing).unwrap();
+        assert!(can_inspect(&listing.entries[0]));
+        assert!(listing.entries[1..].iter().all(|entry| !can_inspect(entry)));
+        let invalid = json!({"name":"../secret", "kind":"file"});
+        let duplicate = json!({"name":"report.txt", "kind":"file"});
+        let excessive = vec![duplicate.clone(); MAX_SFTP_ENTRIES + 1];
+        for entries in [vec![invalid], vec![duplicate.clone(), duplicate], excessive] {
+            let listing = serde_json::from_value(json!({"entries": entries})).unwrap();
+            assert!(matches!(validate_listing(listing), Err(Error::BadResponse)));
+        }
+        let file =
+            serde_json::from_value(json!({"name":"other.txt", "kind":"file", "size":1})).unwrap();
+        assert!(matches!(
+            validate_file(file, "report.txt"),
+            Err(Error::BadResponse)
+        ));
+    }
 
     #[test]
     fn static_state_requires_ssh_and_enabled_and_accepts_older_inventory() {

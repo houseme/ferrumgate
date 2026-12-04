@@ -127,7 +127,9 @@ fn token(manager: &TokenManager, level: &str) -> Result<String> {
 async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Result<()> {
     use std::convert::Infallible;
 
-    use hyper::{Response, server::conn::http1, service::service_fn};
+    use futures_util::{StreamExt, stream};
+    use http_body_util::StreamBody;
+    use hyper::{Response, body::Frame, server::conn::http1, service::service_fn};
     use tokio::{net::TcpListener, sync::mpsc};
 
     const READY: u8 = 0;
@@ -197,6 +199,12 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
     const DEEP_STAT: u8 = 64;
     const DEEP_DOWNLOAD: u8 = 65;
     const DEEP_RANGE: u8 = 66;
+    const STREAM_READY: u8 = 67;
+    const STREAM_SHORT: u8 = 68;
+    const STREAM_OVERFLOW: u8 = 69;
+    const STREAM_HOLD: u8 = 70;
+    const STREAM_PRECONDITION: u8 = 71;
+    const STREAM_BYTES: usize = 9 * 1024 * 1024;
     const DEEP_PREFIX_XML: &str = "/dav/sub/inner%20&amp;%20notes/three/four/five/six/seven/eight/";
     const DEEP_ANCESTORS: [&str; 8] = [
         "sub",
@@ -219,9 +227,16 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
     const DOWNLOAD: &str = "/api/storage/mounts/dav/webdav-file-download";
     const RANGE: &str = "/api/storage/mounts/dav/webdav-file-range";
     const SHA256: &str = "/api/storage/mounts/dav/webdav-file-sha256";
+    const STREAM_PATH: &str = "/api/storage/files/dav/webdav-stream";
     const ROOT_XML: &str = r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
     const FILE_XML: &str = r#"<D:response><D:href>/dav/report%20%26%20notes.txt</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>19</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#;
     const DIR_XML: &str = r#"<D:response><D:href>sub/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#;
+    struct StreamDrop(mpsc::UnboundedSender<(u8, bool)>);
+    impl Drop for StreamDrop {
+        fn drop(&mut self) {
+            let _ = self.0.send((STREAM_HOLD, false));
+        }
+    }
     let fixture = tempfile::tempdir()?;
     let store = ConfigStore::open(fixture.path())?;
     store.save(
@@ -253,7 +268,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                             let mode = mode.load(Ordering::Relaxed);
                             let download_get = matches!(
                                 mode,
-                                DOWNLOAD_ROOT..=RANGE_RESIZED | NESTED_DOWNLOAD | NESTED_RANGE | DEEP_DOWNLOAD | DEEP_RANGE
+                                DOWNLOAD_ROOT..=RANGE_RESIZED | NESTED_DOWNLOAD | NESTED_RANGE | DEEP_DOWNLOAD | DEEP_RANGE | STREAM_READY..=STREAM_PRECONDITION
                             ) && request.method() == Method::GET;
                             let depth = if matches!(
                                 mode,
@@ -267,7 +282,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                 CHILD_READY..=CHILD_HOLD | CHILD_WITH_FOLDER => "/dav/sub/",
                                 NESTED_LIST..=NESTED_LIST_HOLD => "/dav/sub/inner%20&%20notes/",
                                 NESTED_STAT..=NESTED_RANGE => "/dav/sub/inner%20&%20notes/report%20&%20notes.txt",
-                                FILE_STAT..=FILE_STAT_HOLD | DOWNLOAD_ROOT | DOWNLOAD_LARGE_STAT..=RANGE_ROOT | RANGE_WEAK_TAG..=RANGE_RESIZED => "/dav/report%20&%20notes.txt",
+                                FILE_STAT..=FILE_STAT_HOLD | DOWNLOAD_ROOT | DOWNLOAD_LARGE_STAT..=RANGE_ROOT | RANGE_WEAK_TAG..=RANGE_RESIZED | STREAM_READY..=STREAM_PRECONDITION => "/dav/report%20&%20notes.txt",
                                 CHILD_STAT..=CHILD_STAT_HOLD | DOWNLOAD_CHILD | RANGE_CHILD => "/dav/sub%20&%20docs/report%20&%20notes.txt",
                                 DEEP_LIST | DEEP_LIST_OUTSIDE => "/dav/sub/inner%20&%20notes/three/four/five/six/seven/eight/",
                                 DEEP_STAT..=DEEP_RANGE => "/dav/sub/inner%20&%20notes/three/four/five/six/seven/eight/report%20&%20notes.txt",
@@ -275,7 +290,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                             };
                             let method_and_headers = if download_get {
                                 let expects_range = matches!(mode, RANGE_ROOT..=RANGE_RESIZED | NESTED_RANGE | DEEP_RANGE);
-                                let expects_tag = expects_range || (DOWNLOAD_TAG..=DOWNLOAD_TAG_DUPLICATE).contains(&mode);
+                                let expects_tag = expects_range || matches!(mode, DOWNLOAD_TAG..=DOWNLOAD_TAG_DUPLICATE | STREAM_READY..=STREAM_PRECONDITION);
                                 request.headers().get(header::ACCEPT_ENCODING).is_some_and(|value| value == "identity")
                                     && !request.headers().contains_key("depth")
                                     && if expects_range {
@@ -308,13 +323,37 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                     .is_some_and(|value| value == "Basic dXNlcjpwYXNz");
                             let seen = seen.clone();
                             async move {
-                                let requested_validator = if !download_get && matches!(mode, DOWNLOAD_TAG..=RANGE_RESIZED | NESTED_RANGE | DEEP_RANGE) {
+                                let requested_validator = if !download_get && matches!(mode, DOWNLOAD_TAG..=RANGE_RESIZED | NESTED_RANGE | DEEP_RANGE | STREAM_READY..=STREAM_PRECONDITION) {
                                     let body = request.into_body().collect().await.ok().map(|body| body.to_bytes());
                                     body.is_some_and(|bytes| bytes.windows(b"<D:getetag/>".len()).any(|part| part == b"<D:getetag/>"))
                                 } else {
                                     true
                                 };
                                 let _ = seen.send((mode, valid && requested_validator));
+                                if download_get && matches!(mode, STREAM_READY..=STREAM_PRECONDITION) {
+                                    if mode == STREAM_PRECONDITION {
+                                        return Ok(Response::builder().status(StatusCode::PRECONDITION_FAILED)
+                                            .body(Full::new(Bytes::new()).boxed_unsync()).unwrap());
+                                    }
+                                    const PIECE: &[u8] = &[b'x'; 64 * 1024];
+                                    let frames = if mode == STREAM_HOLD {
+                                        let drop_signal = StreamDrop(seen);
+                                        stream::iter([Ok(Frame::data(Bytes::from_static(PIECE)))])
+                                            .chain(stream::once(async move {
+                                                let _drop_signal = drop_signal;
+                                                std::future::pending::<Result<Frame<Bytes>, Infallible>>().await
+                                            })).boxed()
+                                    } else {
+                                        let pieces = match mode {
+                                            STREAM_SHORT => 1,
+                                            _ => STREAM_BYTES / PIECE.len(),
+                                        };
+                                        stream::iter((0..pieces).map(|_| Ok(Frame::data(Bytes::from_static(PIECE)))))
+                                            .chain(stream::iter((mode == STREAM_OVERFLOW).then(|| Ok(Frame::data(Bytes::from_static(b"!")))))).boxed()
+                                    };
+                                    return Ok(Response::builder().header(header::ETAG, EXPECTED_TAG)
+                                        .body(StreamBody::new(frames).boxed_unsync()).unwrap());
+                                }
                                 if download_get {
                                     if matches!(mode, DOWNLOAD_HOLD | RANGE_HOLD) {
                                         std::future::pending::<()>().await;
@@ -388,7 +427,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                         }
                                         _ => Bytes::from_static(b"trusted report body"),
                                     };
-                                    return Ok::<_, Infallible>(answer.body(Full::new(body)).unwrap());
+                                    return Ok::<_, Infallible>(answer.body(Full::new(body).boxed_unsync()).unwrap());
                                 }
                                 if matches!(mode, HOLD | LIST_HOLD | CHILD_HOLD | FILE_STAT_HOLD | CHILD_STAT_HOLD | NESTED_LIST_HOLD | NESTED_STAT_HOLD) {
                                     std::future::pending::<()>().await;
@@ -480,6 +519,11 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                         };
                                         format!(r#"<D:multistatus xmlns:D="DAV:">{file}</D:multistatus>"#)
                                     }
+                                    STREAM_READY..=STREAM_PRECONDITION => {
+                                        let file = FILE_XML.replace("<D:getcontentlength>19", &format!("<D:getcontentlength>{STREAM_BYTES}"))
+                                            .replace("</D:prop>", "<D:getetag>&quot;fixture&amp;v1&quot;</D:getetag></D:prop>");
+                                        format!("<D:multistatus xmlns:D=\"DAV:\">{file}</D:multistatus>")
+                                    }
                                     DOWNLOAD_ROOT..=DOWNLOAD_TAG_CONFLICT | NESTED_DOWNLOAD | DEEP_DOWNLOAD => {
                                         let file = match mode {
                                             DOWNLOAD_CHILD => FILE_XML.replace("/dav/report", "/dav/sub%20%26%20docs/report"),
@@ -523,7 +567,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                     _ => ROOT_XML.to_owned(),
                                 };
                                 Ok::<_, Infallible>(
-                                    answer.body(Full::new(Bytes::from(body))).unwrap(),
+                                    answer.body(Full::new(Bytes::from(body)).boxed_unsync()).unwrap(),
                                 )
                             }
                         }),
@@ -1332,6 +1376,168 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
         }
         assert!(traffic.try_recv().is_err());
     }
+
+    let stream_base =
+        format!("{STREAM_PATH}?path=report%20%26%20notes.txt&expectedSize={STREAM_BYTES}");
+    assert_eq!(
+        get(admin, &stream_base, None, None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get(admin, &stream_base, Some(&writer), None).await?.0,
+        StatusCode::FORBIDDEN
+    );
+    let download = |path: &str| {
+        let path = path.to_owned();
+        let cookie = cookie.as_str();
+        async move {
+            request_with_credentials(
+                admin,
+                Method::GET,
+                &path,
+                Some((header::COOKIE, cookie)),
+                None,
+                None,
+            )
+            .await
+        }
+    };
+    assert_eq!(download(&stream_base).await?.0, StatusCode::BAD_REQUEST);
+    for (query, status) in [
+        (
+            "path=../report.txt&expectedSize=20",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "path=report.txt&expectedSize=1073741825",
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let invalid_url = format!("{STREAM_PATH}?{query}&expectedRevision={}", "0".repeat(64));
+        assert_eq!(download(&invalid_url).await?.0, status);
+    }
+    assert!(traffic.try_recv().is_err());
+    mode.store(STREAM_READY, Ordering::Relaxed);
+    let (status, _, bytes) = child(STAT, r#"{"name":"report & notes.txt"}"#).await?;
+    assert_eq!(status, StatusCode::OK);
+    let metadata = serde_json::from_slice::<Value>(&bytes)?;
+    assert_eq!(metadata["entry"]["size"], STREAM_BYTES);
+    let revision = metadata["entry"]["revision"]
+        .as_str()
+        .context("strong metadata revision")?;
+    assert_eq!(revision.len(), 64);
+    assert_eq!(traffic.try_recv()?, (STREAM_READY, true));
+    let stream_url = format!("{stream_base}&expectedRevision={revision}");
+    let open_stream = |site: &'static str| {
+        let stream_url = stream_url.as_str();
+        let cookie = cookie.as_str();
+        async move {
+            timeout(DEADLINE, async {
+                let stream = TcpStream::connect(admin).await?;
+                let (mut sender, connection) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+                let client = tokio::spawn(connection);
+                let response = sender
+                    .send_request(
+                        Request::builder()
+                            .uri(stream_url)
+                            .header(header::HOST, admin.to_string())
+                            .header(header::CONNECTION, "close")
+                            .header(header::COOKIE, cookie)
+                            .header("sec-fetch-site", site)
+                            .body(Full::new(Bytes::new()))?,
+                    )
+                    .await?;
+                Ok::<_, anyhow::Error>((response, client))
+            })
+            .await?
+        }
+    };
+    let (cross_origin, cross_client) = open_stream("same-site").await?;
+    assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
+    cross_client.abort();
+    assert!(traffic.try_recv().is_err());
+
+    mode.store(STREAM_READY, Ordering::Relaxed);
+    let (status, headers, body) = download(&stream_url).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_LENGTH], STREAM_BYTES.to_string());
+    assert_eq!(
+        headers[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"report & notes.txt\""
+    );
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
+    assert_eq!(headers[FILE_REVISION], revision);
+    assert_eq!(body.len(), STREAM_BYTES);
+    assert!(body.iter().all(|byte| *byte == b'x'));
+    for _ in 0..2 {
+        assert_eq!(traffic.try_recv()?, (STREAM_READY, true));
+    }
+
+    let stale_url = format!("{stream_base}&expectedRevision={}", "0".repeat(64));
+    let (status, headers, _) = download(&stale_url).await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(!headers.contains_key(header::CONTENT_DISPOSITION));
+    assert_eq!(traffic.try_recv()?, (STREAM_READY, true));
+    assert!(traffic.try_recv().is_err());
+
+    mode.store(STREAM_PRECONDITION, Ordering::Relaxed);
+    let (status, headers, _) = download(&stream_url).await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(!headers.contains_key(header::CONTENT_DISPOSITION));
+    for _ in 0..2 {
+        assert_eq!(traffic.try_recv()?, (STREAM_PRECONDITION, true));
+    }
+
+    for failure in [STREAM_SHORT, STREAM_OVERFLOW] {
+        mode.store(failure, Ordering::Relaxed);
+        let (response, _) = open_stream("same-origin").await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            timeout(DEADLINE, response.into_body().collect())
+                .await?
+                .is_err()
+        );
+        for _ in 0..2 {
+            assert_eq!(traffic.try_recv()?, (failure, true));
+        }
+    }
+
+    mode.store(STREAM_HOLD, Ordering::Relaxed);
+    let (response, connection) = open_stream("same-origin").await?;
+    let mut body = response.into_body();
+    let frame = timeout(DEADLINE, body.frame())
+        .await?
+        .context("stream first frame")??;
+    assert!(frame.data_ref().is_some_and(|data| !data.is_empty()));
+    for _ in 0..2 {
+        assert_eq!(traffic.try_recv()?, (STREAM_HOLD, true));
+    }
+    drop(body);
+    connection.abort();
+    assert_eq!(
+        timeout(DEADLINE, traffic.recv()).await?,
+        Some((STREAM_HOLD, false))
+    );
+
+    mode.store(STREAM_HOLD, Ordering::Relaxed);
+    let (response, _) = open_stream("same-origin").await?;
+    let mut body = response.into_body();
+    let frame = timeout(DEADLINE, body.frame())
+        .await?
+        .context("stream first frame")??;
+    assert!(frame.data_ref().is_some_and(|data| !data.is_empty()));
+    set_restricted(true).await?;
+    assert!(timeout(DEADLINE, body.collect()).await?.is_err());
+    for _ in 0..2 {
+        assert_eq!(traffic.try_recv()?, (STREAM_HOLD, true));
+    }
+    assert_eq!(
+        timeout(DEADLINE, traffic.recv()).await?,
+        Some((STREAM_HOLD, false))
+    );
+    set_restricted(false).await?;
 
     mode.store(RANGE_HOLD, Ordering::Relaxed);
     let read_inflight = async {

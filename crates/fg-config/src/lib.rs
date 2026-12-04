@@ -92,9 +92,22 @@ impl ConfigStore {
     /// Compares the current regular configuration file with a read snapshot
     /// without writing it or its history. `None` expects an absent file.
     pub fn raw_matches(&self, name: &str, expected: Option<&[u8]>) -> Result<bool> {
-        let path = self.path(name)?;
+        self.raw_matches_all(&[(name, expected)])
+    }
+
+    /// Compares saved snapshots while holding this store's in-process write lock.
+    /// A missing snapshot expects an absent file.
+    pub fn raw_matches_all(&self, snapshots: &[(&str, Option<&[u8]>)]) -> Result<bool> {
         let _lock = self.lock.lock().expect("config store lock poisoned");
-        raw_file_matches(&path, expected).with_context(|| format!("compare configuration {name}"))
+        for &(name, expected) in snapshots {
+            let path = self.path(name)?;
+            if !raw_file_matches(&path, expected)
+                .with_context(|| format!("compare configuration {name}"))?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub fn save<T: Serialize>(&self, name: &str, value: &T) -> Result<Saved> {

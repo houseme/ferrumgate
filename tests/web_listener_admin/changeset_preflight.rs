@@ -50,11 +50,14 @@ async fn grouped_listener_preflight_checks_each_candidate_without_writing() -> R
     )?;
     store.save(
         "portforward",
-        &json!({"rules":[{
-            "key":"shared","enable":false,"protocols":["tcp"],
-            "listen_address":"127.0.0.1","listen_ports":port.to_string(),
-            "target_addresses":[occupied.local_addr()?.to_string()]
-        }]}),
+        &json!({"rules":[
+            {"key":"shared","enable":false,"protocols":["tcp"],
+             "listen_address":"127.0.0.1","listen_ports":port.to_string(),
+             "target_addresses":[occupied.local_addr()?.to_string()]},
+            {"key":"datagrams","enable":false,"protocols":["udp"],
+             "listen_address":"127.0.0.1","listen_ports":port.to_string(),
+             "target_addresses":[occupied.local_addr()?.to_string()]}
+        ]}),
     )?;
     let original_web = store.load_raw("webservice")?.context("Web configuration")?;
     let original_forward = store.load_raw("portforward")?;
@@ -141,6 +144,51 @@ async fn grouped_listener_preflight_checks_each_candidate_without_writing() -> R
     let receipt = ready["results"][1]["receipt"]
         .as_str()
         .context("Web receipt")?;
+
+    let combined = |first: Value, second: Value| json!({"scope":"combinedCandidates","candidates":[first,second]});
+    for request in [
+        combined(forward.clone(), web("shared")),
+        combined(web("shared"), forward.clone()),
+    ] {
+        let (status, view) = preflight(address, Some(&session), request.clone()).await?;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        assert_eq!(view["scope"], "combinedCandidates");
+        let findings = &view["results"][1];
+        assert_eq!(
+            view["results"][0]["module"],
+            request["candidates"][0]["module"]
+        );
+        assert_eq!(findings["module"], request["candidates"][1]["module"]);
+        assert_eq!(view["results"][0]["status"], "checked");
+        assert_eq!(findings["status"], "findings");
+        assert_eq!(findings["risks"][0]["addr"], format!("127.0.0.1:{port}"));
+        assert!(view["results"][0].get("receipt").is_none());
+        assert!(findings.get("receipt").is_none());
+    }
+
+    // Checks retain tentative sockets only until this response. TCP and UDP
+    // at the same address are independent bindings.
+    let (status, separate) = preflight(
+        address,
+        Some(&session),
+        combined(
+            web("shared"),
+            json!({"module":"portforward","keys":["datagrams"],"enable":true}),
+        ),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{separate}");
+    for entry in separate["results"].as_array().context("combined results")? {
+        assert_eq!(entry["status"], "checked");
+        assert!(entry.get("receipt").is_none());
+    }
+    let (status, _) = preflight(
+        address,
+        Some(&session),
+        json!({"scope":"combinedCandidates","candidates":[web("shared")]}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     assert_eq!(
         store.load_raw("webservice")?.as_deref(),

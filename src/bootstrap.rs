@@ -186,6 +186,7 @@ pub async fn serve(
     config: PathBuf,
     mut options: AdminOptions,
     logs: &RuntimeLogs,
+    control: Option<&fg_service::ServiceController>,
 ) -> Result<Outcome> {
     let demo = fg_admin::demo::from_environment_with(options.demo, |name| std::env::var(name).ok());
     let Some(directory) = options.admin_dir.take() else {
@@ -407,13 +408,22 @@ pub async fn serve(
         };
         let restarted = restart.clone();
         let automatic = guarded_deadline.map(|deadline| (store.clone(), deadline));
-        let request_restart = async move {
-            tokio::select! {
+        let request_exit = async move {
+            let stop = async {
+                if let Some(control) = control {
+                    control.token().cancelled_owned().await;
+                } else {
+                    std::future::pending().await
+                }
+            };
+            let outcome = tokio::select! {
                 biased;
-                () = restarted.notified() => {},
-                () = wait_for_guarded_rollback(automatic) => {},
-            }
+                () = stop => Outcome::Exit,
+                () = restarted.notified() => Outcome::Restart,
+                () = wait_for_guarded_rollback(automatic) => Outcome::Restart,
+            };
             let _ = request_shutdown.send(());
+            outcome
         };
         let management = async {
             let Ok(ready) = waiting.await else {
@@ -448,16 +458,15 @@ pub async fn serve(
                 restart,
                 process_start,
             }
-            .run(ready, logs)
+            .run(ready, logs, control)
             .await
         };
-        tokio::pin!(gateway, management, request_restart);
-        let mut restarting = false;
+        tokio::pin!(gateway, management, request_exit);
+        let mut requested = None;
         let management_result = loop {
             tokio::select! {
                 biased;
-                // One restart request initiates the same drain as a shutdown signal.
-                () = &mut request_restart, if !restarting => restarting = true,
+                outcome = &mut request_exit, if requested.is_none() => requested = Some(outcome),
                 result = &mut gateway => {
                     if let Err(error) = result {
                         if error.is::<fg_gateway::GuardedListenerStartupError>()
@@ -481,14 +490,14 @@ pub async fn serve(
                     if matches!(result, Ok(Outcome::Restart)) {
                         return result;
                     }
-                    if restarting || result.is_ok() {
+                    if requested.is_some() || result.is_ok() {
                         gateway.await?;
                     }
                     break result;
                 }
             }
         };
-        if restarting {
+        if matches!(requested, Some(Outcome::Restart)) {
             if let Err(error) = management_result {
                 tracing::warn!(%error, "management drain did not complete before restart");
             }
@@ -845,7 +854,8 @@ fn mount_api_docs_modules(
             fg_nettools::CONFIG_NAME,
             &serde_json::json!({"settings": {
                 "dnsServer": "127.0.0.1:9",
-                "loopbackPing": true
+                "loopbackPing": true,
+                "localInterfaces": true
             }}),
         )?;
         let module = nettools::prepare(store.clone(), settings, false)?
@@ -1075,7 +1085,12 @@ fn mount_api_docs_modules(
 }
 
 impl ManagementService {
-    async fn run(self, ready: ManagementReady, logs: &RuntimeLogs) -> Result<Outcome> {
+    async fn run(
+        self,
+        ready: ManagementReady,
+        logs: &RuntimeLogs,
+        control: Option<&fg_service::ServiceController>,
+    ) -> Result<Outcome> {
         let Self {
             listener,
             assets,
@@ -1292,6 +1307,10 @@ impl ManagementService {
             ),
             webservice: (shared_config_dir && module_status.1.contains("webservice"))
                 .then_some(web_admin::check_batch_listeners as fg_admin::ListenerBatchCheck),
+            combined: (shared_config_dir
+                && module_status.1.contains("webservice")
+                && module_status.1.contains("portforward"))
+            .then_some(listener_preflight::check_combined as fg_admin::CombinedListenerCheck),
         };
         let admin = fg_admin::SystemRoutes {
             config_dir: directory.clone(),
@@ -1480,6 +1499,9 @@ impl ManagementService {
         };
         if let Some(tls) = &https {
             tracing::info!(listen = %tls.listener.local_addr()?, "management HTTPS ready");
+        }
+        if let Some(control) = control {
+            control.report_ready()?;
         }
         tracing::info!(listen = %listener.local_addr()?, "management ready");
         let drain = ready.drain;
@@ -1716,6 +1738,75 @@ async fn client_addr_layer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn service_control_stops_the_ready_managed_gateway() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().to_path_buf();
+        let admin = |listen| {
+            AdminOptions::for_directory(
+                path.clone(),
+                Some(listen),
+                None,
+                None,
+                None,
+                String::new(),
+                false,
+            )
+        };
+        let logs = RuntimeLogs::start(None, None, true)?;
+        let control = fg_service::ServiceController::new();
+        let occupied = TcpListener::bind("127.0.0.1:0").await?;
+        let blocked = serve(
+            path.clone(),
+            admin(occupied.local_addr()?),
+            &logs,
+            Some(&control),
+        )
+        .await;
+        assert!(
+            blocked
+                .err()
+                .is_some_and(|error| error.to_string() == "bind management listener")
+        );
+        assert!(
+            control.states().is_empty(),
+            "bind failure must precede service readiness"
+        );
+        drop(occupied);
+
+        let elapsed = Duration::from_secs(12);
+        let outcome = {
+            let run = serve(
+                path.clone(),
+                admin("127.0.0.1:0".parse()?),
+                &logs,
+                Some(&control),
+            );
+            tokio::pin!(run);
+            let readiness = async {
+                while control.states().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                result = &mut run => {
+                    result?;
+                    anyhow::bail!("gateway exited before reporting service readiness");
+                }
+                ready = tokio::time::timeout(elapsed, readiness) => ready.context("wait for service readiness")?,
+            }
+            assert_eq!(control.states(), [fg_service::ServiceState::Running]);
+
+            control.request_stop();
+            tokio::time::timeout(elapsed, run)
+                .await
+                .context("drain service")??
+        };
+        logs.shutdown().await;
+        assert!(matches!(outcome, Outcome::Exit));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn auth_maintenance_flushes_due_token_usage() -> Result<()> {

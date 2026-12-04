@@ -43,6 +43,8 @@ pub struct SiteValues {
 /// Per managed-process readings of one sample (CPU percent, RSS bytes).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProcValues {
+    /// Tracker identity distinguishing launches under the same registry key.
+    pub generation: u64,
     pub cpu: Option<f64>,
     pub rss: Option<f64>,
 }
@@ -321,12 +323,13 @@ impl History {
         crate::series::build_extra(self, metric, window)
     }
 
-    /// The managed-process mini curve (the last ~60 seconds).
-    pub fn proc_history(&self, key: &str) -> Vec<ProcPoint> {
+    /// The managed-process mini curve for one launch (the last ~60 seconds).
+    pub fn proc_history(&self, key: &str, generation: u64) -> Vec<ProcPoint> {
         self.short
             .iter()
             .filter_map(|sample| {
-                sample.procs.get(key).map(|proc| ProcPoint {
+                let proc = sample.procs.get(key)?;
+                (proc.generation == generation).then_some(ProcPoint {
                     at: sample.at,
                     cpu: proc.cpu,
                     rss: proc.rss,

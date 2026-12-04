@@ -132,7 +132,7 @@
 | POST | `/api/system/changeset/begin` | Start a batch change; saves take effect only on apply | !denied |
 | POST | `/api/system/changeset/check` | Report whether the held listener batch can be verified | !denied |
 | POST | `/api/system/changeset/apply` | Apply every held change in save order | !denied |
-| POST | `/api/system/changeset/listeners/preflight` | Preflight Web and port forwarding listener candidates independently | !denied |
+| POST | `/api/system/changeset/listeners/preflight` | Preflight Web and port forwarding listener candidates | !denied |
 | POST | `/api/system/changeset/discard` | Discard the batch and drop every held action | !denied |
 | GET | `/api/system/access-path` | Get the current access path and held items | !denied |
 | POST | `/api/system/access-path/check` | Check a candidate change against the access path | !denied |

@@ -416,7 +416,7 @@ async fn accept_loop(
                                 };
                                 match handshake {
                                     Ok(Ok(tls_stream)) => {
-                                        serve_connection(tls_stream, peer, handler, timeouts, conn_cancel).await;
+                                        serve_connection(tls_stream, peer, "https", handler, timeouts, conn_cancel).await;
                                     }
                                     Ok(Err(err)) => {
                                         tracing::debug!(%peer, error = %err, "WebDAV TLS handshake failed");
@@ -426,7 +426,7 @@ async fn accept_loop(
                                     }
                                 }
                             } else {
-                                serve_connection(stream, peer, handler, timeouts, conn_cancel).await;
+                                serve_connection(stream, peer, "http", handler, timeouts, conn_cancel).await;
                             }
                         });
                     }
@@ -452,6 +452,7 @@ async fn accept_loop(
 async fn serve_connection<S>(
     stream: S,
     peer: SocketAddr,
+    scheme: &'static str,
     handler: Arc<WebDavHandler>,
     timeouts: RuntimeTimeouts,
     cancel: CancellationToken,
@@ -471,7 +472,7 @@ async fn serve_connection<S>(
         let handler = Arc::clone(&handler);
         let guard = InFlightGuard::enter(Arc::clone(&in_flight), Arc::clone(&deadline_dirty));
         async move {
-            let resp = handler.handle(req, peer).await;
+            let resp = handler.handle(req, peer, scheme).await;
             let (parts, body) = resp.into_parts();
             let tracked = TrackedBody {
                 inner: body,

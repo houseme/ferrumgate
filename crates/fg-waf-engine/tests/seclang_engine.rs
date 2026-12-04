@@ -748,6 +748,37 @@ SecRule ARGS "@rx (?i)(?:;|\|\||&&|\|)\s*(?:cat|id|whoami|uname|wget|curl|/bin/s
 }
 
 #[test]
+fn rules_only_replacement_retains_existing_collections() {
+    let active = Waf::from_seclang(WafConfig::default(), "").expect("active policy should compile");
+    let mut replacement = Waf::from_seclang(
+        WafConfig::default(),
+        r#"SecRule REQUEST_METHOD "@streq HEAD" "id:42,phase:1,deny,status:403""#,
+    )
+    .expect("replacement rules should compile");
+    assert!(replacement.retain_inspection_state(&active));
+    assert!(std::sync::Arc::ptr_eq(
+        replacement.persistent_store(),
+        active.persistent_store()
+    ));
+    assert_eq!(replacement.rule_count(), 1);
+
+    for directive in [
+        "SecRuleEngine DetectionOnly",
+        "SecRequestBodyAccess Off",
+        "SecResponseBodyAccess Off",
+        "SecArgumentSeparator ;",
+    ] {
+        let mut modified =
+            Waf::from_seclang(WafConfig::default(), directive).expect("fixture should compile");
+        assert!(!modified.retain_inspection_state(&active), "{directive}");
+        assert!(!std::sync::Arc::ptr_eq(
+            modified.persistent_store(),
+            active.persistent_store()
+        ));
+    }
+}
+
+#[test]
 fn persistent_collections_expire() {
     let rules = r#"
 SecAction "id:1,phase:1,pass,nolog,initcol:ip=%{REMOTE_ADDR}"

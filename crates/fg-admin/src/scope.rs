@@ -309,6 +309,15 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
     {
         return Access::SessionOnly;
     }
+    if read
+        && module == "storage"
+        && tail
+            .strip_prefix("files/")
+            .and_then(|item| item.split_once('/'))
+            .is_some_and(|(key, action)| !key.is_empty() && action == "webdav-stream")
+    {
+        return Access::SessionOnly;
+    }
     if *method == Method::POST
         && module == "storage"
         && tail
@@ -336,7 +345,8 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
                 !key.is_empty()
                     && matches!(
                         (method, action),
-                        (&Method::PUT, "enforcement") | (&Method::POST, "enforcement/apply")
+                        (&Method::PUT, "enforcement")
+                            | (&Method::POST, "enforcement/apply" | "rules/apply")
                     )
             })
     {

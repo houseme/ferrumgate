@@ -367,6 +367,27 @@ fn check_unix_registration(json: bool) -> anyhow::Result<()> {
 
 #[cfg(windows)]
 #[test]
+fn windows_run_outside_scm_preserves_console_configuration_errors() -> anyhow::Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let config = fixture.path().join("not created");
+    let result = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["run", "--gateway-socket"])
+        .arg(fixture.path().join("unused socket"))
+        .arg("-c")
+        .arg(&config)
+        .output()?;
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains("--gateway-socket requires a Unix platform"),
+        "{result:?}"
+    );
+    assert!(!config.exists());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
 fn service_cli_previews_windows_registration_without_creating_files() -> anyhow::Result<()> {
     use std::path::PathBuf;
 

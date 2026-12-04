@@ -1,4 +1,5 @@
 mod dns_query;
+mod interfaces;
 mod loopback;
 
 use std::fmt;
@@ -25,6 +26,8 @@ struct Capabilities {
     query_timeout_seconds: u64,
     loopback_ping_timeout_seconds: Option<u64>,
     loopback_ping_families: Option<Vec<String>>,
+    #[serde(default)]
+    local_interfaces: bool,
 }
 
 #[derive(Deserialize)]
@@ -183,6 +186,7 @@ pub fn NetToolsView(administrator: bool) -> impl IntoView {
                         Some(Err(error)) => status(notice(error, "此实例未提供网络诊断能力接口。")).into_any(),
                         Some(Ok(capabilities)) => view! {
                             {details(capabilities)}
+                            {capabilities.local_interfaces.then(|| view! { <interfaces::InterfacesView/> })}
                             {match capabilities.loopback() {
                                 Some(supported) => view! {
                                     <loopback::LoopbackView administrator supported pending=loopback_pending/>

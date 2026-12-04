@@ -291,9 +291,20 @@ struct McpArgs {
     insecure: bool,
 }
 
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    #[cfg(windows)]
+    if matches!(&cli.command, None | Some(Command::Run(_))) {
+        return fg_service::dispatch_windows_service(move |control| run_cli(cli, control));
+    }
+    run_cli(cli, None)
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
-    let Cli { run, command } = Cli::parse();
+async fn run_cli(
+    Cli { run, command }: Cli,
+    control: Option<fg_service::ServiceController>,
+) -> Result<()> {
     match command.unwrap_or(Command::Run(run)) {
         Command::ApiDocs {
             directory,
@@ -521,7 +532,7 @@ async fn main() -> Result<()> {
             log_level,
             log_dir,
             admin,
-        } => serve(config, log_level, log_dir, *admin).await,
+        } => serve(config, log_level, log_dir, *admin, None).await,
         Command::Run(options) => {
             let directory = options
                 .config_dir
@@ -545,7 +556,7 @@ async fn main() -> Result<()> {
                 options.demo,
             );
             admin.admin_ui_dir = options.admin_ui_dir;
-            serve(directory, options.log_level, None, admin).await
+            serve(directory, options.log_level, None, admin, control).await
         }
         Command::Service { args } => service::run(args),
     }
@@ -556,13 +567,22 @@ async fn serve(
     log_level: Option<tracing::Level>,
     log_dir: Option<PathBuf>,
     admin: bootstrap::AdminOptions,
+    control: Option<fg_service::ServiceController>,
 ) -> Result<()> {
     let logs = logging::RuntimeLogs::start(log_level, log_dir, admin.enabled())?;
-    let outcome = bootstrap::serve(config, admin, &logs).await;
+    let outcome = bootstrap::serve(config, admin, &logs, control.as_ref()).await;
     logs.shutdown().await;
-    match outcome? {
-        bootstrap::Outcome::Exit => Ok(()),
-        bootstrap::Outcome::Restart => restart::exec_self(
+    match (outcome?, control) {
+        (bootstrap::Outcome::Exit, _) => Ok(()),
+        (bootstrap::Outcome::Restart, Some(control)) => {
+            // An explicit SCM stop takes precedence over an in-flight management restart.
+            ensure!(
+                control.token().is_cancelled(),
+                "Windows service restart requested"
+            );
+            Ok(())
+        }
+        (bootstrap::Outcome::Restart, None) => restart::exec_self(
             std::env::current_exe()?,
             std::env::args_os().skip(1).collect(),
         ),

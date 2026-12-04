@@ -200,6 +200,7 @@ fn site_and_managed_proc_aggregates_average_per_sample_totals() {
         procs.insert(
             "frp:main".to_owned(),
             ProcValues {
+                generation: 1,
                 cpu: Some(proc_cpu),
                 rss: Some(1024.0),
             },
@@ -228,7 +229,7 @@ fn site_and_managed_proc_aggregates_average_per_sample_totals() {
     assert_eq!(managed_cpu.points[0].value, Some(4.0));
     assert_eq!(managed_cpu.peak[0], Some(6.0));
 
-    let mini = history.proc_history("frp:main");
+    let mini = history.proc_history("frp:main", 1);
     assert_eq!(mini.len(), 2);
     assert_eq!(mini[0].cpu, Some(2.0));
     assert_eq!(mini[1].cpu, Some(6.0));

@@ -24,6 +24,7 @@ hyper-util.workspace = true
 rustls.workspace = true
 if-addrs.workspace = true
 ipnet.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true

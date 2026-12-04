@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
 use axum::{
@@ -6,11 +6,16 @@ use axum::{
     extract::Path,
     http::{Method, StatusCode},
 };
-use fg_admin::{ApiError, ApiJson, ApiRouter, SettingsState};
+use fg_admin::{ApiError, ApiJson, ApiRouter, RouteModels, SettingsState};
 use fg_config::ConfigStore;
-use fg_nettools::{DiagnosticStartError, DnsDiagnostics, RecordKind, model::LoopbackFamily};
+use fg_nettools::{
+    DiagnosticStartError, DnsDiagnostics, RecordKind, interfaces, model::LoopbackFamily,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio::{sync::Semaphore, time::timeout};
+
+const INTERFACE_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) fn prepare(
     store: Arc<ConfigStore>,
@@ -51,6 +56,7 @@ pub(super) fn mount(router: ApiRouter, module: &DnsDiagnostics) -> ApiRouter {
     let get = run.clone();
     let cancel = run.clone();
     let settings = run.clone();
+    let inventory_enabled = run.local_interfaces_enabled();
     let router = router
         .route(
             Method::POST,
@@ -91,8 +97,27 @@ pub(super) fn mount(router: ApiRouter, module: &DnsDiagnostics) -> ApiRouter {
                 "queryTimeoutSeconds": fg_nettools::model::limits::DNS_TIMEOUT.as_secs(),
                 "loopbackPingTimeoutSeconds": ping.then_some(fg_nettools::model::limits::PING_TIMEOUT.as_secs()),
                 "loopbackPingFamilies": ping.then_some(["ipv4", "ipv6"]),
+                "localInterfaces": inventory_enabled,
             }))
         });
+    let router = if inventory_enabled {
+        let slot = Arc::new(Semaphore::new(1));
+        router.modeled_route(
+            Method::GET,
+            "/api/nettools/interfaces",
+            "Read IPv4 and IPv6 addresses assigned to local interfaces",
+            RouteModels::default()
+                .response::<interfaces::Inventory>()
+                .error_response(StatusCode::TOO_MANY_REQUESTS, "Interface inventory is busy")
+                .error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Local interface inventory is unavailable",
+                ),
+            move || read_local_interfaces(slot),
+        )
+    } else {
+        router
+    };
     if !ping.loopback_ping_enabled() {
         return router;
     }
@@ -112,6 +137,33 @@ pub(super) fn mount(router: ApiRouter, module: &DnsDiagnostics) -> ApiRouter {
                 .map(|job| Json(job.to_json()))
                 .map_err(|error| start_error(error, "loopback ping is disabled"))
         },
+    )
+}
+
+async fn read_local_interfaces(
+    slot: Arc<Semaphore>,
+) -> Result<Json<interfaces::Inventory>, ApiError> {
+    let permit = slot
+        .try_acquire_owned()
+        .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "interface inventory is busy"))?;
+    let worker = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        interfaces::read()
+    });
+    match timeout(INTERFACE_READ_TIMEOUT, worker).await {
+        Ok(Ok(Ok(inventory))) => Ok(Json(inventory)),
+        Ok(Ok(Err(error))) => {
+            tracing::warn!(%error, "could not read local interface inventory");
+            Err(interface_inventory_unavailable())
+        }
+        Ok(Err(_)) | Err(_) => Err(interface_inventory_unavailable()),
+    }
+}
+
+fn interface_inventory_unavailable() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "local interface inventory is unavailable",
     )
 }
 

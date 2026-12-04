@@ -98,6 +98,9 @@ pub struct Settings {
     /// Enable a single managed ICMP echo to the selected loopback family per request.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub loopback_ping: bool,
+    /// Expose local interface addresses through the protected management inventory.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub local_interfaces: bool,
     /// Download URL used when a speed-test request does not carry one.
     pub default_speed_url: String,
 }
@@ -112,6 +115,7 @@ impl Default for Settings {
             deny_list: Vec::new(),
             dns_server: None,
             loopback_ping: false,
+            local_interfaces: false,
             default_speed_url: limits::DEFAULT_SPEED_URL.to_owned(),
         }
     }

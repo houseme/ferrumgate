@@ -201,10 +201,17 @@ async fn webdav_directory_tls_uses_live_gateway_sni_certificates() -> Result<()>
     let store = ConfigStore::open(&directory)?;
     std::fs::write(temporary.path().join("visible.txt"), "fixture TLS file")?;
     let mut settings = json!({
-        "enable": true, "tls": true,
+        "enable": true, "tls": true, "sharedUsers": true,
         "users": [{"name": "shared", "root": temporary.path(), "readOnly": true,
             "password": bcrypt::hash("Fixture-WebDAV-credential", 4)?}]
     });
+    store.save(
+        "fileusers",
+        &json!({"selfServicePassword": true, "users": [{
+            "name": "tls-rotate", "root": temporary.path(), "readOnly": true,
+            "password": bcrypt::hash("fixture-old-password", 4)?
+        }]}),
+    )?;
     let key = KeyPair::generate()?;
     let certificate =
         CertificateParams::new(vec![NAME.into(), "127.0.0.1".into()])?.self_signed(&key)?;
@@ -315,6 +322,47 @@ async fn webdav_directory_tls_uses_live_gateway_sni_certificates() -> Result<()>
             );
         }
     }
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(TokioIo::new(connect(NAME).await?)).await?;
+    tokio::spawn(connection);
+    let old = "Basic dGxzLXJvdGF0ZTpmaXh0dXJlLW9sZC1wYXNzd29yZA==";
+    let new = "Basic dGxzLXJvdGF0ZTpmaXh0dXJlLW5ldy1wYXNzd29yZA==";
+    for (scheme, expected) in [
+        ("http", StatusCode::FORBIDDEN),
+        ("https", StatusCode::NO_CONTENT),
+    ] {
+        let response = timeout(
+            DEADLINE,
+            sender.send_request(
+                Request::post("/__ferrumgate_auth/password")
+                    .header(header::HOST, NAME)
+                    .header(header::ORIGIN, format!("{scheme}://{NAME}"))
+                    .header(header::AUTHORIZATION, old)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(
+                        br#"{"newPassword":"fixture-new-password"}"#,
+                    )))?,
+            ),
+        )
+        .await??;
+        assert_eq!(response.status(), expected);
+        response.into_body().collect().await?;
+    }
+    for (authorization, expected) in [(old, StatusCode::UNAUTHORIZED), (new, StatusCode::OK)] {
+        let response = timeout(
+            DEADLINE,
+            sender.send_request(
+                Request::get("/visible.txt")
+                    .header(header::HOST, NAME)
+                    .header(header::AUTHORIZATION, authorization)
+                    .body(Full::new(Bytes::new()))?,
+            ),
+        )
+        .await??;
+        assert_eq!(response.status(), expected);
+        response.into_body().collect().await?;
+    }
+    drop(sender);
     let (status, _, body) = request(
         admin,
         Method::POST,
@@ -1311,6 +1359,182 @@ async fn shared_user_creation_and_webdav_only_access_stage_until_restart() -> Re
         Some(staged.as_slice())
     );
     stop(&mut restored).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn webdav_shared_bcrypt_account_rotates_only_its_current_credential() -> Result<()> {
+    const PATH: &str = "/__ferrumgate_auth/password";
+    const OLD: &str = "Basic YWxpY2U6Zml4dHVyZS1vbGQtcGFzc3dvcmQ=";
+    const NEW: &str = "Basic YWxpY2U6Zml4dHVyZS1uZXctcGFzc3dvcmQ=";
+    const SHADOW: &str = "Basic c2hhZG93OmZpeHR1cmUtb2xkLXBhc3N3b3Jk";
+    const DENIED: &str = "Basic ZGVuaWVkOmZpeHR1cmUtb2xkLXBhc3N3b3Jk";
+    const LEGACY: &str = "Basic bGVnYWN5OmZpeHR1cmUtb2xkLXBhc3N3b3Jk";
+
+    let temporary = tempfile::tempdir()?;
+    let directory = temporary.path().join("private");
+    let store = ConfigStore::open(&directory)?;
+    let root = temporary.path();
+    std::fs::write(root.join("visible.txt"), "fixture file")?;
+    let hash = bcrypt::hash("fixture-old-password", 4)?;
+    let mut saved = json!({"selfServicePassword": true, "users": [
+        {"name": "Alice", "password": hash, "root": root, "remark": "loaded"},
+        {"name": "shadow", "password": hash, "root": root},
+        {"name": "denied", "password": hash, "root": root},
+        {"name": "legacy", "password": "fixture-old-password", "root": root}
+    ]});
+    store.save("fileusers", &saved)?;
+    let tokens = TokenManager::open(store.clone(), ["webdav".into()], Instant::now())?;
+    let (_, token) = tokens.create(
+        TokenInput {
+            name: "webdav-self-service-reader".into(),
+            scopes: vec!["webdav:read".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    let bearer = format!("Bearer {token}");
+    drop(tokens);
+    let mut remaining = 3;
+    let (mut child, address) = loop {
+        let reserved = TcpListener::bind("127.0.0.1:0").await?;
+        let address = reserved.local_addr()?;
+        store.save(
+            "webdav",
+            &json!({
+                "enable": true, "port": address.port(), "sharedUsers": true,
+                "deniedSharedUsers": ["denied"],
+                "users": [{"name": "shadow", "password": hash, "root": root}],
+                "trustedProxies": ["127.0.0.1/32"]
+            }),
+        )?;
+        drop(reserved);
+        let (mut child, admin) = start(&directory).await?;
+        let Some(error) = listener_startup_error(admin, address, &bearer).await? else {
+            break (child, address);
+        };
+        stop(&mut child).await?;
+        remaining -= 1;
+        anyhow::ensure!(
+            remaining > 0 && webdav_bind_conflict(address, &error),
+            "{error}"
+        );
+    };
+    assert_eq!(
+        call(address, Method::GET, "/visible.txt", Some(OLD))
+            .await?
+            .0,
+        StatusCode::OK
+    );
+    let proposal = json!({"newPassword": "fixture-new-password"});
+    let change = |auth| request(address, Method::POST, PATH, auth, Some(&proposal));
+    for (auth, status) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(NEW), StatusCode::UNAUTHORIZED),
+        (Some(SHADOW), StatusCode::UNAUTHORIZED),
+        (Some(DENIED), StatusCode::UNAUTHORIZED),
+        (Some(LEGACY), StatusCode::CONFLICT),
+    ] {
+        let (actual, headers, body) = change(auth).await?;
+        assert_eq!(actual, status);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert!(!body.windows(8).any(|window| window == b"fixture-"));
+    }
+    assert_eq!(
+        request(address, Method::POST, PATH, Some(OLD), None)
+            .await?
+            .0,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    assert_eq!(
+        request(
+            address,
+            Method::POST,
+            PATH,
+            Some(OLD),
+            Some(&json!({
+                "newPassword": "x".repeat(1024)
+            }))
+        )
+        .await?
+        .0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    for (header, value) in [
+        ("origin", "https://unrelated.fixture.test"),
+        ("sec-fetch-site", "cross-site"),
+        ("x-forwarded-for", "192.0.2.25"),
+    ] {
+        let stream = TcpStream::connect(address).await?;
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+        tokio::spawn(connection);
+        let response = timeout(
+            DEADLINE,
+            sender.send_request(
+                Request::post(PATH)
+                    .header(hyper::header::HOST, address.to_string())
+                    .header(hyper::header::AUTHORIZATION, OLD)
+                    .header(hyper::header::CONTENT_TYPE, "application/json")
+                    .header(header, value)
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&proposal)?)))?,
+            ),
+        )
+        .await??;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    let mut staged = saved.clone();
+    staged["users"][0]["password"] = json!(bcrypt::hash("operator-staged-password", 4)?);
+    store.save("fileusers", &staged)?;
+    let staged_raw = store.load_raw("fileusers")?;
+    assert_eq!(change(Some(OLD)).await?.0, StatusCode::CONFLICT);
+    assert_eq!(store.load_raw("fileusers")?, staged_raw);
+
+    saved["users"][0]["remark"] = json!("staged separately");
+    saved["users"][2]["readOnly"] = json!(true);
+    store.save("fileusers", &saved)?;
+    assert_eq!(change(Some(OLD)).await?.0, StatusCode::NO_CONTENT);
+    let mut changed: Value =
+        serde_json::from_slice(&store.load_raw("fileusers")?.context("saved users")?)?;
+    assert!(bcrypt::verify(
+        "fixture-new-password",
+        changed["users"][0]["password"]
+            .as_str()
+            .context("new hash")?
+    )?);
+    changed["users"][0]["password"] = json!(hash);
+    // Storage serializes false explicitly for legacy input omitted read-only flags.
+    for index in [0, 1, 3] {
+        saved["users"][index]["readOnly"] = json!(false);
+    }
+    assert_eq!(changed, saved);
+    assert_eq!(
+        call(address, Method::GET, "/visible.txt", Some(OLD))
+            .await?
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(address, Method::GET, "/visible.txt", Some(NEW))
+            .await?
+            .0,
+        StatusCode::OK
+    );
+    let (status, headers, _) = request(
+        address,
+        Method::POST,
+        PATH,
+        Some(NEW),
+        Some(&json!({
+            "newPassword": "fixture-third-password"
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.contains_key(header::RETRY_AFTER));
+    stop(&mut child).await?;
     Ok(())
 }
 

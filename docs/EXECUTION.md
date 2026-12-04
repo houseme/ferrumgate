@@ -1491,6 +1491,10 @@ cargo run --locked -p xtask -- sign verify \
 
 `fgate service install -c DIR --listen 127.0.0.1:16680` 注册服务，`--no-start` 只注册。macOS 可加 `--user` 管理当前用户的 LaunchAgent。用 `fgate service status` 查看状态，通过 `start`、`stop`、`restart` 控制，`uninstall` 保留配置目录。重复安装 systemd 单元后重启服务应用新参数。Linux 使用 systemd 日志，macOS 使用配置目录下的 `launchd.log`。自动测试使用模拟管理器，Linux 和 macOS 实机注册、Windows SCM 及安装脚本仍待验收。
 
+### WP-95 Windows 服务运行
+
+Windows 的 `fgate service install --no-start -c DIR` 注册独立进程服务，可用 `fgate service start` 启动、`fgate service stop` 停止，并通过 `fgate service status --json` 检查运行状态。原生 SCM 分派使用注册命令行的配置目录和监听参数。业务监听及管理入口就绪后报告 `running`。SCM 停止或系统关机请求触发 `stop-pending`，经网关排空、令牌使用记录和日志收尾后报告 `stopped`。启动失败以服务专用错误码向 SCM 报告。管理面请求重启时使用已配置的 SCM 故障恢复策略。直接从终端执行 `fgate run` 继续使用控制台生命周期。
+
 ### 2026-11-29 模块接线验收
 
 macOS arm64、Rust stable 1.100.0。工作区测试通过 2763 项，默认跳过 22 项。用本机 Pebble 补跑了其中 9 项 ACME 测试，全部通过。另 13 项为文档中的 `ignore` 示例。最小构建、全功能构建、模块清单、格式和 Git 差异检查通过。
@@ -6185,3 +6189,20 @@ macOS arm64、Rust stable 1.100.1 的锁定离线全量通过 3,395 项，38 项
 - WP-92、WP-93、WP-94 打包先核对归档文件顺序、类型、权限、流式摘要和归档结尾。发布流程上传前用临时签名覆盖七种官方归档的目标和程序头，本机用相应格式夹具执行两项打包集成门禁。
 
 macOS arm64、Rust stable 1.100.1 上，锁定离线工作区测试通过 3,407 项，38 项默认忽略。管理台 452 项宿主测试、Wasm 严格 Clippy、生产 Wasm 构建及 Chrome 登录页回环冒烟均通过。工作区全特性全目标严格 Clippy、严格 Rustdoc、15 项管理 API 契约、格式、Actionlint 和差异检查均通过。
+
+### 2026-12-05 第二十七轮并行模块实现与验收
+
+本轮从 `0341464` 推进，基线 GitHub CI 的 16 个作业通过。[基线 CI](https://github.com/houseme/ferrumgate/actions/runs/47389190257)
+
+- WP-05 的监听预检接受 `scope: "combinedCandidates"`。按提交顺序同时持有 Web 和端口转发的新监听探针，在同一个配置存储锁内重读核对两个原稿。任一原稿漂移返回 409。联合检查返回逐项结果，独立检查可生成各自的条件保存回执。
+- WP-32 目录模式 DNS-01 持久保存当前订单的私钥和原始 CSR 后提交签发。恢复时复用 Ready 订单的同一 CSR，Processing 或 Valid 订单从原签发源读取结果。先保存可用证书和密钥，再清除检查点。
+- WP-55 原生 WAF 提供待应用规则摘要和条件热应用。候选先编译，提交时复核保存内容和运行修订，然后更新指定实例。无效候选返回错误并继续执行当前规则。
+- WP-61 管理台通过已有的管理员会话接口列出显式配置且已固定主机密钥的 SFTP 目录，支持对当前清单内的普通文件读取元数据。
+- WP-63 在 `fileusers.json` 显式启用 `selfServicePassword` 后，共享 bcrypt 账户可向 WebDAV 的 `POST /__ferrumgate_auth/password` 发送当前 Basic 凭据及 `newPassword`。支持 TLS 和显式本机回环入口。成功后 WebDAV 的后续请求使用新密码，采用条件写入保留其他待生效改动。
+- WP-65 `POST /api/smb/restart` 接收 `expectedPid` 和 `expectedSince`。只有观测值匹配当前已验证的 smbd 时，才用已加载配置和固定程序副本重启。网关排空会停止该操作。
+- WP-67 可信 HTTPS WebDAV 管理台支持最多 1 GiB 的附件流式下载。下载按文件大小与强版本标记核对，允许当前连接持续按块接收数据。
+- WP-69 受管进程的 CPU 和 RSS 历史按启动代次呈现。PID 复用时重置基线，退出保留期继续显示最后一次有效采样。管理台显示 UTC 启动时间和自动重启计数。
+- WP-71 显式设置 `nettools.settings.localInterfaces` 可按需查询本机 IPv4、IPv6 接口地址。响应最多 256 条，限制出站时仍可读取。
+- WP-95 Windows `fgate run` 可接入系统服务控制管理器。服务监听完成启动后报告运行，接收停止或关机控制时触发排空。命令行方式仍可在控制台启动网关。
+
+macOS arm64、Rust stable 1.100.1 上，锁定离线整仓初跑通过 3,416 项，39 项默认忽略。修正网卡清单回环夹具的令牌域和写入锁后，3 项 NetTools CLI 测试全部通过。另通过 WAF 持久集合保留定向回归。管理台 455 项宿主测试、Wasm 严格 Clippy、21 项 Pebble 回环、15 项管理 API 契约、全特性全目标严格 Clippy、严格 Rustdoc、离线依赖检查、格式及差异检查均通过。Windows GNU 完成最小 `fgate` 和服务 CLI 交叉检查，Windows GNU 和 MSVC 完成服务模块严格 Clippy。

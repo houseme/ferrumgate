@@ -17,6 +17,11 @@ pub mod manage;
 pub mod runner;
 pub mod safety;
 pub mod unit;
+#[cfg(windows)]
+mod windows_host;
+
+#[cfg(windows)]
+pub use windows_host::dispatch_windows_service;
 
 use unit::{Platform, Spec, default_config_dir, validate_spec};
 
@@ -66,6 +71,8 @@ struct ControlState {
 pub struct ServiceController {
     token: CancellationToken,
     inner: Arc<Mutex<ControlState>>,
+    #[cfg(windows)]
+    native: Option<windows_host::Control>,
 }
 
 impl ServiceController {
@@ -79,6 +86,19 @@ impl ServiceController {
     #[must_use]
     pub fn token(&self) -> CancellationToken {
         self.token.clone()
+    }
+
+    /// Reports that the application has finished opening its listeners.
+    ///
+    /// # Errors
+    /// Returns a Windows SCM error if reporting readiness fails.
+    pub fn report_ready(&self) -> Result<()> {
+        #[cfg(windows)]
+        if let Some(control) = &self.native {
+            return control.report_ready();
+        }
+        self.record_state(ServiceState::Running);
+        Ok(())
     }
 
     /// Dispatch a [`ServiceControlEvent`] (`Stop` or `Shutdown`), transitioning the service

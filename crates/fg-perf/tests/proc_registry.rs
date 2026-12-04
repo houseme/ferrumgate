@@ -28,6 +28,11 @@ async fn configured_sampler_reads_supervised_children() -> anyhow::Result<()> {
     assert_eq!(first.processes[0].key, owner.to_string());
     assert_eq!(first.processes[0].name, "sleep");
     assert_eq!(first.processes[0].pid, child.state().pid);
+    assert_eq!(
+        first.processes[0].started_at,
+        child.state().since.map(fg_perf::rfc3339)
+    );
+    assert_eq!(first.processes[0].restarts, Some(0));
     assert!(first.processes[0].rss.is_some());
     assert!(first.processes[0].cpu.is_none());
     assert_eq!(
@@ -49,5 +54,28 @@ async fn configured_sampler_reads_supervised_children() -> anyhow::Result<()> {
     assert!(after.processes[0].gone);
     assert_eq!(after.processes[0].sample_status, ProcessSampleStatus::Gone);
     assert_eq!(after.processes[0].sampled_at, second.sampled_at);
+    assert_eq!(after.processes[0].started_at, first.processes[0].started_at);
+    assert_eq!(after.processes[0].history, second.processes[0].history);
+    let history = service.overview(fg_perf::Window::Min);
+    assert!(
+        history.series["managedRss"]
+            .points
+            .last()
+            .unwrap()
+            .value
+            .is_none()
+    );
+
+    child.start().await?;
+    service.sample_once().await;
+    let restarted = service.processes(Some("perf-test"));
+    child.stop().await?;
+    assert_eq!(restarted.processes.len(), 1);
+    let row = &restarted.processes[0];
+    assert!(!row.gone);
+    assert_ne!(row.started_at, first.processes[0].started_at);
+    assert_eq!(row.history.len(), 1);
+    assert!(row.history[0].cpu.is_none());
+    assert!(row.history[0].rss.is_some());
     Ok(())
 }

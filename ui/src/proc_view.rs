@@ -25,6 +25,9 @@ struct ProcessRow {
     #[serde(rename = "key")]
     module: String,
     name: String,
+    #[serde(default, deserialize_with = "api::read_utc_timestamp")]
+    started_at: Option<String>,
+    restarts: Option<u32>,
     cpu: Option<f64>,
     rss: Option<u64>,
     gone: bool,
@@ -323,7 +326,6 @@ fn render_history(points: &[ProcessPoint], name: &str) -> AnyView {
     view! {
         <details>
             <summary>{label}</summary>
-            <p class="help">"样本按托管登记汇总，可能跨越程序重启。"</p>
             <div class="table-scroll">
                 <table aria-label="近期托管进程采样">
                     <thead><tr>
@@ -356,6 +358,10 @@ fn render_snapshot(snapshot: &Snapshot, scope: &str) -> impl IntoView + use<> {
         .iter()
         .any(|row| row.sampled_at.is_some());
     let show_history = snapshot.processes.iter().any(|row| !row.history.is_empty());
+    let show_launch = snapshot
+        .processes
+        .iter()
+        .any(|row| row.started_at.is_some() || row.restarts.is_some());
     let rows = snapshot
         .processes
         .iter()
@@ -366,11 +372,18 @@ fn render_snapshot(snapshot: &Snapshot, scope: &str) -> impl IntoView + use<> {
             let rss = format_rss(row.rss);
             let status = row.status();
             let sampled_at = row.sampled_at.clone();
+            let started_at = row.started_at.clone();
+            let restarts = row
+                .restarts
+                .map_or_else(|| "—".to_owned(), |count| count.to_string());
             let history = show_history.then(|| render_history(&row.history, &name));
             view! {
                 <tr>
                     <td>{module}</td><th scope="row">{name}</th>
                     <td>{cpu}</td><td>{rss}</td><td>{status}</td>
+                    {show_launch.then(|| view! {
+                        <td>{started_at.map(render_time)}</td><td>{restarts}</td>
+                    })}
                     {show_row_times.then(|| view! {
                         <td>{match sampled_at {
                             Some(stamp) => render_time(stamp).into_any(),
@@ -418,6 +431,9 @@ fn render_snapshot(snapshot: &Snapshot, scope: &str) -> impl IntoView + use<> {
                         <thead><tr>
                             <th scope="col">"模块"</th><th scope="col">"名称"</th>
                             <th scope="col">"CPU"</th><th scope="col">"常驻内存（RSS）"</th><th scope="col">"状态"</th>
+                            {show_launch.then(|| view! {
+                                <th scope="col">"启动时间（UTC）"</th><th scope="col">"自动重启次数"</th>
+                            })}
                             {show_row_times.then(|| view! { <th scope="col">"指标采样时间（UTC）"</th> })}
                             {show_history.then(|| view! { <th scope="col">"近期采样"</th> })}
                         </tr></thead>
@@ -589,7 +605,8 @@ mod tests {
             "sampledAt":"2026-12-02T23:01:05Z","sampleAgeMs":1240,
             "processes":[
                 {"key":"frp:one","name":"frpc","cpu":0.0,"rss":1024,"gone":false,
-                 "sampleStatus":"available","sampledAt":"2026-12-02T23:01:05Z"},
+                 "sampleStatus":"available","sampledAt":"2026-12-02T23:01:05Z",
+                 "startedAt":"2026-12-02T23:01:00Z","restarts":0},
                 {"key":"tailscale:main","name":"tailscaled","cpu":null,"rss":null,"gone":false,
                  "sampleStatus":"unavailable","sampledAt":null},
                 {"key":"frp:two","name":"frps","cpu":0.2,"rss":2048,"gone":true,
@@ -603,8 +620,15 @@ mod tests {
         assert_eq!(snapshot.sample_age_ms, Some(1240));
         assert_eq!(snapshot.processes[0].status(), "已采样");
         assert_eq!(snapshot.processes[0].cpu, Some(0.0));
+        assert_eq!(
+            snapshot.processes[0].started_at.as_deref(),
+            Some("2026-12-02T23:01:00Z")
+        );
+        assert_eq!(snapshot.processes[0].restarts, Some(0));
         assert_eq!(snapshot.processes[1].status(), "采样不可用");
         assert!(snapshot.processes[1].sampled_at.is_none());
+        assert!(snapshot.processes[1].started_at.is_none());
+        assert!(snapshot.processes[1].restarts.is_none());
         let gone = &snapshot.processes[2];
         assert_eq!(gone.status(), "已离开登记（保留期）");
         assert_eq!(gone.sampled_at.as_deref(), Some("2026-12-02T23:01:00.123Z"));

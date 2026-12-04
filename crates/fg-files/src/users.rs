@@ -25,8 +25,8 @@ pub const CONFIG_NAME: &str = "fileusers";
 pub const PASSWORD_MASK: &str = "********";
 /// Minimum character length for self-service password updates.
 pub const SELF_SERVICE_MIN_LEN: usize = 8;
-/// Maximum character length for self-service password updates.
-pub const SELF_SERVICE_MAX_LEN: usize = 128;
+/// Maximum encoded byte length for self-service password updates.
+pub const SELF_SERVICE_MAX_LEN: usize = 72;
 /// Minimum interval between successful self-service password changes per user.
 pub const SELF_SERVICE_COOLDOWN: Duration = Duration::from_secs(60);
 /// Maximum cached verified password entries.
@@ -223,6 +223,8 @@ pub enum ChangeError {
     Throttled,
     InvalidNewPassword(String),
     InvalidCredentials,
+    UnsupportedPasswordScheme,
+    Conflict,
     Cooldown { retry_after: Duration },
     Persist(String),
 }
@@ -235,6 +237,8 @@ impl fmt::Display for ChangeError {
             Self::Throttled => write!(f, "too many failed attempts; try again later"),
             Self::InvalidNewPassword(msg) => write!(f, "{msg}"),
             Self::InvalidCredentials => write!(f, "invalid username or current password"),
+            Self::UnsupportedPasswordScheme => write!(f, "the account requires a bcrypt password"),
+            Self::Conflict => write!(f, "the saved or active shared user credentials changed"),
             Self::Cooldown { retry_after } => write!(
                 f,
                 "password was changed recently; retry after {}s",
@@ -339,7 +343,7 @@ pub fn hash_password(plaintext: &str, cost: u32) -> Result<String, String> {
 
 fn valid_staged_password(password: &str) -> bool {
     // bcrypt truncates long inputs, so reject them before hashing.
-    password.len() <= 72
+    password.len() <= SELF_SERVICE_MAX_LEN
         && password.chars().count() >= SELF_SERVICE_MIN_LEN
         && password != PASSWORD_MASK
         && !password.chars().any(char::is_control)
@@ -1167,13 +1171,13 @@ impl FileUsersStore {
         Ok(())
     }
 
-    /// Self-service password change (WP-63 §3.3):
-    /// - Requires `self_service_password == true`
-    /// - Enforces shared login throttling for `source_ip`
-    /// - New password must be 8..=128 characters
-    /// - Current password must verify (failure increments shared throttle and
-    ///   emits throttled `fileauth.failed`)
-    /// - Same user cannot change password again within 1 minute
+    /// Rotates a shared bcrypt credential on disk and in this active store.
+    /// The new password must have at least eight characters and fit in 72 UTF-8
+    /// bytes. Unrelated staged edits are written back without publishing them.
+    ///
+    /// # Errors
+    /// Returns an error for invalid credentials, disabled policy, throttling,
+    /// a concurrent or staged credential change, or failed persistence.
     pub fn change_password(
         &self,
         name: &str,
@@ -1188,47 +1192,43 @@ impl FileUsersStore {
             return Err(ChangeError::Throttled);
         }
 
-        let char_len = new.chars().count();
-        if !(SELF_SERVICE_MIN_LEN..=SELF_SERVICE_MAX_LEN).contains(&char_len) {
-            return Err(ChangeError::InvalidNewPassword(format!(
-                "new password must be between {SELF_SERVICE_MIN_LEN} and {SELF_SERVICE_MAX_LEN} characters"
-            )));
+        if !valid_staged_password(new) {
+            return Err(ChangeError::InvalidNewPassword(
+                "new password must contain at least 8 characters within 72 UTF-8 bytes".into(),
+            ));
         }
 
         let lower = name.to_lowercase();
-        let (enabled, broken, current_hash) = {
+        let current_hash = {
             let state = self.state.read().expect("fileusers state poisoned");
             if let Some(err) = &state.broken_error {
                 return Err(ChangeError::StoreBroken(err.clone()));
             }
-            let hash = state
+            if !state.config.self_service_password {
+                return Err(ChangeError::Disabled);
+            }
+            state
                 .config
                 .users
                 .iter()
                 .find(|u| u.name.to_lowercase() == lower)
-                .map(|u| u.password.clone());
-            (
-                state.config.self_service_password,
-                state.broken_error.clone(),
-                hash,
-            )
+                .map(|u| u.password.clone())
         };
-        if let Some(err) = broken {
-            return Err(ChangeError::StoreBroken(err));
-        }
-        if !enabled {
-            return Err(ChangeError::Disabled);
-        }
-
-        let valid_old = current_hash
-            .as_deref()
-            .is_some_and(|stored| verify_password(old, stored));
-        if !valid_old {
+        let Some(current_hash) = current_hash.filter(|stored| verify_password(old, stored)) else {
             if let Some(ip) = source_ip {
                 self.throttle.record_failure(ip, now);
                 self.reporter.report("fileusers", ip, Some(name), now);
             }
             return Err(ChangeError::InvalidCredentials);
+        };
+        // Samba's credential loader can still require legacy plaintext.
+        if !is_bcrypt_hash(&current_hash) {
+            return Err(ChangeError::UnsupportedPasswordScheme);
+        }
+        if &old.as_bytes()[..old.len().min(SELF_SERVICE_MAX_LEN)] == new.as_bytes() {
+            return Err(ChangeError::InvalidNewPassword(
+                "new password must differ from the current password".into(),
+            ));
         }
 
         // Enforce 1-minute per-user cooldown.
@@ -1246,26 +1246,48 @@ impl FileUsersStore {
 
         let new_hash = hash_password(new, self.bcrypt_cost).map_err(ChangeError::Persist)?;
 
-        // Persist updated password atomically.
         let mut state = self.state.write().expect("fileusers state poisoned");
         if let Some(err) = &state.broken_error {
             return Err(ChangeError::StoreBroken(err.clone()));
         }
-        let mut next = state.config.clone();
-        let Some(target) = next
+        if !state.config.self_service_password {
+            return Err(ChangeError::Disabled);
+        }
+        let active = state
+            .config
             .users
             .iter_mut()
             .find(|u| u.name.to_lowercase() == lower)
-        else {
-            return Err(ChangeError::InvalidCredentials);
-        };
-        target.password = new_hash;
+            .filter(|u| u.password == current_hash)
+            .ok_or(ChangeError::Conflict)?;
+
+        let raw = self
+            .store
+            .load_raw(CONFIG_NAME)
+            .map_err(|e| ChangeError::Persist(e.to_string()))?
+            .ok_or(ChangeError::Conflict)?;
+        let mut saved: FileUsers =
+            serde_json::from_slice(&raw).map_err(|e| ChangeError::StoreBroken(e.to_string()))?;
+        if !saved.self_service_password {
+            return Err(ChangeError::Disabled);
+        }
+        if !validate_users(&saved.users, false).is_empty() {
+            return Err(ChangeError::StoreBroken("invalid shared users".into()));
+        }
+        let target = saved
+            .users
+            .iter_mut()
+            .find(|u| u.name.to_lowercase() == lower)
+            .filter(|u| u.password == current_hash)
+            .ok_or(ChangeError::Conflict)?;
+        target.password = new_hash.clone();
 
         self.store
-            .save(CONFIG_NAME, &next)
-            .map_err(|e| ChangeError::Persist(e.to_string()))?;
+            .save_if_unchanged(CONFIG_NAME, Some(&raw), &saved)
+            .map_err(|e| ChangeError::Persist(e.to_string()))?
+            .ok_or(ChangeError::Conflict)?;
 
-        state.config = next;
+        active.password = new_hash;
         self.verify_cache
             .lock()
             .expect("verify cache poisoned")

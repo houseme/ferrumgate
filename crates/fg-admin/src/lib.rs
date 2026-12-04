@@ -32,7 +32,8 @@ mod upload;
 pub use assets::{AdminAssets, Asset};
 pub use audit::{AuditLog, Category, Entry};
 pub use changeset::{
-    ListenerBatchCheck, ListenerBatchChecks, PORTFORWARD_LISTENER_PREVIEW, WEB_LISTENER_PREVIEW,
+    CombinedListenerCheck, ListenerBatchCheck, ListenerBatchChecks, ListenerPreflightCandidate,
+    ListenerPreflightModule, PORTFORWARD_LISTENER_PREVIEW, WEB_LISTENER_PREVIEW,
 };
 
 pub use changeset::RiskView;

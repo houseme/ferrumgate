@@ -30,7 +30,10 @@ use instant_acme::{
     ChallengeType, ExternalAccountKey, Identifier, NewAccount, NewOrder, Order, OrderStatus,
     RetryPolicy,
 };
-use rcgen::{CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P384_SHA384};
+use rcgen::{
+    CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384,
+    PublicKeyData,
+};
 use rustls::{
     crypto::aws_lc_rs,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
@@ -60,6 +63,7 @@ const STAGING_DIRECTORY: &str = "https://acme-staging-v02.api.letsencrypt.org/di
 const ACCOUNT_FILE: &str = "account.json";
 const HTTP_ORDER_FILE: &str = "http-order.json";
 const DNS_ORDER_FILE: &str = "dns-order.json";
+const ORDER_WAIT: Duration = Duration::from_secs(120);
 pub(crate) const MAX_DEPLOY_TARGETS: usize = 16;
 const IDENTITY_FILE: &str = "identity.pem";
 const PROFILE_MARKER: &str = "# ferrumgate-acme-profile=";
@@ -360,6 +364,67 @@ struct StoredOrder {
     dns_configuration: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     dns_validation_started: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    finalization: Option<StoredFinalization>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredFinalization {
+    csr: String,
+    private_key: String,
+}
+
+impl StoredFinalization {
+    fn prepare(domains: &[String], leaf_key: LeafKey) -> Result<Self> {
+        let names: Vec<_> = domains
+            .iter()
+            .map(|name| tls::ip_literal(name).map_or_else(|| name.clone(), |ip| ip.to_string()))
+            .collect();
+        let mut params = CertificateParams::new(names)?;
+        params.distinguished_name = DistinguishedName::new();
+        let private_key = KeyPair::generate_for(leaf_key.algorithm())?;
+        let csr = params.serialize_request(&private_key)?;
+        Ok(Self {
+            csr: URL_SAFE_NO_PAD.encode(csr.der()),
+            private_key: private_key.serialize_pem(),
+        })
+    }
+
+    fn csr_der(&self, leaf_key: LeafKey) -> Result<Vec<u8>> {
+        ensure!(
+            self.csr.len() <= 16 * 1024 && self.private_key.len() <= 4096,
+            "saved ACME finalization material exceeds its size limit"
+        );
+        let der = URL_SAFE_NO_PAD
+            .decode(&self.csr)
+            .context("read saved ACME signing request")?;
+        let key = KeyPair::from_pem(&self.private_key)
+            .map_err(|_| anyhow::anyhow!("invalid saved ACME private key"))?;
+        ensure!(
+            key.algorithm() == leaf_key.algorithm(),
+            "saved ACME private key does not match the configured algorithm"
+        );
+        let (remaining, request) =
+            x509_parser::certification_request::X509CertificationRequest::from_der(&der)
+                .map_err(|_| anyhow::anyhow!("invalid saved ACME signing request"))?;
+        ensure!(
+            remaining.is_empty()
+                && request.certification_request_info.subject_pki.raw
+                    == key.subject_public_key_info(),
+            "saved ACME signing request does not match its private key"
+        );
+        Ok(der)
+    }
+
+    fn matches_identity(&self, identity: &ManagedCertificate) -> bool {
+        KeyPair::from_pem(&self.private_key).is_ok_and(|key| {
+            identity
+                .key
+                .key
+                .public_key()
+                .is_some_and(|public_key| public_key.as_ref() == key.subject_public_key_info())
+        })
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,6 +437,13 @@ enum LeafKey {
 impl LeafKey {
     fn is_p256(&self) -> bool {
         *self == Self::P256
+    }
+
+    fn algorithm(self) -> &'static rcgen::SignatureAlgorithm {
+        match self {
+            Self::P256 => &PKCS_ECDSA_P256_SHA256,
+            Self::P384 => &PKCS_ECDSA_P384_SHA384,
+        }
     }
 
     fn from_certificate(leaf: &X509Certificate<'_>) -> Option<Self> {
@@ -999,6 +1071,7 @@ impl AcmeConfig {
     async fn resume_order(
         &self,
         account: &Account,
+        managed: &Managed,
         file: &'static str,
         dns_configuration: Option<&str>,
     ) -> Result<Option<(Order, StoredOrder)>> {
@@ -1024,6 +1097,17 @@ impl AcmeConfig {
         {
             return Ok(None);
         }
+        if let Some(finalization) = &saved.finalization
+            && (dns_configuration.is_none()
+                || finalization.csr_der(self.leaf_key).is_err()
+                || managed
+                    .certificate
+                    .load()
+                    .as_ref()
+                    .is_some_and(|identity| finalization.matches_identity(identity)))
+        {
+            return Ok(None);
+        }
         let mut order = match account.order(saved.url.clone()).await {
             Ok(order) => order,
             Err(instant_acme::Error::Api(instant_acme::Problem {
@@ -1033,15 +1117,21 @@ impl AcmeConfig {
             Err(_) => anyhow::bail!("could not load saved ACME order"),
         };
         let state = order.state();
+        let awaiting_certificate = saved.finalization.is_some()
+            && matches!(state.status, OrderStatus::Processing | OrderStatus::Valid);
         if state.error.is_some()
-            || !matches!(state.status, OrderStatus::Pending | OrderStatus::Ready)
+            || !(awaiting_certificate
+                || matches!(state.status, OrderStatus::Pending | OrderStatus::Ready))
         {
             return Ok(None);
         }
-        let dns_ready = dns_configuration.is_some() && state.status == OrderStatus::Ready;
+        let dns_validated = dns_configuration.is_some()
+            && (state.status == OrderStatus::Ready || awaiting_certificate);
         if dns_configuration.is_some()
-            && ((!dns_ready && saved.dns_validation_started)
-                || state.certificate.is_some()
+            && ((!dns_validated && (saved.dns_validation_started || saved.finalization.is_some()))
+                || state.certificate.as_deref().is_some_and(|url| {
+                    state.status != OrderStatus::Valid || !same_order_origin(&self.directory, url)
+                })
                 || !same_order_origin(&self.directory, &state.finalize)
                 || state
                     .authorizations
@@ -1066,7 +1156,7 @@ impl AcmeConfig {
                 "saved ACME order identifiers do not match the configuration"
             );
             if dns_configuration.is_some() && authorization.status != AuthorizationStatus::Valid {
-                reusable &= !dns_ready
+                reusable &= !dns_validated
                     && authorization.status == AuthorizationStatus::Pending
                     && authorization.challenges.iter().any(|challenge| {
                         challenge.r#type == ChallengeType::Dns01
@@ -1116,7 +1206,7 @@ impl AcmeConfig {
         };
         let saved = match checkpoint {
             Some(file) => {
-                self.resume_order(&account, file, dns_configuration.as_deref())
+                self.resume_order(&account, managed, file, dns_configuration.as_deref())
                     .await?
             }
             None => None,
@@ -1150,14 +1240,21 @@ impl AcmeConfig {
                 url: order.url().to_owned(),
                 dns_configuration,
                 dns_validation_started: false,
+                finalization: None,
             };
             persist_private(&self.state_dir, file, lock, serde_json::to_vec(&state)?).await?;
             stored = Some(state);
         }
         let resumed_dns = resumed && checkpoint == Some(DNS_ORDER_FILE);
         let resumed_dns_ready = resumed_dns && order.state().status == OrderStatus::Ready;
+        let resumed_dns_finalization = resumed_dns
+            && stored
+                .as_ref()
+                .is_some_and(|saved| saved.finalization.is_some());
         if resumed_dns {
-            if resumed_dns_ready {
+            if resumed_dns_finalization {
+                tracing::info!("ACME DNS-01 finalization resumed");
+            } else if resumed_dns_ready {
                 tracing::info!("ACME DNS-01 ready order resumed");
             } else {
                 tracing::info!("ACME DNS-01 order resumed");
@@ -1236,8 +1333,8 @@ impl AcmeConfig {
         if resumed && checkpoint == Some(HTTP_ORDER_FILE) {
             tracing::info!("ACME HTTP-01 order resumed");
         }
-        let policy = RetryPolicy::new().timeout(Duration::from_secs(120));
-        if !resumed_dns_ready {
+        let policy = RetryPolicy::new().timeout(ORDER_WAIT);
+        if !resumed_dns_ready && !resumed_dns_finalization {
             ensure!(
                 order.poll_ready(&policy).await? == OrderStatus::Ready,
                 "ACME order could not become ready"
@@ -1248,34 +1345,61 @@ impl AcmeConfig {
             self.issuance_enabled().await,
             "ACME configuration changed before finalization"
         );
-        if let Some(file) = checkpoint {
-            // A CSR submission can reach the CA even if its reply is lost.
-            // Consume the checkpoint before sending a request with a new key.
-            persist_private(&self.state_dir, file, lock, b"null".to_vec()).await?;
+        let (key, chain) = if let Some(saved) = stored
+            .as_mut()
+            .filter(|_| checkpoint == Some(DNS_ORDER_FILE))
+        {
+            if saved.finalization.is_none() {
+                saved.finalization =
+                    Some(StoredFinalization::prepare(&self.domains, self.leaf_key)?);
+                persist_private(
+                    &self.state_dir,
+                    DNS_ORDER_FILE,
+                    lock,
+                    serde_json::to_vec(saved)?,
+                )
+                .await?;
+            }
+            let material = saved
+                .finalization
+                .take()
+                .context("missing ACME finalization material")?;
+            let csr = material.csr_der(self.leaf_key)?;
             ensure!(
                 self.issuance_enabled().await,
                 "ACME configuration changed before finalization"
             );
-        }
-        let key = match self.leaf_key {
-            LeafKey::P256 => order.finalize().await?,
-            LeafKey::P384 => {
-                let names: Vec<_> = self
-                    .domains
-                    .iter()
-                    .map(|name| {
-                        tls::ip_literal(name).map_or_else(|| name.clone(), |ip| ip.to_string())
-                    })
-                    .collect();
-                let mut params = CertificateParams::new(names)?;
-                params.distinguished_name = DistinguishedName::new();
-                let private_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)?;
-                let csr = params.serialize_request(&private_key)?;
-                order.finalize_csr(csr.der()).await?;
-                private_key.serialize_pem()
+            if order.state().status == OrderStatus::Ready {
+                ensure!(
+                    same_order_origin(&self.directory, &order.state().finalize),
+                    "unexpected ACME finalization URL"
+                );
+                order.finalize_csr(&csr).await?;
             }
+            let chain = self.poll_dns_certificate(&mut order).await?;
+            (material.private_key, chain)
+        } else {
+            if let Some(file) = checkpoint {
+                // A CSR submission can reach the CA even if its reply is lost.
+                // Consume the checkpoint before sending a request with a new key.
+                persist_private(&self.state_dir, file, lock, b"null".to_vec()).await?;
+                ensure!(
+                    self.issuance_enabled().await,
+                    "ACME configuration changed before finalization"
+                );
+            }
+            let key = match self.leaf_key {
+                LeafKey::P256 => order.finalize().await?,
+                LeafKey::P384 => {
+                    let material = StoredFinalization::prepare(&self.domains, self.leaf_key)?;
+                    order
+                        .finalize_csr(&material.csr_der(self.leaf_key)?)
+                        .await?;
+                    material.private_key
+                }
+            };
+            (key, order.poll_certificate(&policy).await?)
         };
-        let chain = order.poll_certificate(&policy).await?;
         let bundle = match self.profile.as_deref() {
             Some(profile) => format!("{PROFILE_MARKER}{profile}\n{}\n{key}", chain.trim_end()),
             None => format!("{}\n{key}", chain.trim_end()),
@@ -1292,7 +1416,49 @@ impl AcmeConfig {
         }
         #[cfg(unix)]
         managed.deployment_changed.notify_one();
+        // A crash or failed tombstone can leave a checkpoint for the installed
+        // identity. The next issuance skips it by its public key.
+        if stored.is_some()
+            && checkpoint == Some(DNS_ORDER_FILE)
+            && persist_private(&self.state_dir, DNS_ORDER_FILE, lock, b"null".to_vec())
+                .await
+                .is_err()
+        {
+            tracing::warn!("could not clear installed ACME order checkpoint");
+        }
         Ok(renew_at)
+    }
+
+    async fn poll_dns_certificate(&self, order: &mut Order) -> Result<String> {
+        timeout(ORDER_WAIT, async {
+            let mut delay = Duration::from_millis(250);
+            loop {
+                let state = order.state();
+                ensure!(state.error.is_none(), "ACME finalization failed");
+                match state.status {
+                    OrderStatus::Valid => {
+                        ensure!(
+                            state
+                                .certificate
+                                .as_deref()
+                                .is_some_and(|url| same_order_origin(&self.directory, url)),
+                            "unexpected ACME certificate URL"
+                        );
+                        return order
+                            .certificate()
+                            .await?
+                            .context("missing ACME certificate");
+                    }
+                    OrderStatus::Ready | OrderStatus::Processing => {}
+                    _ => anyhow::bail!("ACME order could not finish finalization"),
+                }
+                sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(5));
+                order.refresh().await?;
+            }
+        })
+        .await
+        .context("ACME finalization deadline elapsed")?
     }
 
     fn parse_identity(&self, bytes: &[u8]) -> Result<(ManagedCertificate, i64)> {
@@ -1556,6 +1722,17 @@ fn challenge_response<B>(managed: &Managed, request: &Request<B>) -> Response<Fu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_acme_request_requires_its_matching_key_and_algorithm() -> Result<()> {
+        let domains = ["*.example.test".to_owned()];
+        let mut material = StoredFinalization::prepare(&domains, LeafKey::P256)?;
+        material.csr_der(LeafKey::P256)?;
+        assert!(material.csr_der(LeafKey::P384).is_err());
+        material.private_key = StoredFinalization::prepare(&domains, LeafKey::P256)?.private_key;
+        assert!(material.csr_der(LeafKey::P256).is_err());
+        Ok(())
+    }
 
     #[test]
     fn saved_http_order_must_use_the_ca_https_origin() {

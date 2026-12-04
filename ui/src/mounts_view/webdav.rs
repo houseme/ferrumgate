@@ -6,12 +6,15 @@ use serde_json::json;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{AbortController, AbortSignal, Blob, js_sys::Array};
 
-use super::{Driver, MAX_BASENAME_BYTES, MOUNTS_PATH, Mount, valid_mount_key};
+use super::{
+    Driver, MAX_BASENAME_BYTES, MOUNTS_PATH, Mount, management_download_href, valid_mount_key,
+};
 use crate::api::{self, Error};
 
 const MAX_ENTRIES: usize = 256;
 const MAX_COLLECTION_DEPTH: usize = 8;
 const MAX_ASSEMBLED_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_STREAM_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +47,7 @@ struct FileEntry {
     is_dir: bool,
     size: Option<u64>,
     modified: Option<String>,
+    revision: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +83,12 @@ impl FileMetadata {
             || !requestable_name(requested)
             || entry.name != requested
             || entry.is_dir
+            || entry.revision.as_deref().is_some_and(|revision| {
+                revision.len() != 64
+                    || !revision
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            })
         {
             return Err(Error::BadResponse);
         }
@@ -513,6 +523,35 @@ impl Browse {
         })
     }
 
+    fn stream_selection(
+        &self,
+        root_id: &Arc<()>,
+        member_id: &Arc<()>,
+    ) -> Option<(String, u64, String)> {
+        if self.pending() || !valid_mount_key(&self.key) {
+            return None;
+        }
+        let (file, _) = self.verified_file(root_id, member_id)?;
+        let size = file
+            .size
+            .filter(|size| (MAX_ASSEMBLED_BYTES + 1..=MAX_STREAM_BYTES).contains(size))?;
+        let revision = file.revision.as_ref()?;
+        if matches!(
+            &self.range_revision,
+            RangeRevision::Stale | RangeRevision::Unavailable
+        ) || matches!(&self.range_revision, RangeRevision::Pinned(current) if current != revision)
+        {
+            return None;
+        }
+        let path = self
+            .members
+            .iter()
+            .map(|member| member.name.as_str())
+            .collect::<Vec<_>>()
+            .join("/");
+        Some((path, size, revision.clone()))
+    }
+
     fn assembling(&self, requested: &Arc<()>) -> bool {
         matches!(&self.download, Some(Download::Assembling(id)) if Arc::ptr_eq(id, requested))
     }
@@ -829,6 +868,7 @@ impl Panel {
         member_id: &Arc<()>,
         file: &FileEntry,
         revision: &RangeRevision,
+        stream_link: Option<AnyView>,
         pending: Memo<bool>,
     ) -> impl IntoView + use<> {
         let root_id = root_id.clone();
@@ -855,7 +895,7 @@ impl Panel {
             .size
             .is_some_and(|size| size > api::MAX_WEBDAV_DOWNLOAD_BYTES)
         {
-            status("整文件单次读取上限为 1 MiB。").into_any()
+            status("SHA-256 校验最多读取 1 MiB。").into_any()
         } else {
             let checksum_root = root_id.clone();
             let checksum_member = member_id.clone();
@@ -875,7 +915,39 @@ impl Panel {
             }
             .into_any()
         };
-        view! { {file_details(file)}{action}{assembly_action}{range_action} }
+        view! { {file_details(file)}{action}{assembly_action}{stream_link}{range_action} }
+    }
+
+    fn stream_link(
+        self,
+        browse: &Browse,
+        member: &MemberRead,
+        pending: Memo<bool>,
+    ) -> Option<AnyView> {
+        let selection = browse.stream_selection(&browse.id, &member.id)?;
+        let (path, size, revision) = &selection;
+        let encoded = String::from(web_sys::js_sys::encode_uri_component(path));
+        let path = format!(
+            "api/storage/files/{}/webdav-stream?path={encoded}&expectedSize={size}&expectedRevision={revision}",
+            browse.key
+        );
+        let href = management_download_href(&path)?;
+        let root_id = browse.id.clone();
+        let member_id = member.id.clone();
+        let key = browse.key.clone();
+        Some(view! {
+            <a href=href target="_blank" rel="noopener noreferrer"
+                on:click=move |event| {
+                    if pending.get_untracked() || !self.0.with_untracked(|slot| {
+                        slot.as_ref().is_some_and(|current| current.key == key
+                            && current.stream_selection(&root_id, &member_id).as_ref() == Some(&selection))
+                    }) {
+                        event.prevent_default();
+                    }
+                }>
+                "流式下载完整文件（最多 1 GiB）"
+            </a>
+        }.into_any())
     }
 
     fn range_view(
@@ -1112,6 +1184,7 @@ impl Panel {
                     &member.id,
                     file,
                     &browse.range_revision,
+                    self.stream_link(browse, member, pending),
                     pending,
                 )
                 .into_any(),
@@ -1304,6 +1377,7 @@ mod tests {
                 is_dir: false,
                 size: Some(19),
                 modified: None,
+                revision: None,
             })),
         );
         assert!(browse.verified_file(&Arc::new(()), &file).is_none());
@@ -1451,6 +1525,7 @@ mod tests {
                 is_dir: false,
                 size: Some(MAX_ASSEMBLED_BYTES),
                 modified: None,
+                revision: None,
             })),
         );
         let revision = "ab".repeat(32);
@@ -1494,6 +1569,7 @@ mod tests {
                 is_dir: false,
                 size: Some(12),
                 modified: None,
+                revision: None,
             })),
         );
         assert!(matches!(
@@ -1533,6 +1609,44 @@ mod tests {
     }
 
     #[test]
+    fn streaming_requires_a_current_large_file_with_an_observed_revision() {
+        let root = Arc::new(());
+        let mut browse = Browse {
+            id: root.clone(),
+            key: "mount".into(),
+            mount: "Trusted storage".into(),
+            root: Some(parse(json!([{"name": "报告.txt", "isDir": false}]))),
+            members: Vec::new(),
+            download: None,
+            range_revision: RangeRevision::Unchecked,
+            checksum: None,
+        };
+        let (member, _) = browse.begin_member(&root, None, "报告.txt", false).unwrap();
+        let entry = |revision| {
+            Ok(MemberDetails::File(FileEntry {
+                name: "报告.txt".into(),
+                is_dir: false,
+                size: Some(MAX_ASSEMBLED_BYTES + 1),
+                modified: None,
+                revision,
+            }))
+        };
+        browse.finish_member(&member, entry(None));
+        assert!(browse.stream_selection(&root, &member).is_none());
+        browse.return_to(&root, None);
+        let (member, _) = browse.begin_member(&root, None, "报告.txt", false).unwrap();
+        let revision = "ab".repeat(32);
+        browse.finish_member(&member, entry(Some(revision.clone())));
+        assert_eq!(
+            browse.stream_selection(&root, &member),
+            Some(("报告.txt".into(), MAX_ASSEMBLED_BYTES + 1, revision))
+        );
+        assert!(browse.stream_selection(&root, &Arc::new(())).is_none());
+        browse.range_revision = RangeRevision::Stale;
+        assert!(browse.stream_selection(&root, &member).is_none());
+    }
+
+    #[test]
     fn subsequent_ranges_use_the_selected_file_revision_until_metadata_is_reread() {
         let id = Arc::new(());
         let mut browse = Browse {
@@ -1551,6 +1665,7 @@ mod tests {
                 is_dir: false,
                 size: Some(12),
                 modified: None,
+                revision: None,
             }))
         };
         let (member, _) = browse.begin_member(&id, None, "a.txt", false).unwrap();
@@ -1658,6 +1773,7 @@ mod tests {
                 is_dir: false,
                 size: None,
                 modified: None,
+                revision: None,
             })),
         );
         assert!(browse.begin_checksum(&Arc::new(()), &member).is_none());

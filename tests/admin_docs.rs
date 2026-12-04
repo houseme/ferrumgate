@@ -196,6 +196,20 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
     let response_header = &spec["paths"]["/api/system/access-path/check"]["post"]["responses"]["200"]
         ["headers"][header_name];
     assert_eq!(response_header["schema"]["type"], "string");
+    let preflight = &spec["paths"]["/api/system/changeset/listeners/preflight"]["post"];
+    assert_eq!(preflight["x-required-scope"], "!denied");
+    assert_eq!(preflight["x-token-allowed"], false);
+    assert_eq!(preflight["x-upload-max-bytes"], 32 * 1024);
+    let schema = &preflight["requestBody"]["content"]["application/json"]["schema"];
+    assert_eq!(
+        schema["properties"]["scope"]["default"],
+        "individualCandidates"
+    );
+    assert_eq!(
+        schema["properties"]["scope"]["enum"],
+        serde_json::json!(["individualCandidates", "combinedCandidates"])
+    );
+    assert!(preflight["responses"]["409"].is_object());
     let save = &spec["paths"]["/api/webservice/listeners-enable"]["put"];
     let parameters = save["parameters"]
         .as_array()
@@ -439,6 +453,29 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         "string"
     );
     assert!(file_hash["responses"]["413"].is_object());
+    let streaming_path = "/api/storage/files/{key}/webdav-stream";
+    let streaming = &spec["paths"][streaming_path]["get"];
+    assert!(markdown.contains(streaming_path));
+    assert_eq!(streaming["x-required-scope"], "!denied");
+    assert_eq!(streaming["x-token-allowed"], false);
+    assert_eq!(streaming["x-stream"], true);
+    let parameters = streaming["parameters"]
+        .as_array()
+        .context("WebDAV streaming parameters")?;
+    for name in ["path", "expectedSize", "expectedRevision"] {
+        let parameter = parameters
+            .iter()
+            .find(|parameter| parameter["name"] == name);
+        assert!(
+            parameter.is_some_and(
+                |parameter| parameter["in"] == "query" && parameter["required"] == true
+            ),
+            "{name}"
+        );
+    }
+    for status in ["409", "413", "501"] {
+        assert!(streaming["responses"][status].is_object(), "{status}");
+    }
     for path in [
         "/api/docker/security/container-start/{id}",
         "/api/docker/security/container-stop/{id}",
@@ -848,6 +885,12 @@ fn api_docs_exports_selected_nettools_and_wol_routes_without_loading_deployment(
                 "nettools:write",
             ),
             ("nettools", "/api/nettools/settings", "get", "nettools:read"),
+            (
+                "nettools",
+                "/api/nettools/interfaces",
+                "get",
+                "nettools:read",
+            ),
             ("nettools", "/api/nettools/tasks", "get", "nettools:read"),
             (
                 "nettools",
@@ -887,6 +930,14 @@ fn api_docs_exports_selected_nettools_and_wol_routes_without_loading_deployment(
             let status = &spec["paths"]["/api/wol/devices/{key}/status"]["post"];
             assert_eq!(status["x-upload-max-bytes"], 1);
             assert!(status["requestBody"].is_null());
+        }
+        if modules.contains(&"nettools") {
+            let inventory = &spec["paths"]["/api/nettools/interfaces"]["get"]["responses"];
+            let schema = &inventory["200"]["content"]["application/json"]["schema"];
+            assert_eq!(schema["properties"]["addresses"]["maxItems"], 256);
+            assert_eq!(schema["properties"]["truncated"]["type"], "boolean");
+            assert!(inventory["429"].is_object());
+            assert!(inventory["503"].is_object());
         }
         assert!(spec["paths"]["/api/frp/status"].is_null());
         assert!(!markdown.contains("127.0.0.1:9"));
@@ -1248,6 +1299,7 @@ fn api_docs_exports_selected_file_service_routes() -> Result<()> {
             ("ftp", "/api/ftp/settings", "get", "ftp:read"),
             ("ftp", "/api/ftp/settings/preview", "post", "ftp:write"),
             ("smb", "/api/smb/status", "get", "smb:read"),
+            ("smb", "/api/smb/restart", "post", "smb:write"),
             ("smb", "/api/smb/settings/encryption", "get", "smb:read"),
             ("smb", "/api/smb/settings/encryption", "put", "smb:write"),
             ("smb", "/api/smb/users/{name}/remark", "put", "smb:write"),
@@ -1271,6 +1323,16 @@ fn api_docs_exports_selected_file_service_routes() -> Result<()> {
                 spec["paths"]["/api/ftp/settings/preview"]["post"]["x-upload-max-bytes"],
                 4096
             );
+        }
+        if selected.contains(&"smb") {
+            let restart = &spec["paths"]["/api/smb/restart"]["post"];
+            assert_eq!(restart["x-upload-max-bytes"], 1024);
+            let schema = &restart["requestBody"]["content"]["application/json"]["schema"];
+            assert_eq!(schema["properties"]["expectedPid"]["minimum"], 1);
+            assert_eq!(schema["properties"]["expectedSince"]["format"], "date-time");
+            for status in ["400", "409", "413", "500", "503"] {
+                assert!(restart["responses"][status].is_object(), "{status}");
+            }
         }
     }
     assert_eq!(std::fs::read_dir(config.path())?.count(), 3);
@@ -1322,7 +1384,7 @@ fn api_docs_exports_selected_waf_and_web_terminal_inventories() -> Result<()> {
                 .count();
             let extra_routes = match module {
                 "webterminal" => terminal_checks.len(),
-                "waf" => 2,
+                "waf" => 4,
                 _ => unreachable!("known optional catalog module"),
             };
             assert_eq!(
@@ -1351,6 +1413,8 @@ fn api_docs_exports_selected_waf_and_web_terminal_inventories() -> Result<()> {
         }
         let enforcement = "/api/waf/instances/{key}/enforcement";
         let apply_enforcement = "/api/waf/instances/{key}/enforcement/apply";
+        let rules = "/api/waf/instances/{key}/rules";
+        let apply_rules = "/api/waf/instances/{key}/rules/apply";
         assert_eq!(markdown.contains(enforcement), modules.contains(&"waf"));
         assert_eq!(
             markdown.contains(apply_enforcement),
@@ -1367,9 +1431,20 @@ fn api_docs_exports_selected_waf_and_web_terminal_inventories() -> Result<()> {
             assert_eq!(apply["x-required-scope"], "!denied");
             assert_eq!(apply["x-token-allowed"], false);
             assert_eq!(apply["x-upload-max-bytes"], 1024);
+            assert_eq!(paths[rules]["get"]["x-required-scope"], "waf:read");
+            assert_eq!(paths[rules]["get"]["x-token-allowed"], true);
+            let apply = &paths[apply_rules]["post"];
+            assert_eq!(apply["x-required-scope"], "!denied");
+            assert_eq!(apply["x-token-allowed"], false);
+            assert_eq!(apply["x-upload-max-bytes"], 1024);
+            for status in ["409", "412", "422"] {
+                assert!(apply["responses"][status].is_object(), "{status}");
+            }
         } else {
             assert!(!paths.contains_key(enforcement));
             assert!(!paths.contains_key(apply_enforcement));
+            assert!(!paths.contains_key(rules));
+            assert!(!paths.contains_key(apply_rules));
         }
         for probe in terminal_checks {
             assert_eq!(markdown.contains(probe), modules.contains(&"webterminal"));

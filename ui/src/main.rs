@@ -649,7 +649,7 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::Mounts => view! { <mounts_view::MountsView administrator/> }.into_any(),
             Route::Cron => view! { <cron_view::CronView administrator/> }.into_any(),
             Route::Notify => view! { <notify_view::NotifyView administrator/> }.into_any(),
-            Route::WebTerminal => view! { <webterminal_view::WebTerminalView/> }.into_any(),
+            Route::WebTerminal => view! { <webterminal_view::WebTerminalView administrator/> }.into_any(),
             Route::Wol => view! { <wol_view::WolView administrator/> }.into_any(),
             Route::Stun => view! { <stun_view::StunView/> }.into_any(),
             Route::Mesh => view! { <mesh_view::MeshView administrator/> }.into_any(),

@@ -1940,9 +1940,13 @@ fn entry_download_href(key: &str, target: &str) -> Option<String> {
     }
     let encoded = String::from(web_sys::js_sys::encode_uri_component(target));
     let path = format!("api/storage/files/{key}/download?path={encoded}");
+    management_download_href(&path)
+}
+
+fn management_download_href(path: &str) -> Option<String> {
     let window = web_sys::window()?;
     let base = window.document()?.base_uri().ok()??;
-    let url = web_sys::Url::new_with_base(&path, &base).ok()?;
+    let url = web_sys::Url::new_with_base(path, &base).ok()?;
     (matches!(url.protocol().as_str(), "http:" | "https:")
         && url.origin() == window.location().origin().ok()?
         && url.username().is_empty()

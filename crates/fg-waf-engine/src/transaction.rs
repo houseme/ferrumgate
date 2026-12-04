@@ -800,6 +800,26 @@ impl Waf {
     pub fn persistent_store(&self) -> &Arc<PersistentStore> {
         &self.inner.persistent
     }
+
+    /// Carries persistent collections into a freshly compiled ruleset with identical settings.
+    ///
+    /// Returns false if inspection settings differ or the candidate already has shared state.
+    #[must_use]
+    pub fn retain_inspection_state(&mut self, previous: &Self) -> bool {
+        let Some(candidate) = Arc::get_mut(&mut self.inner) else {
+            return false;
+        };
+        let previous = &previous.inner;
+        if candidate.config != previous.config
+            || candidate.request_body_access != previous.request_body_access
+            || candidate.response_body_access != previous.response_body_access
+            || candidate.arg_separator != previous.arg_separator
+        {
+            return false;
+        }
+        candidate.persistent = Arc::clone(&previous.persistent);
+        true
+    }
 }
 
 fn collect_chain(directives: &[Directive], start: usize) -> (Vec<SecRuleAst>, usize) {

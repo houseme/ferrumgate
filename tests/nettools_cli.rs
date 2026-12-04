@@ -33,6 +33,7 @@ use tokio::{
 const DEADLINE: Duration = Duration::from_secs(5);
 const START: &str = "/api/nettools/run";
 const PING_LOOPBACK: &str = "/api/nettools/ping-loopback";
+const INTERFACES: &str = "/api/nettools/interfaces";
 
 async fn finished_job(admin: SocketAddr, token: &str, path: &str) -> Result<Value> {
     timeout(DEADLINE, async {
@@ -382,6 +383,13 @@ async fn loopback_ping_is_configured_scoped_and_has_no_target_argument() -> Resu
     assert_eq!(settings["resolverConfigured"], false);
     assert_eq!(settings["loopbackPingTimeoutSeconds"], 2);
     assert_eq!(settings["loopbackPingFamilies"], json!(["ipv4", "ipv6"]));
+    assert_eq!(settings["localInterfaces"], false);
+    assert_eq!(
+        request(admin, Some(&reader), Method::GET, INTERFACES, Value::Null)
+            .await?
+            .0,
+        StatusCode::NOT_FOUND
+    );
     for (token, body, expected) in [
         (None, json!({}), StatusCode::UNAUTHORIZED),
         (
@@ -497,6 +505,80 @@ async fn loopback_ping_is_configured_scoped_and_has_no_target_argument() -> Resu
     )
     .await?;
     assert_eq!(inventory["tasks"], json!([]));
+    child.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn interface_inventory_is_opt_in_read_only_and_works_without_outbound_access() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let (_, reader) = diagnostic_tokens(&store)?;
+    store.save("nettools", &json!({"settings": {"localInterfaces": true}}))?;
+    store.save("ferrumgate", &json!({"restrictOutbound": true}))?;
+    let tokens = TokenManager::open(
+        Arc::clone(&store),
+        ["nettools".into(), "status".into()],
+        Instant::now(),
+    )?;
+    let (_, unrelated) = tokens.create(
+        TokenInput {
+            name: "diagnostic-unrelated".into(),
+            scopes: vec!["status:read".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    drop(tokens);
+    let (mut child, _output, admin) = launch(directory.path()).await?;
+    let (status, settings) = request(
+        admin,
+        Some(&reader),
+        Method::GET,
+        "/api/nettools/settings",
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(settings["localInterfaces"], true);
+    assert_eq!(settings["resolverConfigured"], false);
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(unrelated.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            request(admin, token, Method::GET, INTERFACES, Value::Null)
+                .await?
+                .0,
+            expected
+        );
+    }
+    let (status, inventory) =
+        request(admin, Some(&reader), Method::GET, INTERFACES, Value::Null).await?;
+    assert_eq!(status, StatusCode::OK, "{inventory}");
+    let addresses = inventory["addresses"].as_array().context("address rows")?;
+    assert!(addresses.len() <= 256);
+    assert!(inventory["truncated"].is_boolean());
+    assert!(
+        addresses
+            .iter()
+            .any(|entry| { entry["address"] == "127.0.0.1" && entry["loopback"] == true })
+    );
+    for entry in addresses {
+        let address: IpAddr = entry["address"].as_str().context("IP address")?.parse()?;
+        assert!(
+            entry["prefixLength"].as_u64().context("prefix length")?
+                <= if address.is_ipv4() { 32 } else { 128 }
+        );
+        assert_eq!(entry["loopback"], address.is_loopback());
+        assert!(matches!(
+            entry["state"].as_str(),
+            Some("up" | "down" | "unknown")
+        ));
+        assert_eq!(entry.as_object().context("address row")?.len(), 6);
+    }
     child.kill().await?;
     Ok(())
 }
