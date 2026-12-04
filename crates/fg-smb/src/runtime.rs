@@ -15,7 +15,7 @@ use anyhow::{Context, Result, anyhow};
 use arc_swap::ArcSwap;
 use fg_files::{FailureReporter, FileUsersStore, SharedUser, Throttle};
 use fg_net::openports::{OpenPort, OpenPorts, Proto};
-use fg_proc::{LogHandle, Owner, Proc, Spec as ProcSpec, Supervisor};
+use fg_proc::{LogHandle, Owner, PinnedExecutable, Proc, Spec as ProcSpec, Supervisor};
 use serde::Serialize;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -59,6 +59,8 @@ pub struct RuntimeStatus {
     pub skipped_shared_users: Vec<SharedUserIssue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    pub program_pin_configured: bool,
+    pub running_program_verified: bool,
 }
 
 /// Outcome returned by [`SmbRuntime::apply`].
@@ -113,6 +115,12 @@ struct MetaSnapshot {
     last_error: Option<String>,
 }
 
+pub(crate) struct StartupPin {
+    pub(crate) path: String,
+    pub(crate) sha256: String,
+    pub(crate) executable: PinnedExecutable,
+}
+
 /// Manages the supervised `smbd` process, `smb.conf` generation, Bonjour mDNS
 /// responder, `OpenPorts` registration, and shared auth throttling/reporting.
 pub struct SmbRuntime {
@@ -130,6 +138,7 @@ pub struct SmbRuntime {
     op_lock: AsyncMutex<()>,
     active: Mutex<Option<ActiveState>>,
     meta: Mutex<MetaSnapshot>,
+    startup_pin: Option<StartupPin>,
 }
 
 impl SmbRuntime {
@@ -155,6 +164,7 @@ impl SmbRuntime {
             password_sync,
             disconnect_user,
             None,
+            None,
         )
     }
 
@@ -169,6 +179,7 @@ impl SmbRuntime {
         password_sync: Option<PasswordSyncFn>,
         disconnect_user: Option<DisconnectUserFn>,
         password_helper: Option<PathBuf>,
+        startup_pin: Option<StartupPin>,
     ) -> Arc<Self> {
         Arc::new(Self {
             snapshot: Arc::new(ArcSwap::from_pointee(initial)),
@@ -190,6 +201,7 @@ impl SmbRuntime {
                 skipped_shared_users: Vec::new(),
                 last_error: None,
             }),
+            startup_pin,
         })
     }
 
@@ -262,6 +274,7 @@ impl SmbRuntime {
     ///   supervised `smbd` + mDNS + `OpenPorts`.
     pub async fn apply(&self, next: Settings) -> Result<ApplyOutcome> {
         let _op = self.op_lock.lock().await;
+        self.pinned_daemon(&next)?;
         self.snapshot.store(Arc::new(next.clone()));
         self.apply_locked(next, false).await
     }
@@ -447,6 +460,8 @@ impl SmbRuntime {
             warnings,
             skipped_shared_users: meta.skipped_shared_users.clone(),
             last_error,
+            program_pin_configured: settings.smbd_sha256.is_some(),
+            running_program_verified: self.startup_pin.is_some() && running && pid.is_some(),
         }
     }
 
@@ -702,6 +717,9 @@ impl SmbRuntime {
     }
 
     fn resolve_smbd_binary(&self, settings: &Settings) -> Result<PathBuf> {
+        if let Some(path) = self.pinned_daemon(settings)? {
+            return Ok(path.to_path_buf());
+        }
         if let Some(explicit) = settings.smbd_path.as_deref() {
             let path = PathBuf::from(explicit);
             if !is_executable_file(&path) {
@@ -722,6 +740,20 @@ impl SmbRuntime {
                     "smbd binary not found in config bin/ or PATH; install Samba or set smbdPath"
                 )
             })
+    }
+
+    fn pinned_daemon(&self, settings: &Settings) -> Result<Option<&Path>> {
+        match (&self.startup_pin, &settings.smbd_sha256) {
+            (None, None) => Ok(None),
+            (Some(pin), Some(sha256))
+                if pin.sha256 == *sha256 && settings.smbd_path.as_ref() == Some(&pin.path) =>
+            {
+                Ok(Some(pin.executable.path()))
+            }
+            _ => Err(anyhow!(
+                "changing SMB program pinning requires startup configuration"
+            )),
+        }
     }
 
     async fn sync_user_password(

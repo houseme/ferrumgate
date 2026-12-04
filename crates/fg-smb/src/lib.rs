@@ -108,6 +108,10 @@ impl Module {
             Loaded::Missing => Settings::default(),
         };
         validate::normalize_settings(&mut settings);
+        ensure!(
+            settings.smbd_sha256.is_none(),
+            "smbdSha256 requires startup-managed SMB"
+        );
         let runtime = SmbRuntime::new(
             settings.clone(),
             deps.shared_users.clone(),
@@ -174,7 +178,7 @@ impl Module {
                 .join(", ")
         );
 
-        let helper = if settings.enable {
+        let (helper, startup_pin) = if settings.enable {
             let smbd = settings
                 .smbd_path
                 .as_deref()
@@ -186,15 +190,26 @@ impl Module {
             );
             let helper = managed::trusted_executable(&helper_path, store.dir())
                 .context("configure a trusted smbpasswdPath or install it beside smbd")?;
-            settings.smbd_path = Some(
-                executable
-                    .to_str()
-                    .context("Samba program path must be UTF-8")?
-                    .to_owned(),
-            );
-            Some(helper)
+            let canonical = executable
+                .to_str()
+                .context("Samba program path must be UTF-8")?;
+            let startup_pin = settings
+                .smbd_sha256
+                .as_ref()
+                .map(|sha256| {
+                    fg_proc::PinnedExecutable::prepare(Path::new(smbd), store.dir(), "smbd", sha256)
+                        .map(|executable| runtime::StartupPin {
+                            path: canonical.to_owned(),
+                            sha256: sha256.clone(),
+                            executable,
+                        })
+                })
+                .transpose()
+                .context("verify configured smbdSha256")?;
+            settings.smbd_path = Some(canonical.to_owned());
+            (Some(helper), startup_pin)
         } else {
-            None
+            (None, None)
         };
 
         let runtime = SmbRuntime::with_password_helper(
@@ -207,6 +222,7 @@ impl Module {
             None,
             None,
             helper,
+            startup_pin,
         );
         Ok(Some(Self::from_settings(
             store,

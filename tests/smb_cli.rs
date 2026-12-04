@@ -15,6 +15,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
@@ -67,6 +68,9 @@ fn main() {
     listener.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
+        if fs::remove_file(conf_path.with_file_name("restart-once")).is_ok() {
+            std::process::exit(1);
+        }
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let _ = stream.write_all(b"smb-fixture");
@@ -99,6 +103,21 @@ async fn build_fixture(directory: &Path) -> Result<PathBuf> {
     assert!(status.success());
     fs::copy(&executable, directory.join("smbpasswd"))?;
     Ok(executable)
+}
+
+fn pin_directories(config: &Path) -> Result<Vec<PathBuf>> {
+    let mut directories = Vec::new();
+    for entry in fs::read_dir(config)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".smbd-program-")
+        {
+            directories.push(entry.path());
+        }
+    }
+    Ok(directories)
 }
 
 async fn api(
@@ -297,6 +316,10 @@ async fn directory_smb_masks_settings_and_activates_staged_encryption_after_rest
     );
 
     wait_for_smb(admin, smb, &bearer, false).await?;
+    let (_, status) = api(admin, Method::GET, "/api/smb/status", Some(&bearer)).await?;
+    let status: Value = serde_json::from_slice(&status)?;
+    assert_eq!(status["programPinConfigured"], false);
+    assert_eq!(status["runningProgramVerified"], false);
     let rendered = config.join("smb").join("smb.conf");
     let loaded_config = fs::read_to_string(&rendered)?;
     assert!(loaded_config.contains("smb encrypt = desired"));
@@ -351,7 +374,10 @@ async fn directory_smb_masks_settings_and_activates_staged_encryption_after_rest
     );
     let mut expected: fg_smb::Settings = serde_json::from_slice(&raw)?;
     expected.require_encryption = true;
-    assert_eq!(store.load("smb")?, fg_config::Loaded::Found(expected));
+    assert_eq!(
+        store.load("smb")?,
+        fg_config::Loaded::Found(expected.clone())
+    );
     assert_eq!(store.load_raw("fileusers")?, users);
     assert_eq!(fs::read_to_string(&rendered)?, loaded_config);
     let versions = store.versions("smb")?;
@@ -374,9 +400,65 @@ async fn directory_smb_masks_settings_and_activates_staged_encryption_after_rest
     assert_eq!(store.versions("smb")?.len(), versions.len());
     stop_fgate(&mut fgate, smb).await?;
 
+    expected.smbd_sha256 = Some("0".repeat(64));
+    store.save("smb", &expected)?;
+    let error = fg_smb::Module::configured(store.clone(), fg_core::events::EventBus::default())
+        .err()
+        .context("startup must reject an incorrect smbdSha256")?;
+    assert!(
+        format!("{error:#}").contains("managed program SHA-256 does not match"),
+        "{error:#}"
+    );
+    assert!(pin_directories(&config)?.is_empty());
+
+    let sha256 = Sha256::digest(fs::read(&executable)?);
+    let digest = hex::encode(sha256);
+    expected.smbd_sha256 = Some(digest.clone());
+    store.save("smb", &expected)?;
+
     let (mut fgate, _stderr, admin) = start_fgate(&config).await?;
     wait_for_smb(admin, smb, &bearer, true).await?;
     assert!(fs::read_to_string(&rendered)?.contains("smb encrypt = required"));
+    let (_, settings) = api(admin, Method::GET, "/api/smb/settings", Some(&bearer)).await?;
+    assert!(!String::from_utf8_lossy(&settings).contains(&digest));
+    assert!(
+        serde_json::from_slice::<Value>(&settings)?
+            .get("smbdSha256")
+            .is_none()
+    );
+    let (status, body) = api(admin, Method::GET, "/api/smb/status", Some(&bearer)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let first: Value = serde_json::from_slice(&body)?;
+    assert_eq!(first["programPinConfigured"], true);
+    assert_eq!(first["runningProgramVerified"], true);
+    assert!(!String::from_utf8_lossy(&body).contains(".smbd-program-"));
+
+    let directories = pin_directories(&config)?;
+    let [private] = directories.as_slice() else {
+        anyhow::bail!("expected exactly one private Samba program snapshot");
+    };
+    let snapshot = private.join("smbd");
+    use std::os::unix::fs::PermissionsExt as _;
+    assert_eq!(fs::metadata(private)?.permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(&snapshot)?.permissions().mode() & 0o777, 0o500);
+    assert_eq!(Sha256::digest(fs::read(&snapshot)?), sha256);
+    fs::write(&executable, b"replaced original synthetic smbd")?;
+    fs::write(rendered.with_file_name("restart-once"), [])?;
+    timeout(DEADLINE, async {
+        loop {
+            let (status, body) = api(admin, Method::GET, "/api/smb/status", Some(&bearer)).await?;
+            assert_eq!(status, StatusCode::OK);
+            let state: Value = serde_json::from_slice(&body)?;
+            if state["restarts"] == 1 && state["running"] == true {
+                assert_ne!(state["pid"], first["pid"]);
+                assert_eq!(state["runningProgramVerified"], true);
+                return Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    wait_for_smb(admin, smb, &bearer, true).await?;
     let (code, body) = api(admin, Method::GET, path, Some(&bearer)).await?;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(
@@ -384,6 +466,7 @@ async fn directory_smb_masks_settings_and_activates_staged_encryption_after_rest
         json!({"savedRequireEncryption":true, "loadedRequireEncryption":true})
     );
     stop_fgate(&mut fgate, smb).await?;
+    assert!(pin_directories(&config)?.is_empty());
     Ok(())
 }
 

@@ -86,6 +86,9 @@ pub struct Settings {
         skip_serializing_if = "Option::is_none"
     )]
     pub smbd_path: Option<String>,
+    /// Optional SHA-256 pin for the explicit daemon in directory mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smbd_sha256: Option<String>,
     /// Optional absolute password helper path for the managed entry point.
     /// Defaults to a trusted `smbpasswd` beside the resolved `smbd`.
     #[serde(
@@ -107,6 +110,7 @@ impl Default for Settings {
             users: Vec::new(),
             shared_users: false,
             smbd_path: None,
+            smbd_sha256: None,
             smbpasswd_path: None,
         }
     }

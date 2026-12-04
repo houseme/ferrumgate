@@ -124,8 +124,15 @@ async fn put_settings(state: Arc<RoutesState>, body: Bytes) -> Response {
     };
 
     validate::normalize_settings(&mut submitted);
-
     let mut guard = state.settings.write().await;
+    if submitted.smbd_sha256.is_some() || guard.smbd_sha256.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "smbdSha256 requires startup-managed SMB" })),
+        )
+            .into_response();
+    }
+
     if let Err(problems) = validate::merge_passwords(&mut submitted, &guard) {
         return problems_response("invalid smb configuration", problems);
     }

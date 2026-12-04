@@ -441,6 +441,7 @@ async fn supervised_mock_smbd_lifecycle_selective_pw_update_and_drain() {
         mdns: false,
         shared_users: true,
         smbd_path: Some(mock_bin.to_string_lossy().into_owned()),
+        smbd_sha256: None,
         smbpasswd_path: None,
         users: vec![LocalUser {
             name: "alice".to_string(),
@@ -791,6 +792,18 @@ async fn smb_management_routes_over_duplex_full_workflow() {
             "readOnly": false
         }]
     });
+    let mut pinned_payload = valid_payload.clone();
+    pinned_payload["smbdSha256"] = json!("00".repeat(32));
+    let (status, body) = send_http(
+        &router,
+        Method::PUT,
+        "/api/smb/settings",
+        Some(serde_json::to_vec(&pinned_payload).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "smbdSha256 requires startup-managed SMB");
+
     let (status, body) = send_http(
         &router,
         Method::PUT,

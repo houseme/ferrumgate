@@ -96,6 +96,7 @@ pub fn normalize_settings(settings: &mut Settings) {
 /// as `********`.
 pub fn mask_settings(settings: &Settings) -> Settings {
     let mut masked = settings.clone();
+    masked.smbd_sha256 = None;
     for user in &mut masked.users {
         user.password = mask_password(&user.password);
     }
@@ -318,6 +319,24 @@ pub fn validate_settings(
             field: "smbdPath".to_string(),
             reason: "smbdPath cannot contain control characters".to_string(),
         });
+    }
+    if let Some(digest) = &settings.smbd_sha256 {
+        if digest.len() != 64 || !digest.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+            problems.push(Problem {
+                field: "smbdSha256".to_string(),
+                reason: "smbdSha256 must contain 64 hexadecimal characters".to_string(),
+            });
+        }
+        if !settings
+            .smbd_path
+            .as_deref()
+            .is_some_and(|path| Path::new(path).is_absolute())
+        {
+            problems.push(Problem {
+                field: "smbdPath".to_string(),
+                reason: "smbdSha256 requires an explicit absolute smbdPath".to_string(),
+            });
+        }
     }
 
     let mut seen_names = HashSet::new();
