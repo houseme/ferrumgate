@@ -142,6 +142,15 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
             ["type"],
         "string"
     );
+    for header in [
+        "x-ferrumgate-tcp-startup-listeners",
+        "x-ferrumgate-udp-startup-listeners",
+    ] {
+        assert_eq!(
+            forwarding["responses"]["200"]["headers"][header]["schema"]["type"],
+            "string"
+        );
+    }
     let artifact = &spec["paths"]["/api/system/upgrade/artifact/verify"]["post"];
     assert_eq!(artifact["x-upload-max-bytes"], 128 * 1024 * 1024);
     assert_eq!(
@@ -374,6 +383,11 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         ["content"]["application/json"]["schema"];
     assert_eq!(file_stat["required"], serde_json::json!(["name"]));
     assert!(file_stat["properties"]["parent"].is_object());
+    assert!(file_stat["properties"]["grandparent"].is_object());
+    let child_list = &spec["paths"]["/api/storage/mounts/{key}/webdav-list-child"]["post"]["requestBody"]
+        ["content"]["application/json"]["schema"];
+    assert_eq!(child_list["required"], serde_json::json!(["name"]));
+    assert!(child_list["properties"]["parent"].is_object());
     let file_download = &spec["paths"]["/api/storage/mounts/{key}/webdav-file-download"]["post"];
     assert_eq!(file_download["x-stream"], false);
     assert_eq!(
@@ -1062,6 +1076,7 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             assert_eq!(receipt["matches"]["type"], "boolean");
             assert!(receipt["bytes"].is_object());
             assert!(receipt["checkedAt"].is_object());
+            assert_eq!(receipt["archiveRevision"]["type"], "string");
             for method in ["get", "post", "delete"] {
                 assert_eq!(candidate[method]["x-token-allowed"], false);
             }
