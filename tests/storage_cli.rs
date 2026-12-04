@@ -183,6 +183,16 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
     const RANGE_NEXT: u8 = 50;
     const RANGE_CHANGED_REVISION: u8 = 51;
     const RANGE_RESIZED: u8 = 52;
+    const CHILD_WITH_FOLDER: u8 = 53;
+    const NESTED_LIST: u8 = 54;
+    const NESTED_LIST_OUTSIDE: u8 = 55;
+    const NESTED_LIST_HOLD: u8 = 56;
+    const NESTED_STAT: u8 = 57;
+    const NESTED_STAT_OTHER: u8 = 58;
+    const NESTED_STAT_HOLD: u8 = 59;
+    const NESTED_DOWNLOAD: u8 = 60;
+    const NESTED_RANGE: u8 = 61;
+    const NESTED_PREFIX_XML: &str = "/dav/sub/inner%20&amp;%20notes/";
     const EXPECTED_TAG: &str = r#""fixture&v1""#;
     const EXPECTED_RANGE: &str = "bytes 1048578-1048581/2097152";
     const FILE_REVISION: &str = "x-ferrumgate-file-revision";
@@ -225,21 +235,28 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                         TokioIo::new(stream),
                         service_fn(move |request: Request<hyper::body::Incoming>| {
                             let mode = mode.load(Ordering::Relaxed);
-                            let download_get =
-                                mode >= DOWNLOAD_ROOT && request.method() == Method::GET;
-                            let depth = if (LIST_READY..=CHILD_HOLD).contains(&mode) {
+                            let download_get = matches!(
+                                mode,
+                                DOWNLOAD_ROOT..=RANGE_RESIZED | NESTED_DOWNLOAD | NESTED_RANGE
+                            ) && request.method() == Method::GET;
+                            let depth = if matches!(
+                                mode,
+                                LIST_READY..=CHILD_HOLD | CHILD_WITH_FOLDER..=NESTED_LIST_HOLD
+                            ) {
                                 "1"
                             } else {
                                 "0"
                             };
                             let target = match mode {
-                                CHILD_READY..=CHILD_HOLD => "/dav/sub/",
+                                CHILD_READY..=CHILD_HOLD | CHILD_WITH_FOLDER => "/dav/sub/",
+                                NESTED_LIST..=NESTED_LIST_HOLD => "/dav/sub/inner%20&%20notes/",
+                                NESTED_STAT..=NESTED_RANGE => "/dav/sub/inner%20&%20notes/report%20&%20notes.txt",
                                 FILE_STAT..=FILE_STAT_HOLD | DOWNLOAD_ROOT | DOWNLOAD_LARGE_STAT..=RANGE_ROOT | RANGE_WEAK_TAG..=RANGE_RESIZED => "/dav/report%20&%20notes.txt",
                                 CHILD_STAT..=CHILD_STAT_HOLD | DOWNLOAD_CHILD | RANGE_CHILD => "/dav/sub%20&%20docs/report%20&%20notes.txt",
                                 _ => "/dav/",
                             };
                             let method_and_headers = if download_get {
-                                let expects_range = mode >= RANGE_ROOT;
+                                let expects_range = matches!(mode, RANGE_ROOT..=RANGE_RESIZED | NESTED_RANGE);
                                 let expects_tag = expects_range || (DOWNLOAD_TAG..=DOWNLOAD_TAG_DUPLICATE).contains(&mode);
                                 request.headers().get(header::ACCEPT_ENCODING).is_some_and(|value| value == "identity")
                                     && !request.headers().contains_key("depth")
@@ -273,7 +290,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                     .is_some_and(|value| value == "Basic dXNlcjpwYXNz");
                             let seen = seen.clone();
                             async move {
-                                let requested_validator = if !download_get && mode >= DOWNLOAD_TAG {
+                                let requested_validator = if !download_get && matches!(mode, DOWNLOAD_TAG..=RANGE_RESIZED | NESTED_RANGE) {
                                     let body = request.into_body().collect().await.ok().map(|body| body.to_bytes());
                                     body.is_some_and(|bytes| bytes.windows(b"<D:getetag/>".len()).any(|part| part == b"<D:getetag/>"))
                                 } else {
@@ -322,7 +339,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                                 .header(header::ETAG, EXPECTED_TAG);
                                             Bytes::from_static(b"trusted report body")
                                         }
-                                        RANGE_ROOT..=RANGE_SHORT | RANGE_NEXT => {
+                                        RANGE_ROOT..=RANGE_SHORT | RANGE_NEXT | NESTED_RANGE => {
                                             let content_range = if mode == RANGE_WRONG_TOTAL {
                                                 "bytes 1048578-1048581/2097153"
                                             } else if mode == RANGE_NEXT {
@@ -355,7 +372,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                     };
                                     return Ok::<_, Infallible>(answer.body(Full::new(body)).unwrap());
                                 }
-                                if matches!(mode, HOLD | LIST_HOLD | CHILD_HOLD | FILE_STAT_HOLD | CHILD_STAT_HOLD) {
+                                if matches!(mode, HOLD | LIST_HOLD | CHILD_HOLD | FILE_STAT_HOLD | CHILD_STAT_HOLD | NESTED_LIST_HOLD | NESTED_STAT_HOLD) {
                                     std::future::pending::<()>().await;
                                 }
                                 let mut answer =
@@ -396,7 +413,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                             ROOT_XML.strip_suffix("</D:multistatus>").unwrap();
                                         format!("{root}{file}{DIR_XML}{extra}</D:multistatus>")
                                     }
-                                    CHILD_READY | CHILD_OUTSIDE | CHILD_NO_ROOT => {
+                                    CHILD_READY | CHILD_OUTSIDE | CHILD_NO_ROOT | CHILD_WITH_FOLDER => {
                                         let root = if mode == CHILD_NO_ROOT {
                                             r#"<D:multistatus xmlns:D="DAV:">"#.to_owned()
                                         } else {
@@ -410,9 +427,26 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                         } else {
                                             FILE_XML.replace("/dav/report", "report")
                                         };
+                                        let extra = if mode == CHILD_WITH_FOLDER {
+                                            DIR_XML.replace(">sub/", ">inner%20%26%20notes/")
+                                        } else {
+                                            String::new()
+                                        };
+                                        format!("{root}{file}{extra}</D:multistatus>")
+                                    }
+                                    NESTED_LIST | NESTED_LIST_OUTSIDE => {
+                                        let root = ROOT_XML.strip_suffix("</D:multistatus>")
+                                            .unwrap()
+                                            .replace("/dav/", NESTED_PREFIX_XML);
+                                        let path = if mode == NESTED_LIST {
+                                            "report"
+                                        } else {
+                                            "/dav/sub/other/report"
+                                        };
+                                        let file = FILE_XML.replace("/dav/report", path);
                                         format!("{root}{file}</D:multistatus>")
                                     }
-                                    FILE_STAT | FILE_STAT_OTHER | CHILD_STAT | CHILD_STAT_OTHER => {
+                                    FILE_STAT | FILE_STAT_OTHER | CHILD_STAT | CHILD_STAT_OTHER | NESTED_STAT | NESTED_STAT_OTHER => {
                                         let file = FILE_XML.replace(
                                             "</D:prop>",
                                             "<D:getlastmodified>2026-12-02T17:23:45-05:00</D:getlastmodified></D:prop>",
@@ -421,13 +455,16 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                             FILE_STAT_OTHER => file.replace("/dav/report", "/dav/sub/report"),
                                             CHILD_STAT => file.replace("/dav/report", "/dav/sub%20%26%20docs/report"),
                                             CHILD_STAT_OTHER => file.replace("/dav/report", "/dav/other/report"),
+                                            NESTED_STAT => file.replace("/dav/", NESTED_PREFIX_XML),
+                                            NESTED_STAT_OTHER => file.replace("/dav/report", "/dav/sub/report"),
                                             _ => file,
                                         };
                                         format!(r#"<D:multistatus xmlns:D="DAV:">{file}</D:multistatus>"#)
                                     }
-                                    DOWNLOAD_ROOT..=DOWNLOAD_TAG_CONFLICT => {
+                                    DOWNLOAD_ROOT..=DOWNLOAD_TAG_CONFLICT | NESTED_DOWNLOAD => {
                                         let file = match mode {
                                             DOWNLOAD_CHILD => FILE_XML.replace("/dav/report", "/dav/sub%20%26%20docs/report"),
+                                            NESTED_DOWNLOAD => FILE_XML.replace("/dav/", NESTED_PREFIX_XML),
                                             DOWNLOAD_LARGE_STAT => FILE_XML.replace(">19<", ">1048577<"),
                                             DOWNLOAD_LARGE_BODY => FILE_XML.replace("<D:getcontentlength>19</D:getcontentlength>", ""),
                                             DOWNLOAD_WRONG_FILE => FILE_XML.replace("/dav/report", "/dav/other/report"),
@@ -439,7 +476,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                         };
                                         format!(r#"<D:multistatus xmlns:D="DAV:">{file}</D:multistatus>"#)
                                     }
-                                    RANGE_ROOT..=RANGE_RESIZED => {
+                                    RANGE_ROOT..=RANGE_RESIZED | NESTED_RANGE => {
                                         let size = if mode == RANGE_NO_SIZE {
                                             ""
                                         } else if mode == RANGE_RESIZED {
@@ -455,10 +492,10 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                         let file = FILE_XML
                                             .replace("<D:getcontentlength>19</D:getcontentlength>", size)
                                             .replace("</D:prop>", &format!("<D:getetag>{tag}</D:getetag></D:prop>"));
-                                        let file = if mode == RANGE_CHILD {
-                                            file.replace("/dav/report", "/dav/sub%20%26%20docs/report")
-                                        } else {
-                                            file
+                                        let file = match mode {
+                                            RANGE_CHILD => file.replace("/dav/report", "/dav/sub%20%26%20docs/report"),
+                                            NESTED_RANGE => file.replace("/dav/", NESTED_PREFIX_XML),
+                                            _ => file,
                                         };
                                         format!(r#"<D:multistatus xmlns:D="DAV:">{file}</D:multistatus>"#)
                                     }
@@ -725,6 +762,9 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
         r#"{"name":"sub#x"}"#,
         r#"{"name":"sub:other"}"#,
         r#"{"name":"su\u0000b"}"#,
+        r#"{"name":"inner","parent":".."}"#,
+        r#"{"name":"inner","parent":"sub%2Fother"}"#,
+        r#"{"name":"inner","parent":"sub","grandparent":"too-deep"}"#,
         r#"{"name":"sub","url":"https://other.example.test/"}"#,
     ] {
         assert_eq!(child(CHILD, body).await?.0, StatusCode::BAD_REQUEST);
@@ -753,27 +793,53 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
         assert_eq!(traffic.try_recv()?, (rejected, true));
     }
 
-    mode.store(CHILD_HOLD, Ordering::Relaxed);
-    let child_inflight = async {
-        let (status, _, _) = child(CHILD, chosen).await?;
-        anyhow::ensure!(
-            status == StatusCode::FORBIDDEN,
-            "in-flight child listing was not canceled"
-        );
-        Ok::<_, anyhow::Error>(())
-    };
-    let restrict_after_child = async {
-        assert_eq!(
-            timeout(DEADLINE, traffic.recv()).await?,
-            Some((CHILD_HOLD, true))
-        );
-        set_restricted(true).await
-    };
-    tokio::try_join!(child_inflight, restrict_after_child)?;
-    assert!(traffic.try_recv().is_err());
+    mode.store(CHILD_WITH_FOLDER, Ordering::Relaxed);
+    let (status, _, body) = child(CHILD, chosen).await?;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?["entries"][1],
+        json!({"name":"inner & notes","isDir":true,"size":null})
+    );
+    assert_eq!(traffic.try_recv()?, (CHILD_WITH_FOLDER, true));
+
+    const NESTED: &str = r#"{"name":"inner & notes","parent":"sub"}"#;
+    mode.store(NESTED_LIST, Ordering::Relaxed);
+    let (status, _, body) = child(CHILD, NESTED).await?;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"kind":"webdav","readOnly":true,"entries":[
+            {"name":"report & notes.txt","isDir":false,"size":19}
+        ]})
+    );
+    assert_eq!(traffic.try_recv()?, (NESTED_LIST, true));
+    mode.store(NESTED_LIST_OUTSIDE, Ordering::Relaxed);
+    assert_eq!(child(CHILD, NESTED).await?.0, StatusCode::BAD_GATEWAY);
+    assert_eq!(traffic.try_recv()?, (NESTED_LIST_OUTSIDE, true));
+
+    for (collection, hold) in [(chosen, CHILD_HOLD), (NESTED, NESTED_LIST_HOLD)] {
+        set_restricted(false).await?;
+        mode.store(hold, Ordering::Relaxed);
+        let child_inflight = async {
+            let (status, _, _) = child(CHILD, collection).await?;
+            anyhow::ensure!(
+                status == StatusCode::FORBIDDEN,
+                "in-flight child listing was not canceled"
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        let restrict_after_child = async {
+            assert_eq!(timeout(DEADLINE, traffic.recv()).await?, Some((hold, true)));
+            set_restricted(true).await
+        };
+        tokio::try_join!(child_inflight, restrict_after_child)?;
+        assert!(traffic.try_recv().is_err());
+    }
 
     const FILE: &str = r#"{"name":"report & notes.txt"}"#;
     const CHILD_FILE: &str = r#"{"name":"report & notes.txt","parent":"sub & docs"}"#;
+    const NESTED_FILE: &str =
+        r#"{"name":"report & notes.txt","parent":"inner & notes","grandparent":"sub"}"#;
     assert_eq!(child(STAT, CHILD_FILE).await?.0, StatusCode::FORBIDDEN);
     set_restricted(false).await?;
     for (auth, expected) in [
@@ -798,6 +864,10 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
         r#"{"name":"report.txt","parent":"sub%2Fother"}"#,
         r#"{"name":"report.txt","parent":"sub\\other"}"#,
         r#"{"name":"report.txt","parent":0}"#,
+        r#"{"name":"report.txt","grandparent":"sub"}"#,
+        r#"{"name":"report.txt","parent":"inner","grandparent":"sub/other"}"#,
+        r#"{"name":"report.txt","parent":"..","grandparent":"sub"}"#,
+        r#"{"name":"report.txt","parent":"inner","grandparent":"sub","greatGrandparent":"too-deep"}"#,
     ] {
         assert_eq!(child(STAT, body).await?.0, StatusCode::BAD_REQUEST);
     }
@@ -808,6 +878,12 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
     for (file, success, wrong_file, hold) in [
         (FILE, FILE_STAT, FILE_STAT_OTHER, FILE_STAT_HOLD),
         (CHILD_FILE, CHILD_STAT, CHILD_STAT_OTHER, CHILD_STAT_HOLD),
+        (
+            NESTED_FILE,
+            NESTED_STAT,
+            NESTED_STAT_OTHER,
+            NESTED_STAT_HOLD,
+        ),
     ] {
         set_restricted(false).await?;
         mode.store(success, Ordering::Relaxed);
@@ -891,6 +967,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
     for (file, success) in [
         (FILE, DOWNLOAD_ROOT),
         (CHILD_FILE, DOWNLOAD_CHILD),
+        (NESTED_FILE, NESTED_DOWNLOAD),
         (FILE, DOWNLOAD_TAG),
         (FILE, DOWNLOAD_TAG_WEAK),
     ] {
@@ -911,7 +988,11 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
         assert!(traffic.try_recv().is_err());
     }
 
-    for (file, success) in [(CHILD_FILE, DOWNLOAD_CHILD), (FILE, DOWNLOAD_TAG)] {
+    for (file, success) in [
+        (CHILD_FILE, DOWNLOAD_CHILD),
+        (NESTED_FILE, NESTED_DOWNLOAD),
+        (FILE, DOWNLOAD_TAG),
+    ] {
         mode.store(success, Ordering::Relaxed);
         let (status, headers, body) = child(SHA256, file).await?;
         assert_eq!(status, StatusCode::OK, "{body:?}");
@@ -1011,6 +1092,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
     const ROOT_RANGE: &str = r#"{"name":"report & notes.txt","offset":1048578,"length":4}"#;
     const CHILD_RANGE: &str =
         r#"{"name":"report & notes.txt","parent":"sub & docs","offset":1048578,"length":4}"#;
+    const NESTED_FILE_RANGE: &str = r#"{"name":"report & notes.txt","parent":"inner & notes","grandparent":"sub","offset":1048578,"length":4}"#;
     assert_eq!(child(RANGE, ROOT_RANGE).await?.0, StatusCode::FORBIDDEN);
     set_restricted(false).await?;
     for (auth, expected) in [
@@ -1029,6 +1111,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
         r#"{"name":"report.txt","offset":0,"length":0}"#,
         r#"{"name":"report.txt","offset":18446744073709551615,"length":1}"#,
         r#"{"name":"report.txt","parent":"sub/other","offset":0,"length":4}"#,
+        r#"{"name":"report.txt","grandparent":"sub","offset":0,"length":4}"#,
         r#"{"name":"report.txt","offset":0,"length":4,"url":"https://other.example.test/"}"#,
         r#"{"name":"report & notes.txt","offset":0,"length":4,"expectedRevision":"bad"}"#,
         r#"{"name":"report & notes.txt","offset":0,"length":4,"expectedRevision":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#,
@@ -1065,7 +1148,11 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
     assert!(traffic.try_recv().is_err());
 
     let mut root_revision = None;
-    for (file, success) in [(ROOT_RANGE, RANGE_ROOT), (CHILD_RANGE, RANGE_CHILD)] {
+    for (file, success) in [
+        (ROOT_RANGE, RANGE_ROOT),
+        (CHILD_RANGE, RANGE_CHILD),
+        (NESTED_FILE_RANGE, NESTED_RANGE),
+    ] {
         mode.store(success, Ordering::Relaxed);
         let (status, headers, body) = child(RANGE, file).await?;
         assert_eq!(status, StatusCode::OK, "{body:?}");
@@ -1126,10 +1213,12 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
 
     let root_with_revision = revision_body(ROOT_RANGE)?;
     let child_with_revision = revision_body(CHILD_RANGE)?;
+    let nested_with_revision = revision_body(NESTED_FILE_RANGE)?;
     for (request_body, changed) in [
         (&root_with_revision, RANGE_CHANGED_REVISION),
         (&root_with_revision, RANGE_RESIZED),
         (&child_with_revision, RANGE_CHILD),
+        (&nested_with_revision, NESTED_RANGE),
     ] {
         mode.store(changed, Ordering::Relaxed);
         let (status, headers, body) = child(RANGE, request_body).await?;
