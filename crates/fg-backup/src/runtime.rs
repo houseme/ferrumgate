@@ -919,7 +919,7 @@ impl BackupManager {
         expected_bytes: Option<u64>,
         expected_revision: Option<String>,
     ) -> std::result::Result<ArchiveVerificationReceipt, ManagerError> {
-        let (matches, bytes) = self
+        let (matches, bytes, archive_revision) = self
             .downloads
             .verify_archive(
                 name,
@@ -932,6 +932,7 @@ impl BackupManager {
         Ok(ArchiveVerificationReceipt {
             matches,
             bytes,
+            archive_revision,
             checked_at: (self.clock)()
                 .to_offset(time::UtcOffset::UTC)
                 .format(&Rfc3339)

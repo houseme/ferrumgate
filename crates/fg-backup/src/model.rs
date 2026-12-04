@@ -198,6 +198,9 @@ pub struct ArchiveVerificationReceipt {
     pub matches: bool,
     /// Number of bytes hashed from the descriptor that passed the final metadata check.
     pub bytes: u64,
+    /// Opaque metadata revision of the descriptor whose bytes were hashed.
+    #[schemars(length(min = 64, max = 64), regex(pattern = "^[0-9a-f]{64}$"))]
+    pub archive_revision: String,
     /// UTC timestamp recorded at completion of this comparison.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checked_at: Option<String>,

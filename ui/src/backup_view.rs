@@ -592,13 +592,19 @@ struct VerificationRequest {
 struct VerificationResult {
     matches: bool,
     bytes: Option<u64>,
+    archive_revision: Option<String>,
     #[serde(default, deserialize_with = "api::read_utc_timestamp")]
     checked_at: Option<String>,
 }
 
 impl VerificationResult {
-    fn validate_size(self, expected: u64) -> Result<Self, Error> {
-        if self.bytes.is_some_and(|bytes| bytes != expected) {
+    fn validate(self, expected_bytes: u64, expected_revision: Option<&str>) -> Result<Self, Error> {
+        if self.bytes.is_some_and(|bytes| bytes != expected_bytes)
+            || self.archive_revision.as_deref().is_some_and(|revision| {
+                !valid_archive_revision(revision)
+                    || expected_revision.is_some_and(|expected| expected != revision)
+            })
+        {
             return Err(Error::BadResponse);
         }
         Ok(self)
@@ -668,6 +674,13 @@ fn local_download_link(href: String, name: &str) -> impl IntoView + use<> {
 
 fn valid_sha256(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn valid_archive_revision(revision: &str) -> bool {
+    revision.len() == 64
+        && revision
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn safe_configuration_name(name: &str) -> bool {
@@ -1290,11 +1303,7 @@ fn archive_table(
                     }
                 })
             }).flatten();
-            let valid_revision = entry.archive_revision.as_ref().is_none_or(|revision| {
-                revision.len() == 64 && revision
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            });
+            let valid_revision = entry.archive_revision.as_deref().is_none_or(valid_archive_revision);
             let verify_action = (administrator && valid_revision).then(|| {
                 verification_path(&entry.name).map(|path| {
                     let archive = ArchiveToVerify {
@@ -1516,6 +1525,7 @@ fn VerificationPanel(
     let result = RwSignal::new(None::<Result<VerificationResult, &'static str>>);
     let needs_refresh = RwSignal::new(false);
     let active = StoredValue::new_local(None::<AbortController>);
+    let selected_version = archive.revision.is_some();
     digest.on_load(|input| {
         let _ = input.focus();
     });
@@ -1550,20 +1560,19 @@ fn VerificationPanel(
             result.set(None);
         });
         let path = archive.path.clone();
-        let expected_bytes = archive.size;
-        let expected_revision = archive.revision.clone();
+        let request = VerificationRequest {
+            sha256,
+            expected_bytes: archive.size,
+            expected_revision: archive.revision.clone(),
+        };
         spawn_local(async move {
-            let response = api::post_with_signal::<VerificationResult>(
-                &path,
-                &VerificationRequest {
-                    sha256,
-                    expected_bytes,
-                    expected_revision,
-                },
-                signal.clone(),
-            )
-            .await
-            .and_then(|receipt| receipt.validate_size(expected_bytes));
+            let response =
+                api::post_with_signal::<VerificationResult>(&path, &request, signal.clone())
+                    .await
+                    .and_then(|receipt| {
+                        receipt
+                            .validate(request.expected_bytes, request.expected_revision.as_deref())
+                    });
             if signal.aborted() || active.try_update_value(Option::take).flatten().is_none() {
                 return;
             }
@@ -1610,6 +1619,11 @@ fn VerificationPanel(
                         <p class="help" role="status">
                             {if receipt.matches { "SHA-256 匹配。" } else { "SHA-256 不匹配。" }}
                             {receipt.bytes.map(|bytes| format!(" 本次核验读取 {bytes} 字节。"))}
+                            {match (selected_version, receipt.archive_revision.is_some()) {
+                                (true, true) => Some(" 回执版本与所选归档一致。"),
+                                (_, false) => Some(" 回执版本信息不可用。"),
+                                (false, true) => None,
+                            }}
                             {receipt.checked_at.map(|time| {
                                 let datetime = time.clone();
                                 view! { " 核验完成时间（UTC） " <time datetime=datetime>{time}</time> }
@@ -2845,7 +2859,7 @@ mod tests {
         assert!(legacy.matches);
         assert_eq!(legacy.bytes, None);
         assert_eq!(legacy.checked_at, None);
-        assert!(legacy.validate_size(12).is_ok());
+        assert!(legacy.validate(12, Some(&"a".repeat(64))).is_ok());
 
         let complete: VerificationResult = serde_json::from_str(
             r#"{"matches":false,"bytes":0,"checkedAt":"2026-12-03T04:05:06Z"}"#,
@@ -2854,11 +2868,31 @@ mod tests {
         assert!(!complete.matches);
         assert_eq!(complete.bytes, Some(0));
         assert_eq!(complete.checked_at.as_deref(), Some("2026-12-03T04:05:06Z"));
-        assert!(complete.clone().validate_size(0).is_ok());
+        assert!(complete.clone().validate(0, None).is_ok());
         assert!(matches!(
-            complete.validate_size(12),
+            complete.validate(12, None),
             Err(Error::BadResponse)
         ));
+
+        let revision = "b".repeat(64);
+        let versioned = |archive_revision| {
+            serde_json::from_value::<VerificationResult>(serde_json::json!({
+                "matches": true, "bytes": 12, "archiveRevision": archive_revision,
+            }))
+            .unwrap()
+        };
+        assert!(
+            versioned(revision.clone())
+                .validate(12, Some(&revision))
+                .is_ok()
+        );
+        assert!(versioned(revision.clone()).validate(12, None).is_ok());
+        for invalid in ["a".repeat(64), "B".repeat(64), "b".repeat(63)] {
+            assert!(matches!(
+                versioned(invalid).validate(12, Some(&revision)),
+                Err(Error::BadResponse)
+            ));
+        }
 
         assert_eq!(
             serde_json::to_value(VerificationRequest {

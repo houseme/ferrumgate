@@ -113,7 +113,7 @@ impl LocalDownloads {
         expected_bytes: Option<u64>,
         expected_revision: Option<String>,
         cancel: &CancellationToken,
-    ) -> Result<(bool, u64), ManagerError> {
+    ) -> Result<(bool, u64, String), ManagerError> {
         if parse_backup_timestamp(&name).is_none() {
             return Err(ManagerError::BadRequest("invalid backup filename".into()));
         }
@@ -127,8 +127,8 @@ impl LocalDownloads {
                 return Err(verification_canceled());
             }
             let (mut file, before) = open_download_archive(&config_dir, &name, expected_bytes)?;
-            if expected_revision.is_some_and(|revision| revision != before.archive_revision(&name))
-            {
+            let archive_revision = before.archive_revision(&name);
+            if expected_revision.is_some_and(|revision| revision != archive_revision) {
                 return Err(ManagerError::ArchiveRevisionChanged);
             }
             let mut hash = Sha256::new();
@@ -156,7 +156,7 @@ impl LocalDownloads {
                 return Err(verification_canceled());
             }
             let actual: [u8; 32] = hash.finalize().into();
-            Ok((actual == expected, before.size))
+            Ok((actual == expected, before.size, archive_revision))
         });
         tokio::time::timeout(Duration::from_secs(30), worker)
             .await
@@ -944,7 +944,7 @@ mod tests {
                     &cancel
                 )
                 .await?,
-            (true, 5)
+            (true, 5, revision.clone())
         );
 
         // Keep the original inode allocated so the replacement cannot reuse it.
@@ -953,15 +953,24 @@ mod tests {
         File::open(&path)?.set_modified(modified)?;
         assert!(matches!(
             downloads
-                .verify_archive(NAME.into(), expected, Some(5), Some(revision), &cancel)
+                .verify_archive(
+                    NAME.into(),
+                    expected,
+                    Some(5),
+                    Some(revision.clone()),
+                    &cancel
+                )
                 .await,
             Err(ManagerError::ArchiveRevisionChanged)
         ));
+        let (matches, bytes, checked_revision) = downloads
+            .verify_archive(NAME.into(), expected, Some(5), None, &cancel)
+            .await?;
+        assert_eq!((matches, bytes), (false, 5));
+        assert_ne!(checked_revision, revision);
         assert_eq!(
-            downloads
-                .verify_archive(NAME.into(), expected, Some(5), None, &cancel)
-                .await?,
-            (false, 5)
+            downloads.local_metadata()?[0].archive_revision.as_deref(),
+            Some(checked_revision.as_str())
         );
         Ok(())
     }

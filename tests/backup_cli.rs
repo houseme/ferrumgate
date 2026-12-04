@@ -392,9 +392,10 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         let expected_digest = json!({"sha256": digest.to_ascii_uppercase()});
         let check_receipt = |body: &[u8], matches: bool| -> Result<()> {
             let receipt: Value = serde_json::from_slice(body)?;
-            assert_eq!(receipt.as_object().context("verification receipt")?.len(), 3);
+            assert_eq!(receipt.as_object().context("verification receipt")?.len(), 4);
             assert_eq!(receipt["matches"], matches);
             assert_eq!(receipt["bytes"], bytes.len());
+            assert_eq!(receipt["archiveRevision"], revision);
             let checked_at = OffsetDateTime::parse(
                 receipt["checkedAt"].as_str().context("verification timestamp")?,
                 &time::format_description::well_known::Rfc3339,
