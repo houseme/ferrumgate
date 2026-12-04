@@ -436,9 +436,111 @@ async fn guarded_routing_recovers_a_partial_bind_and_confirms_a_live_generation(
     drop((held, peer));
     let version = store.versions("protoroute")?.remove(0).id;
     assert_eq!(store.read_version("protoroute", &version)?, previous);
+
+    let get_revision = || async {
+        let (status, headers, _) =
+            exchange(admin, request(Method::GET, RULE_ROUTES, &Value::Null)?).await?;
+        assert_eq!(status, StatusCode::OK);
+        headers
+            .get("x-ferrumgate-config-revision")
+            .cloned()
+            .context("saved routing revision")
+    };
+    let remove = |port, expected: Option<&header::HeaderValue>| {
+        let path = format!("{APPEND}/{port}");
+        let mut request = request(Method::DELETE, &path, &Value::Null)?;
+        request
+            .headers_mut()
+            .insert("x-gately-confirm", "1".parse()?);
+        if let Some(expected) = expected {
+            request
+                .headers_mut()
+                .insert(header::IF_MATCH, expected.clone());
+        }
+        Ok::<_, anyhow::Error>(request)
+    };
+    let revision = get_revision().await?;
+    assert_eq!(
+        exchange(admin, remove(live.port(), None)?).await?.0,
+        StatusCode::PRECONDITION_REQUIRED
+    );
+    assert_eq!(
+        exchange(admin, remove(first.port(), Some(&revision))?)
+            .await?
+            .0,
+        StatusCode::CONFLICT
+    );
+
+    let appended = store.load_raw("protoroute")?.context("live append bytes")?;
+    let mut changed: Value = serde_json::from_slice(&appended)?;
+    changed["rules"][0]["remark"] = json!("staged during removal");
+    let changed = serde_json::to_vec(&changed)?;
+    store.write_raw("protoroute", &changed)?;
+    assert_eq!(
+        exchange(admin, remove(live.port(), Some(&revision))?)
+            .await?
+            .0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(
+        exchange(admin, remove(live.port(), Some(&get_revision().await?))?)
+            .await?
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(store.load_raw("protoroute")?, Some(changed));
+    store.write_raw("protoroute", &appended)?;
+
+    let mut held_live = TcpStream::connect(live).await?;
+    held_live.write_all(REQUEST).await?;
+    let (mut live_peer, _) = timeout(DEADLINE, backend.accept()).await??;
+    timeout(DEADLINE, live_peer.read_exact(&mut request_bytes)).await??;
+    assert_eq!(&request_bytes, REQUEST);
+    let (status, headers, result) = exchange(admin, remove(live.port(), Some(&revision))?).await?;
+    assert_eq!((status, result), (StatusCode::OK, json!({"ok":true})));
+    assert_eq!(headers["x-ferrumgate-activation"], "live");
+    assert!(TcpStream::connect(live).await.is_err());
+    let removed: Value =
+        serde_json::from_slice(&store.load_raw("protoroute")?.context("removal bytes")?)?;
+    let ports = fg_protoroute::validate::parse_listen_ports(
+        removed["rules"][0]["listenPorts"]
+            .as_str()
+            .context("remaining ports")?,
+    )
+    .map_err(anyhow::Error::msg)?;
+    assert!(
+        ports
+            .iter()
+            .all(|&(first, last)| !(first..=last).contains(&live.port()))
+    );
+    held_live.write_all(ECHO).await?;
+    timeout(DEADLINE, live_peer.read_exact(&mut echo)).await??;
+    assert_eq!(&echo, ECHO);
+    live_peer.write_all(ECHO).await?;
+    timeout(DEADLINE, held_live.read_exact(&mut echo)).await??;
+    assert_eq!(&echo, ECHO);
+    drop((held_live, live_peer));
+    for address in [first, second, extra] {
+        check_relay(address).await?;
+    }
+    let (status, headers, findings) = exchange(admin, preview_body(&live_body)?).await?;
+    assert_eq!((status, findings), (StatusCode::OK, json!([])));
+    let receipt = headers.get(RECEIPT).context("re-append receipt")?;
+    assert_eq!(
+        exchange(admin, append(&live_body, receipt)?).await?.0,
+        StatusCode::OK
+    );
+
     assert_eq!(exchange(admin, restart()?).await?.0, StatusCode::OK);
     assert!(!management_ready(&mut logs).await?);
     check_relay(live).await?;
+    let revision = get_revision().await?;
+    assert_eq!(
+        exchange(admin, remove(live.port(), Some(&revision))?)
+            .await?
+            .0,
+        StatusCode::CONFLICT
+    );
 
     child.kill().await?;
     let output = Command::new(env!("CARGO_BIN_EXE_fgate"))

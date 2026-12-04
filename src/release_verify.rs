@@ -300,7 +300,7 @@ impl BinaryCandidate {
         let file = File::from(openat(
             &directory,
             "candidate",
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         )?);
         Ok(Self {
@@ -360,6 +360,47 @@ impl BinaryCandidate {
         })?;
         Ok(())
     }
+}
+
+#[cfg(all(
+    feature = "mod-filebrowser",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub(super) fn prepare_local_executable(
+    source: &Path,
+    destination: &Path,
+    sha256: &str,
+    max_bytes: u64,
+) -> Result<(String, u64)> {
+    let mut candidate = BinaryCandidate::new(destination)?;
+    let destination = candidate
+        .destination
+        .to_str()
+        .context("prepared binary path must be UTF-8")?
+        .to_owned();
+    ensure!(
+        destination.trim_end() == destination,
+        "prepared binary path must not end in whitespace"
+    );
+    let size = read_regular(source, |file, metadata| {
+        let size = metadata.len();
+        ensure!(
+            (1..=max_bytes).contains(&size),
+            "local executable must be nonempty and at most {max_bytes} bytes"
+        );
+        ensure!(
+            io::copy(&mut file.take(size + 1), &mut candidate.file)? == size,
+            "local executable length changed while reading"
+        );
+        candidate.file.rewind()?;
+        ensure!(
+            fg_release_sig::sha256_reader(&mut candidate.file)? == sha256,
+            "local executable SHA-256 mismatch"
+        );
+        Ok(size)
+    })?;
+    candidate.publish(size)?;
+    Ok((destination, size))
 }
 
 fn verify_digest(file: &mut File, size: u64, entry: &ChecksumEntry) -> Result<()> {

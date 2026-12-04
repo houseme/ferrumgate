@@ -248,6 +248,15 @@ impl DockerClient {
         path: &str,
         max_bytes: usize,
     ) -> Result<T, DockerError> {
+        let bytes = self.inventory_bytes(path, max_bytes).await?;
+        serde_json::from_slice(&bytes).map_err(|error| DockerError::Protocol(error.to_string()))
+    }
+
+    pub(crate) async fn inventory_bytes(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Bytes, DockerError> {
         self.inventory_request(Method::GET, path, move |response| async move {
             if !response.status().is_success() {
                 return Err(DockerError::Api {
@@ -255,12 +264,11 @@ impl DockerClient {
                     message: String::new(),
                 });
             }
-            let bytes = Limited::new(response.into_body(), max_bytes)
+            Limited::new(response.into_body(), max_bytes)
                 .collect()
                 .await
-                .map_err(|error| DockerError::Protocol(error.to_string()))?
-                .to_bytes();
-            serde_json::from_slice(&bytes).map_err(|error| DockerError::Protocol(error.to_string()))
+                .map(|collected| collected.to_bytes())
+                .map_err(|error| DockerError::Protocol(error.to_string()))
         })
         .await
     }

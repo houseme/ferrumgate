@@ -27,6 +27,8 @@
 //! | POST | `/api/cron/tasks/{key}/run` | — | run `RecordView`, or `{"ok":true,"skipped":true}` when the previous run is still going, or `500 {"error":…}` on failure |
 //! | GET | `/api/cron/tasks/{key}/http-execution` | — | `{"execution":null}` or metadata for the active HTTP execution |
 //! | POST | `/api/cron/tasks/{key}/http-execution/cancel` | `{"id":"…"}` | `{"cancelled":true}` when accepted, or `409` if the execution ended or changed |
+//! | GET | `/api/cron/tasks/{key}/command-execution` | — | `{"execution":null}` or metadata for the active Unix command execution |
+//! | POST | `/api/cron/tasks/{key}/command-execution/cancel` | `{"id":"…"}` | `{"cancelled":true}` when accepted, or `409` if the execution ended or changed |
 //! | POST | `/api/cron/parse` | `{"spec":"…","after"?:"…","count"?:1..=5,"timeZone"?:"…"}` | `{"ok":true,"description":"…"}` plus `nextRun` (UTC RFC 3339 or null) when `after` is supplied, and `nextRuns` with up to `count` timestamps when both are supplied. An explicit IANA `timeZone` applies only to this preview and requires `after`. |
 //!
 //! The task list includes the existing `history` field with execution output.
@@ -70,7 +72,7 @@ use tokio::sync::RwLock;
 use crate::{
     history::{HistoryOutcome, RunRecord, RunSummary},
     model::{FileConfig, Task, TaskKind, limits},
-    runtime::{HttpExecution, RunNow, Scheduler, embedded_time_zone},
+    runtime::{Execution, RunNow, Scheduler, embedded_time_zone},
     schedule,
     validate::{normalize, validate, validate_spec},
 };
@@ -81,7 +83,7 @@ pub type PersistFn = Arc<dyn Fn(&FileConfig, &FileConfig) -> anyhow::Result<bool
 
 const SPEC_BODY_MAX_BYTES: u64 = 4096;
 const HTTP_TIMEOUT_BODY_MAX_BYTES: u64 = 1024;
-const HTTP_CANCEL_BODY_MAX_BYTES: u64 = 1024;
+const CANCEL_BODY_MAX_BYTES: u64 = 1024;
 const PREVIEW_MAX_OCCURRENCES: u8 = 5;
 
 /// Shared state behind the cron management routes.
@@ -117,7 +119,7 @@ pub struct RecordView {
     pub success: bool,
     pub manual: bool,
     pub skipped: bool,
-    /// Present when an operator cancelled the HTTP execution.
+    /// Present when an operator cancelled the execution.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cancelled: bool,
     pub output: String,
@@ -303,6 +305,7 @@ pub fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
     let set_schedule = state.clone();
     let (http_timeout, set_http_timeout) = (state.clone(), state.clone());
     let (http_execution, cancel_http_execution) = (state.clone(), state.clone());
+    let (command_execution, cancel_command_execution) = (state.clone(), state.clone());
     let (run, order) = (state.clone(), state.clone());
     let (batch_enable, group) = (state.clone(), state.clone());
     let scheduler = state.scheduler.clone();
@@ -402,19 +405,40 @@ pub fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
             Method::GET,
             "/api/cron/tasks/{key}/http-execution",
             "Read the admitted HTTP execution of one scheduled task",
-            RouteModels::default().response::<HttpExecutionView>(),
-            move |path| tasks_http_execution(http_execution, path),
+            RouteModels::default().response::<ExecutionView>(),
+            move |path| tasks_execution(http_execution, path, TaskKind::Http),
         )
         .modeled_upload_route(
             Method::POST,
             "/api/cron/tasks/{key}/http-execution/cancel",
             "Request cancellation of only the observed HTTP execution",
-            HTTP_CANCEL_BODY_MAX_BYTES,
+            CANCEL_BODY_MAX_BYTES,
             RouteModels::default()
-                .request::<CancelHttpExecution>()
-                .response::<HttpCancellationReceipt>()
+                .request::<CancelExecution>()
+                .response::<CancellationReceipt>()
                 .error_response(StatusCode::CONFLICT, "The observed HTTP execution ended or changed"),
-            move |path, body: Bytes| tasks_cancel_http_execution(cancel_http_execution, path, body),
+            move |path, body: Bytes| tasks_cancel_execution(cancel_http_execution, path, TaskKind::Http, body),
+        )
+        .modeled_route(
+            Method::GET,
+            "/api/cron/tasks/{key}/command-execution",
+            "Read the admitted Unix command execution of one scheduled task",
+            RouteModels::default()
+                .response::<ExecutionView>()
+                .error_response(StatusCode::NOT_IMPLEMENTED, "Command cancellation requires Unix process groups"),
+            move |path| tasks_execution(command_execution, path, TaskKind::Command),
+        )
+        .modeled_upload_route(
+            Method::POST,
+            "/api/cron/tasks/{key}/command-execution/cancel",
+            "Request cancellation of only the observed Unix command execution",
+            CANCEL_BODY_MAX_BYTES,
+            RouteModels::default()
+                .request::<CancelExecution>()
+                .response::<CancellationReceipt>()
+                .error_response(StatusCode::CONFLICT, "The observed command execution ended or changed")
+                .error_response(StatusCode::NOT_IMPLEMENTED, "Command cancellation requires Unix process groups"),
+            move |path, body: Bytes| tasks_cancel_execution(cancel_command_execution, path, TaskKind::Command, body),
         )
         .route(
             Method::POST,
@@ -1008,27 +1032,28 @@ fn http_timeout_requires_http_task() -> Failure {
 }
 
 #[derive(serde::Serialize, JsonSchema)]
-struct HttpExecutionView {
-    execution: Option<HttpExecution>,
+struct ExecutionView {
+    execution: Option<Execution>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct CancelHttpExecution {
-    /// ID read from the active HTTP execution endpoint.
+struct CancelExecution {
+    /// ID read from the corresponding active execution endpoint.
     #[schemars(length(min = 32, max = 32), regex(pattern = "^[0-9a-f]{32}$"))]
     id: String,
 }
 
 #[derive(serde::Serialize, JsonSchema)]
-struct HttpCancellationReceipt {
+struct CancellationReceipt {
     /// The cancellation request was accepted by the still-active execution.
     cancelled: bool,
 }
 
-async fn tasks_http_execution(
+async fn tasks_execution(
     state: Arc<RoutesState>,
     path: Result<Path<String>, PathRejection>,
+    kind: TaskKind,
 ) -> Response {
     let key = match item_key(path) {
         Ok(key) => key,
@@ -1038,22 +1063,26 @@ async fn tasks_http_execution(
     if !config.tasks.iter().any(|task| task.key == key) {
         return missing_item().into();
     }
-    Json(HttpExecutionView {
-        execution: state.scheduler.http_execution(&key),
+    if !cfg!(unix) && kind == TaskKind::Command {
+        return command_cancellation_unavailable().into();
+    }
+    Json(ExecutionView {
+        execution: state.scheduler.execution(&key, kind),
     })
     .into_response()
 }
 
-async fn tasks_cancel_http_execution(
+async fn tasks_cancel_execution(
     state: Arc<RoutesState>,
     path: Result<Path<String>, PathRejection>,
+    kind: TaskKind,
     body: Bytes,
 ) -> Response {
     let key = match item_key(path) {
         Ok(key) => key,
         Err(failure) => return failure.into(),
     };
-    let Ok(CancelHttpExecution { id }) = serde_json::from_slice(&body) else {
+    let Ok(CancelExecution { id }) = serde_json::from_slice(&body) else {
         return decode_error();
     };
     if id.len() != 32
@@ -1067,14 +1096,28 @@ async fn tasks_cancel_http_execution(
     if !config.tasks.iter().any(|task| task.key == key) {
         return missing_item().into();
     }
-    if !state.scheduler.cancel_http_execution(&key, &id) {
+    if !cfg!(unix) && kind == TaskKind::Command {
+        return command_cancellation_unavailable().into();
+    }
+    if !state.scheduler.cancel_execution(&key, kind, &id) {
         return Failure::Api(
             StatusCode::CONFLICT,
-            "the observed HTTP execution ended or changed".into(),
+            match kind {
+                TaskKind::Http => "the observed HTTP execution ended or changed",
+                TaskKind::Command => "the observed command execution ended or changed",
+            }
+            .into(),
         )
         .into();
     }
-    Json(HttpCancellationReceipt { cancelled: true }).into_response()
+    Json(CancellationReceipt { cancelled: true }).into_response()
+}
+
+fn command_cancellation_unavailable() -> Failure {
+    Failure::Api(
+        StatusCode::NOT_IMPLEMENTED,
+        "command cancellation requires Unix process groups".into(),
+    )
 }
 
 async fn tasks_run(state: Arc<RoutesState>, path: Result<Path<String>, PathRejection>) -> Response {

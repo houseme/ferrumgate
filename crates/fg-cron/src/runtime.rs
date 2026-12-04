@@ -114,9 +114,9 @@ fn log_run(kind: TaskKind, record: &RunRecord) {
     }
 }
 
-/// Public metadata of one admitted HTTP execution.
+/// Public metadata of one admitted execution.
 #[derive(Clone, Debug, serde::Serialize, schemars::JsonSchema)]
-pub(crate) struct HttpExecution {
+pub(crate) struct Execution {
     /// Exact execution identity. A later run of this task gets a different ID.
     id: String,
     /// The start of the execution in UTC RFC 3339.
@@ -128,7 +128,8 @@ pub(crate) struct HttpExecution {
 
 struct RunControl {
     token: CancellationToken,
-    http: Option<HttpExecution>,
+    kind: TaskKind,
+    execution: Option<Execution>,
     cancelled: AtomicBool,
 }
 
@@ -174,7 +175,11 @@ impl RunningGuard {
             manual,
             skipped: false,
             cancelled: true,
-            output: "HTTP 任务执行已取消".into(),
+            output: match self.control.kind {
+                TaskKind::Http => "HTTP 任务执行已取消",
+                TaskKind::Command => "命令任务执行已取消",
+            }
+            .into(),
         }
     }
 }
@@ -185,12 +190,12 @@ impl Drop for RunningGuard {
         // The manual run's requester can disconnect after a cancellation was accepted.
         if self.remove(&mut running)
             && self.control.cancelled.load(Ordering::Relaxed)
-            && let Some(http) = &self.control.http
+            && let Some(execution) = &self.control.execution
         {
             self.inner.push_record(
                 &self.key,
-                TaskKind::Http,
-                self.cancelled_record(http.manual, self.began.elapsed()),
+                self.control.kind,
+                self.cancelled_record(execution.manual, self.began.elapsed()),
             );
         }
         self.inner.inflight.fetch_sub(1, Ordering::SeqCst);
@@ -339,24 +344,30 @@ impl Scheduler {
             .contains_key(key)
     }
 
-    /// Reads the admitted HTTP execution, independently of later task edits.
-    pub(crate) fn http_execution(&self, key: &str) -> Option<HttpExecution> {
+    /// Reads the admitted execution of the requested kind, independently of later task edits.
+    pub(crate) fn execution(&self, key: &str, kind: TaskKind) -> Option<Execution> {
         self.inner
             .running
             .lock()
             .expect("running lock")
-            .get(key)?
-            .http
+            .get(key)
+            .filter(|run| run.kind == kind)?
+            .execution
             .clone()
     }
 
-    /// Cancels exactly the observed HTTP execution if it has not finalized.
-    pub(crate) fn cancel_http_execution(&self, key: &str, id: &str) -> bool {
+    /// Cancels exactly the observed execution if its kind matches and it has not finalized.
+    pub(crate) fn cancel_execution(&self, key: &str, kind: TaskKind, id: &str) -> bool {
         let running = self.inner.running.lock().expect("running lock");
         let Some(run) = running.get(key) else {
             return false;
         };
-        if run.http.as_ref().is_none_or(|http| http.id != id) {
+        if run.kind != kind
+            || run
+                .execution
+                .as_ref()
+                .is_none_or(|execution| execution.id != id)
+        {
             return false;
         }
         run.cancelled.store(true, Ordering::Relaxed);
@@ -491,26 +502,31 @@ impl Scheduler {
         else {
             return None;
         };
-        let http = task.http.as_ref().filter(|_| task.kind == TaskKind::Http).and_then(|http| {
+        let timeout = match task.kind {
+            TaskKind::Http => task.http.as_ref().map(|http| http.timeout),
+            TaskKind::Command => cfg!(unix).then_some(limits::COMMAND_TIMEOUT.as_secs() as u32),
+        };
+        let execution = timeout.and_then(|timeout| {
             let mut random = [0_u8; 16];
             if let Err(error) = getrandom::fill(&mut random) {
-                tracing::warn!(target: "fg_core::cron", %error, "cron HTTP execution ID unavailable");
+                tracing::warn!(target: "fg_core::cron", %error, "cron execution ID unavailable");
                 return None;
             }
             let mut id = String::with_capacity(32);
             for byte in random {
                 write!(id, "{byte:02x}").expect("writing to a String cannot fail");
             }
-            Some(HttpExecution {
+            Some(Execution {
                 id,
                 started: crate::history::format_started(started),
-                timeout: http.timeout,
+                timeout,
                 manual,
             })
         });
         let control = Arc::new(RunControl {
             token: self.inner.exec_root.child_token(),
-            http,
+            kind: task.kind,
+            execution,
             cancelled: AtomicBool::new(false),
         });
         entry.insert(Arc::clone(&control));
@@ -738,12 +754,12 @@ mod tests {
             let guard = scheduler
                 .try_start(&task, OffsetDateTime::UNIX_EPOCH, false)
                 .unwrap();
-            let execution = scheduler.http_execution(&task.key).unwrap();
+            let execution = scheduler.execution(&task.key, TaskKind::Http).unwrap();
             (guard, execution)
         };
         let (guard, observed) = start();
-        assert!(scheduler.cancel_http_execution(&task.key, &observed.id));
-        assert!(scheduler.cancel_http_execution(&task.key, &observed.id));
+        assert!(scheduler.cancel_execution(&task.key, TaskKind::Http, &observed.id));
+        assert!(scheduler.cancel_execution(&task.key, TaskKind::Http, &observed.id));
         assert!(guard.control.token.is_cancelled());
         let record = guard.finish(task.kind, successful_record());
         assert!(record.cancelled);
@@ -752,10 +768,10 @@ mod tests {
         assert_eq!(scheduler.history(&task.key), std::slice::from_ref(&record));
 
         let (next, observed_next) = start();
-        assert!(!scheduler.cancel_http_execution(&task.key, &observed.id));
+        assert!(!scheduler.cancel_execution(&task.key, TaskKind::Http, &observed.id));
         assert!(!next.control.token.is_cancelled());
         let success = next.finish(task.kind, successful_record());
-        assert!(!scheduler.cancel_http_execution(&task.key, &observed_next.id));
+        assert!(!scheduler.cancel_execution(&task.key, TaskKind::Http, &observed_next.id));
         assert!(success.success);
         assert_eq!(scheduler.history(&task.key), [record, success]);
         assert_eq!(scheduler.inflight(), 0);
@@ -770,8 +786,8 @@ mod tests {
                 .unwrap()
         };
         let guard = start();
-        let observed = scheduler.http_execution(&task.key).unwrap();
-        assert!(scheduler.cancel_http_execution(&task.key, &observed.id));
+        let observed = scheduler.execution(&task.key, TaskKind::Http).unwrap();
+        assert!(scheduler.cancel_execution(&task.key, TaskKind::Http, &observed.id));
         drop(guard);
         let record = scheduler.history(&task.key).pop().unwrap();
         assert!(record.cancelled);
@@ -780,10 +796,13 @@ mod tests {
         let old = start();
         scheduler.forget(&task.key);
         let new = start();
-        let observed = scheduler.http_execution(&task.key).unwrap();
+        let observed = scheduler.execution(&task.key, TaskKind::Http).unwrap();
         old.finish(task.kind, successful_record());
         assert!(scheduler.history(&task.key).is_empty());
-        assert_eq!(scheduler.http_execution(&task.key).unwrap().id, observed.id);
+        assert_eq!(
+            scheduler.execution(&task.key, TaskKind::Http).unwrap().id,
+            observed.id
+        );
         assert_eq!(scheduler.inflight(), 1);
         drop(new);
         assert_eq!(scheduler.inflight(), 0);

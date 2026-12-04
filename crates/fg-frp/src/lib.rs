@@ -46,6 +46,7 @@ use fg_config::{ConfigStore, Loaded};
 use tokio::sync::{RwLock, watch};
 
 pub use access_addr::{ProxyUrl, UrlKind, proxy_urls};
+pub use fg_proc::ObservedRestartError;
 pub use import::{
     ImportMode, ImportPreview, ImportTarget, apply as apply_import, parse as parse_import,
 };

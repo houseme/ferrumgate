@@ -64,7 +64,14 @@ pub async fn run(
     });
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => canceled(),
+        _ = cancel.cancelled() => {
+            #[cfg(unix)]
+            {
+                process.kill_group();
+                let _ = tokio::time::timeout(Duration::from_secs(2), process.0.wait()).await;
+            }
+            canceled()
+        },
         result = waited => match result {
             Ok(Ok((status, stdout, stderr))) => Outcome {
                 success: status.success(),
@@ -95,8 +102,8 @@ async fn drain_output(mut pipe: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
 struct CommandChild(Child);
 
 #[cfg(unix)]
-impl Drop for CommandChild {
-    fn drop(&mut self) {
+impl CommandChild {
+    fn kill_group(&self) {
         use rustix::process::{Pid, Signal, kill_process_group};
 
         // Child::id returns None after wait has reaped it. Signal the group
@@ -109,6 +116,13 @@ impl Drop for CommandChild {
         {
             let _ = kill_process_group(pid, Signal::KILL);
         }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for CommandChild {
+    fn drop(&mut self) {
+        self.kill_group();
     }
 }
 

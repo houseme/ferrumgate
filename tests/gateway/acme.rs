@@ -1780,6 +1780,237 @@ fn cf_response(status: u16, data: Value) -> Response<TestBody> {
         .unwrap()
 }
 
+#[tokio::test]
+async fn cloudflare_dns_cleanup_requires_complete_readback_before_retiring_the_journal()
+-> Result<()> {
+    use std::collections::VecDeque;
+
+    let files = tempfile::tempdir()?;
+    let state = files.path().join("state");
+    std::fs::create_dir(&state)?;
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))?;
+    let ca = Ca::new()?;
+    ca.write(files.path())?;
+    let certificate = ca.identity("*.example.test")?;
+    certificate.write(files.path(), "identity")?;
+    let identity = state.join("identity.pem");
+    let cert = std::fs::read_to_string(files.path().join("identity.pem"))?;
+    let key = std::fs::read_to_string(files.path().join("identity.key"))?;
+    std::fs::write(&identity, format!("{cert}\n{key}"))?;
+    std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o600))?;
+    let token = files.path().join("token");
+    std::fs::write(&token, TOKEN)?;
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600))?;
+    let journal = state.join("dns-cleanup.json");
+    let acceptor = ca.identity("localhost")?.acceptor(b"http/1.1")?;
+    let steps = Arc::new(Mutex::new(VecDeque::<(Method, String, u16, Value)>::new()));
+    let unexpected = Arc::new(AtomicUsize::new(0));
+    let cloudflare = Origin::spawn({
+        let steps = Arc::clone(&steps);
+        let unexpected = Arc::clone(&unexpected);
+        move |socket| {
+            let (steps, acceptor) = (Arc::clone(&steps), acceptor.clone());
+            let unexpected = Arc::clone(&unexpected);
+            async move {
+                serve_http(acceptor.accept(socket).await?, move |request| {
+                    let steps = Arc::clone(&steps);
+                    let unexpected = Arc::clone(&unexpected);
+                    async move {
+                        let next = steps.lock().await.pop_front();
+                        let Some((_, _, status, reply)) = next.filter(|(method, path, _, _)| {
+                            request.headers().get("authorization").is_some_and(|token| {
+                                token.as_bytes() == format!("Bearer {TOKEN}").as_bytes()
+                            }) && request.method() == method
+                                && request
+                                    .uri()
+                                    .path_and_query()
+                                    .is_some_and(|actual| actual.as_str() == path.as_str())
+                        }) else {
+                            unexpected.fetch_add(1, Relaxed);
+                            return cf_response(500, Value::Null);
+                        };
+                        Response::builder()
+                            .status(status)
+                            .body(full(reply.to_string()))
+                            .unwrap()
+                    }
+                })
+                .await
+            }
+        }
+    })
+    .await?;
+    let api_base = format!("https://localhost:{}/client/v4", cloudflare.addr.port());
+    let cfg = config(
+        &route("acme.example.test", "127.0.0.1:9".parse()?, "/"),
+        "tls = true",
+        &format!(
+            r#"
+[acme]
+domains = ["*.example.test"]
+email = "ops@example.test"
+accept_terms = true
+state_dir = "{}"
+directory = "https://localhost:{}/unplanned-acme"
+ca_file = "{}"
+
+[acme.dns01]
+zone = "example.test"
+zone_id = "{CF_ZONE}"
+token_file = "{}"
+api_base = "{api_base}"
+api_ca_file = "{}"
+resolver = "127.0.0.1:9"
+"#,
+            state.display(),
+            cloudflare.addr.port(),
+            files.path().join("ca.pem").display(),
+            token.display(),
+            files.path().join("ca.pem").display(),
+        ),
+    );
+
+    let path = format!("/client/v4/zones/{CF_ZONE}/dns_records");
+    let record_path = format!("{path}/{ORPHAN_RECORD}");
+    let owned = json!({"id": ORPHAN_RECORD, "type":"TXT", "name":DNS_HOST,
+        "content":"previous-proof", "comment":ORPHAN_TAG});
+    let mut foreign = owned.clone();
+    foreign["id"] = json!(FOREIGN_RECORD);
+    foreign["comment"] = json!("external");
+    let envelope = |result| json!({"success": true, "result": result});
+    let page = |number, per_page, total, rows: Vec<Value>| {
+        let count = rows.len();
+        let path = format!(
+            "{path}?type=TXT&name.exact={DNS_HOST}&comment.exact={ORPHAN_TAG}&per_page=100&page={number}"
+        );
+        (
+            Method::GET,
+            path,
+            200,
+            json!({"success": true, "result": rows, "result_info": {
+                "page": number, "per_page": per_page, "count": count, "total_count": total
+            }}),
+        )
+    };
+    let get_record = || {
+        (
+            Method::GET,
+            record_path.clone(),
+            200,
+            envelope(owned.clone()),
+        )
+    };
+    let missing = || (Method::GET, record_path.clone(), 404, Value::Null);
+    let delete = |response_id| {
+        (
+            Method::DELETE,
+            record_path.clone(),
+            200,
+            envelope(json!({"id": response_id})),
+        )
+    };
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let full_legacy_page = {
+        let mut rows = vec![owned.clone()];
+        for index in 0..99 {
+            let mut row = foreign.clone();
+            row["id"] = json!(format!("{index:032x}"));
+            rows.push(row);
+        }
+        let (method, path, status, _) = page(1, 100, 100, Vec::new());
+        (method, path, status, envelope(json!(rows)))
+    };
+    for (id, created, known, completed, script) in [
+        ("full legacy page", 1, false, false, vec![full_legacy_page]),
+        (
+            "incomplete",
+            1,
+            false,
+            false,
+            vec![page(1, 100, 2, vec![owned.clone()])],
+        ),
+        (
+            "changed total",
+            1,
+            false,
+            false,
+            vec![
+                page(1, 1, 2, vec![owned.clone()]),
+                page(2, 1, 3, vec![foreign.clone()]),
+            ],
+        ),
+        (
+            "duplicate across pages",
+            1,
+            false,
+            false,
+            vec![
+                page(1, 1, 2, vec![owned.clone()]),
+                page(2, 1, 2, vec![owned.clone()]),
+            ],
+        ),
+        (
+            "complete",
+            1,
+            false,
+            true,
+            vec![
+                page(1, 1, 2, vec![foreign.clone()]),
+                page(2, 1, 2, vec![owned.clone()]),
+                get_record(),
+                delete(ORPHAN_RECORD),
+            ],
+        ),
+        ("recent missing ID", now, true, false, vec![missing()]),
+        ("confirmed disappearance", 1, true, true, vec![missing()]),
+        (
+            "unconfirmed deletion",
+            1,
+            true,
+            false,
+            vec![get_record(), delete(FOREIGN_RECORD)],
+        ),
+    ] {
+        let saved = serde_json::to_vec(&json!({
+            "zone_id": CF_ZONE, "api_base": api_base,
+            "records": [{"name": DNS_HOST, "content":"previous-proof", "comment": ORPHAN_TAG,
+                "record_id": known.then_some(ORPHAN_RECORD), "created_at": created}],
+        }))?;
+        std::fs::write(&journal, &saved)?;
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o600))?;
+        *steps.lock().await = script.into();
+        let mut gateway = Gateway::spawn_toml(&cfg).await?;
+        if completed {
+            timeout(DEADLINE, async {
+                loop {
+                    let content: Value = serde_json::from_slice(&std::fs::read(&journal)?)?;
+                    if content["records"] == json!([]) {
+                        break Ok::<_, anyhow::Error>(());
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .with_context(|| format!("journal was not retired after {id}"))??;
+        } else {
+            gateway.wait_log("ACME DNS cleanup will retry").await?;
+            assert_eq!(std::fs::read(&journal)?, saved, "{id}");
+        }
+        assert!(
+            steps.lock().await.is_empty(),
+            "provider requests missing after {id}"
+        );
+        gateway.signal("-TERM").await?;
+        gateway.wait_exit().await?;
+        assert_eq!(
+            unexpected.load(Relaxed),
+            0,
+            "unexpected provider request after {id}"
+        );
+    }
+    Ok(())
+}
+
 async fn dns_admin(address: SocketAddr, path: &str, payload: Value) -> Result<()> {
     let mut client = http_client(connect(address).await?).await?;
     let result = send(

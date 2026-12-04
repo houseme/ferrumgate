@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsStr,
     io::{Seek, Write},
     path::Path,
     process::{Command, Output, Stdio},
@@ -7,11 +8,16 @@ use std::{
 use serde_json::{Value, json};
 
 fn preview(input: &[u8]) -> Output {
+    build_plan(input, &[])
+}
+
+fn build_plan(input: &[u8], args: &[&OsStr]) -> Output {
     let mut data = tempfile::tempfile().unwrap();
     data.write_all(input).unwrap();
     data.rewind().unwrap();
     Command::new(env!("CARGO_BIN_EXE_xtask"))
         .arg("build-plan")
+        .args(args)
         .stdin(Stdio::from(data))
         .output()
         .unwrap()
@@ -231,4 +237,146 @@ fn supports_core_only_and_the_manifest_preset() {
     assert!(preset.status.success(), "{preset:?}");
     let preset: Value = serde_json::from_slice(&preset.stdout).unwrap();
     assert_eq!(core, preset);
+}
+
+#[test]
+fn binding_requires_a_complete_versioned_local_artifact_plan() {
+    let arguments = &[OsStr::new("--binding")];
+    for (request, message) in [
+        (
+            json!({"targets": ["linux-amd64"]}),
+            "requires a release version",
+        ),
+        (
+            json!({"version": "v2.3.4", "targets": ["docker"]}),
+            "Docker",
+        ),
+        (
+            json!({"version": format!("v{}.2", "1".repeat(241)), "targets": ["fnos-arm"]}),
+            "portable artifact name",
+        ),
+    ] {
+        let output = build_plan(&serde_json::to_vec(&request).unwrap(), arguments);
+        assert!(!output.status.success(), "{request}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{output:?}"
+        );
+    }
+
+    let first = build_plan(
+        br#"{"version":"v2.3.4","preset":"minimal","targets":["fnos-arm","linux-amd64","linux-amd64"]}"#,
+        arguments,
+    );
+    let equivalent = build_plan(
+        br#"{"version":"v2.3.4","modules":[],"targets":["linux-amd64","fnos-arm"]}"#,
+        arguments,
+    );
+    assert!(first.status.success(), "{first:?}");
+    assert!(equivalent.status.success(), "{equivalent:?}");
+    assert_eq!(first.stdout, equivalent.stdout);
+}
+
+#[cfg(unix)]
+#[test]
+fn verifies_only_the_exact_signed_build_plan_bundle() -> anyhow::Result<()> {
+    use std::{fmt::Write as _, fs};
+
+    use fg_release_sig::{KeyId, SIGNATURE_FILE, SecretKey};
+    use xtask::package::tools::sha256_bytes;
+
+    let input = br#"{"version":"v2.3.4","preset":"minimal","targets":["linux-amd64","fnos-arm","openwrt-amd64"]}"#;
+    let staging = tempfile::tempdir()?;
+    let bundle = staging.path().join("bundle");
+    fs::create_dir(&bundle)?;
+    let public = staging.path().join("fixture.pub");
+    let key = SecretKey::from_seed(KeyId([9; 8]), [15; 32]);
+    fs::write(&public, key.public_key().to_pub_file("test key"))?;
+
+    let plan: Value = serde_json::from_slice(&preview(input).stdout)?;
+    let binding = build_plan(input, &[OsStr::new("--binding")]);
+    assert!(binding.status.success(), "{binding:?}");
+    let binding_json: Value = serde_json::from_slice(&binding.stdout)?;
+    assert_eq!(binding_json["artifactKey"], plan["artifactKey"]);
+    assert_eq!(binding_json["profile"], plan["profile"]);
+    assert_eq!(binding_json["schema"], 1);
+    let mut names = vec!["build-plan.json"];
+    let mut artifacts = Vec::new();
+    for collection in ["tarArchives", "installers"] {
+        for artifact in plan[collection].as_array().unwrap() {
+            artifacts.push(artifact.clone());
+            let name = artifact["filename"].as_str().unwrap();
+            fs::write(bundle.join(name), name)?;
+            names.push(name);
+        }
+    }
+    assert_eq!(binding_json["artifacts"], json!(artifacts));
+    fs::write(bundle.join("build-plan.json"), &binding.stdout)?;
+
+    let sign = |names: &[&str]| -> anyhow::Result<()> {
+        let mut manifest = String::new();
+        for name in names {
+            let digest = sha256_bytes(&fs::read(bundle.join(name))?);
+            writeln!(manifest, "{digest}  {name}")?;
+        }
+        fs::write(bundle.join("checksums.txt"), &manifest)?;
+        fs::write(
+            bundle.join(SIGNATURE_FILE),
+            key.sign(manifest.as_bytes(), "test signature", "test release")?,
+        )?;
+        Ok(())
+    };
+    let verify = || {
+        build_plan(
+            input,
+            &[
+                OsStr::new("--verify-dir"),
+                bundle.as_os_str(),
+                OsStr::new("--public-key"),
+                public.as_os_str(),
+            ],
+        )
+    };
+    let rejected = |expected: &str| {
+        let output = verify();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{output:?}"
+        );
+    };
+    sign(&names)?;
+    let receipt = verify();
+    assert!(receipt.status.success(), "{receipt:?}");
+    let receipt: Value = serde_json::from_slice(&receipt.stdout)?;
+    assert_eq!(
+        receipt,
+        json!({
+            "artifactKey": plan["artifactKey"],
+            "verifiedArtifacts": 4,
+            "signerKeyId": key.key_id().to_string(),
+        })
+    );
+
+    sign(&names[..names.len() - 1])?;
+    rejected("missing from the signed build plan bundle");
+    let extra = "different.tar.gz";
+    fs::write(bundle.join(extra), b"extra fixture")?;
+    names.push(extra);
+    sign(&names)?;
+    rejected("outside the requested build plan");
+    names.pop();
+    fs::remove_file(bundle.join(extra))?;
+
+    fs::write(bundle.join("build-plan.json"), b"a different plan")?;
+    sign(&names)?;
+    rejected("signed build-plan.json does not match the resolved plan");
+    fs::write(bundle.join("build-plan.json"), &binding.stdout)?;
+
+    sign(&names)?;
+    fs::write(bundle.join(names[1]), b"tampered bytes")?;
+    rejected("SHA-256 mismatch");
+    Ok(())
 }

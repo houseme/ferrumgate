@@ -12,6 +12,7 @@ use serde_json::json;
 
 const INSTANCES: &str = "/api/netbird/instances";
 const PAUSE: &str = "/api/netbird/instance/pause";
+const RESTART: &str = "/api/netbird/instance/restart";
 const STATUS: &str = "/api/netbird/status";
 
 #[tokio::test]
@@ -34,6 +35,7 @@ async fn netbird_inventory_is_opt_in_scoped_and_excludes_runtime_configuration()
     assert_eq!(status, StatusCode::OK);
     assert!(openapi["paths"][INSTANCES].is_null());
     assert!(openapi["paths"][PAUSE].is_null());
+    assert!(openapi["paths"][RESTART].is_null());
     child.kill().await?;
 
     store.save(
@@ -83,6 +85,11 @@ async fn netbird_inventory_is_opt_in_scoped_and_excludes_runtime_configuration()
         openapi["paths"][PAUSE]["put"]["x-required-scope"],
         "netbird:write"
     );
+    assert_eq!(
+        openapi["paths"][RESTART]["post"]["x-required-scope"],
+        "!denied"
+    );
+    assert_eq!(openapi["paths"][RESTART]["post"]["x-token-allowed"], false);
     assert_eq!(
         mesh_inventory::request_with_credentials(
             admin,
@@ -175,7 +182,30 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
     let pause = |credentials, body| {
         mesh_inventory::request_with_credentials(admin, Method::PUT, PAUSE, credentials, Some(body))
     };
+    let restart = |credentials, body| {
+        mesh_inventory::request_with_credentials(
+            admin,
+            Method::POST,
+            RESTART,
+            credentials,
+            Some(body),
+        )
+    };
     let writer = || Some((header::AUTHORIZATION, format!("Bearer {write}")));
+    let administrator = || Some((header::COOKIE, cookie.clone()));
+    let stale = json!({"expectedPid": 1, "expectedSince": "2026-01-01T00:00:00Z"});
+    assert_eq!(
+        restart(None, stale.clone()).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        restart(writer(), stale.clone()).await?.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        restart(administrator(), stale.clone()).await?.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     assert_eq!(
         pause(None, json!({"paused": true})).await?.0,
         StatusCode::UNAUTHORIZED
@@ -228,6 +258,7 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
                     assert_eq!(status["instance"]["running"], true);
                     assert_eq!(status["instance"]["paused"], false);
                     assert_eq!(status["instance"]["runningProgramVerified"], pinned);
+                    assert!(status["instance"]["since"].as_str().is_some());
                     return Ok::<_, anyhow::Error>(pid.to_string());
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -274,7 +305,34 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
     timeout(DEADLINE, wait_stopped(pid.clone())).await??;
     let restarted = timeout(DEADLINE, running_pid(admin, true)).await??;
     assert_ne!(pid, restarted);
-    let pid = restarted;
+    let (code, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(status["instance"]["pid"], restarted.parse::<u32>()?);
+    let observation = json!({
+        "expectedPid": status["instance"]["pid"],
+        "expectedSince": status["instance"]["since"],
+    });
+    let wrong_since = json!({
+        "expectedPid": status["instance"]["pid"],
+        "expectedSince": stale["expectedSince"],
+    });
+    assert_eq!(
+        restart(administrator(), wrong_since).await?.0,
+        StatusCode::CONFLICT
+    );
+
+    fs::remove_file(&ready)?;
+    let (code, body) = restart(administrator(), observation.clone()).await?;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"ok": true}));
+    timeout(DEADLINE, wait_stopped(restarted.clone())).await??;
+    let pid = timeout(DEADLINE, running_pid(admin, true)).await??;
+    assert_ne!(pid, restarted);
+    assert_eq!(
+        restart(administrator(), observation.clone()).await?.0,
+        StatusCode::CONFLICT
+    );
+
     for _ in 0..2 {
         assert_eq!(
             pause(writer(), json!({"paused": true})).await?,
@@ -282,6 +340,10 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
         );
     }
     timeout(DEADLINE, wait_stopped(pid.clone())).await??;
+    assert_eq!(
+        restart(administrator(), observation).await?.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     std::fs::remove_file(&ready)?;
     let assert_stopped = async |paused| {
         let (code, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
@@ -341,6 +403,22 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
     fs::remove_file(&ready)?;
     let (mut child, admin) = start(&store).await?;
     let unpinned = timeout(DEADLINE, running_pid(admin, false)).await??;
+    let (_, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+    assert_eq!(
+        mesh_inventory::request_with_credentials(
+            admin,
+            Method::POST,
+            RESTART,
+            administrator(),
+            Some(json!({
+                "expectedPid": status["instance"]["pid"],
+                "expectedSince": status["instance"]["since"],
+            })),
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT
+    );
     shutdown(&mut child).await?;
     timeout(DEADLINE, wait_stopped(unpinned)).await??;
     Ok(())

@@ -1648,6 +1648,8 @@ async fn settings_save(state: Arc<RoutesState>, body: Bytes) -> Response {
         let settings = Settings {
             frpc_path: view.frpc_path.trim().to_owned(),
             frps_path: view.frps_path.trim().to_owned(),
+            frpc_sha256: config.settings.frpc_sha256.clone(),
+            frps_sha256: config.settings.frps_sha256.clone(),
         };
         let changed = config.settings != settings || config.install != view.install;
         config.settings = settings;

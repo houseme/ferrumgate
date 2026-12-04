@@ -10,8 +10,8 @@ use crate::{
 };
 
 mod cleanup;
+mod execution;
 mod history_filter;
-mod http_execution;
 mod http_timeout_editor;
 mod schedule_editor;
 
@@ -661,7 +661,7 @@ fn history_view(
     let kind = task.kind.label();
     let group = task.group_label().to_owned();
     let timer = task.timer().view();
-    let execution = http_execution::panel(task, administrator, expanded, saving);
+    let execution = execution::panel(task, administrator, expanded, saving);
     let body = history_filter::panel(task, expanded);
     view! {
         <section class="module-panel configuration-panel" aria-labelledby="cron-history-heading">

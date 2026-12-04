@@ -1,10 +1,11 @@
-use std::{net::SocketAddr, path::Path, sync::Arc};
+use std::{net::SocketAddr, num::NonZeroU32, path::Path, sync::Arc, time::SystemTime};
 
 use anyhow::{Context as _, Result, ensure};
 use fg_config::ConfigStore;
 use fg_core::settings::Settings;
 use fg_proc::{
-    ManagedProcess, Owner, PinnedExecutable, ProcessStatus, Spec, resolve::trusted_executable,
+    ManagedProcess, ObservedRestartError, Owner, PinnedExecutable, ProcessStatus, Spec,
+    resolve::trusted_executable,
 };
 use tokio::sync::watch;
 
@@ -22,6 +23,36 @@ impl ManagedInstance {
     /// Current supervisor state, including the actual child PID when running.
     pub fn status(&self) -> ProcessStatus {
         self.process.status()
+    }
+
+    /// Returns process metadata and the matching start time from a single snapshot.
+    pub fn observed_status(&self) -> (ProcessStatus, Option<SystemTime>) {
+        self.process.observed_status()
+    }
+
+    /// Restarts the identified child from its verified private copy and loaded settings.
+    ///
+    /// # Errors
+    /// Returns an error if the observation is stale, the instance is unpinned or paused,
+    /// outbound is restricted, the gateway is draining, or the supervisor fails.
+    pub async fn restart_observed(
+        &self,
+        pid: NonZeroU32,
+        since: SystemTime,
+        mut outbound: watch::Receiver<Arc<Settings>>,
+    ) -> Result<(), ObservedRestartError> {
+        if self.program_snapshot.is_none() {
+            return Err(ObservedRestartError::Stale);
+        }
+        let mut paused = self.paused.subscribe();
+        // Observe the original channels as well as the supervisor's effective policy,
+        // so a restart does not begin while the policy combiner is still catching up.
+        tokio::select! {
+            biased;
+            _ = outbound.wait_for(|settings| settings.restrict_outbound) => Err(ObservedRestartError::Unavailable),
+            _ = paused.wait_for(|paused| *paused) => Err(ObservedRestartError::Unavailable),
+            result = self.process.restart_observed(pid, since) => result,
+        }
     }
 
     /// Whether this supervisor loaded a program pin and retained the verified copy.

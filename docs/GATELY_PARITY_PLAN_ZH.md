@@ -1355,6 +1355,8 @@ Gately 的定位是「在浏览器里配置一切」，管理界面是产品的�
 
 后续工作按 [模块实现任务与验收计划 v2](IMPLEMENTATION_TASKS_V2_ZH.md) 的主责范围、前置关系与验收条件推进。
 
+第二十九轮覆盖联合预检管理界面、Cloudflare DNS-01 清理、协议分流监听热移除、FRP 与 NetBird 条件重启、Docker 事件、Cron 取消、File Browser 候选准备、WebDAV 单范围续传及离线签名产物校验。[交付与验收](IMPLEMENTATION_TASKS_V2_ZH.md#第二十九轮十个模块切片)
+
 第二十八轮覆盖 UDP 监听热追加、AliDNS 精确分页、STUN 续租、受信 Cloudflare Connector 重启、OIDC 刷新轮换、Compose 资源采样、FTPS 被动拓扑、通知退避、备份预检与签名升级候选。[交付与验收](IMPLEMENTATION_TASKS_V2_ZH.md#第二十八轮十个模块切片)
 
 第二十七轮覆盖联合监听预检、DNS-01 签发恢复、原生 WAF 规则热应用、SFTP 管理台、WebDAV 自助改密与流式下载、Samba 重启、进程采样代次、本机接口清单及 Windows SCM。[交付与验收](IMPLEMENTATION_TASKS_V2_ZH.md#第二十七轮十个模块切片)

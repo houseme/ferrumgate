@@ -38,7 +38,7 @@ use anyhow::Result;
 use fg_config::{ConfigStore, Loaded};
 use tokio::sync::{RwLock, watch};
 
-pub use fg_proc::ManagedProcess;
+pub use fg_proc::{ManagedProcess, ObservedRestartError};
 pub use inventory::{InstanceMetadata, InventoryStatus, NetBirdInventory};
 pub use managed::ManagedInstance;
 pub use model::{ExtraEnv, FileConfig, Instance, ProgramSettings};

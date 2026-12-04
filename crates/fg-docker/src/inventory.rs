@@ -42,6 +42,10 @@ const STOP_DEADLINE: Duration = Duration::from_secs(7);
 const MAX_RESTART_BODY_BYTES: u64 = 256;
 const MAX_INFO_BYTES: usize = 256 * 1024;
 const MAX_CONTAINER_BYTES: usize = 4 * 1024 * 1024;
+const EVENT_WINDOW_SECONDS: i64 = 3_600;
+const MAX_EVENT_BYTES: usize = 512 * 1024;
+const MAX_ENGINE_EVENTS: usize = 256;
+const MAX_VISIBLE_EVENTS: usize = 32;
 const MAX_RESOURCE_LIST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESOURCE_LIST_ITEMS: usize = 1_000;
 const MAX_ACTION_ALLOWED_IDS: usize = 64;
@@ -68,6 +72,115 @@ enum ContainerAction {
 struct ContainerIdentity {
     #[serde(rename = "Id")]
     id: String,
+}
+
+#[derive(Deserialize)]
+struct EngineEvent {
+    #[serde(rename = "Type")]
+    kind: String,
+    #[serde(rename = "Action")]
+    action: String,
+    #[serde(rename = "Actor")]
+    actor: EngineEventActor,
+    time: i64,
+    #[serde(default, rename = "timeNano", alias = "timenano")]
+    time_nano: i64,
+}
+
+#[derive(Deserialize)]
+struct EngineEventActor {
+    #[serde(rename = "ID")]
+    id: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct ContainerEventHistory {
+    container_id: String,
+    #[schemars(length(max = "MAX_VISIBLE_EVENTS"))]
+    events: Vec<ContainerEvent>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct ContainerEvent {
+    at: String,
+    action: LifecycleAction,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum LifecycleAction {
+    Create,
+    Start,
+    Stop,
+    Restart,
+    Die,
+    Kill,
+    Oom,
+    Pause,
+    Unpause,
+    Destroy,
+}
+
+fn project_container_events(
+    bytes: &[u8],
+    id: &str,
+    since: i64,
+    until: i64,
+) -> Result<Vec<ContainerEvent>, DockerError> {
+    let mut accepted = Vec::new();
+    // Engines may frame JSON records with newlines or an RFC 7464 record separator.
+    let records = bytes.split(|byte| *byte == 0x1e).flat_map(|segment| {
+        serde_json::Deserializer::from_slice(segment).into_iter::<EngineEvent>()
+    });
+    for (index, record) in records.enumerate() {
+        if index >= MAX_ENGINE_EVENTS {
+            return Err(DockerError::Protocol("Too many Docker events".into()));
+        }
+        let event = record.map_err(|_| DockerError::Protocol("Invalid Docker event".into()))?;
+        if event.kind != "container"
+            || event.actor.id != id
+            || !(since..=until).contains(&event.time)
+        {
+            continue;
+        }
+        let action = match event.action.as_str() {
+            "create" => LifecycleAction::Create,
+            "start" => LifecycleAction::Start,
+            "stop" => LifecycleAction::Stop,
+            "restart" => LifecycleAction::Restart,
+            "die" => LifecycleAction::Die,
+            "kill" => LifecycleAction::Kill,
+            "oom" => LifecycleAction::Oom,
+            "pause" => LifecycleAction::Pause,
+            "unpause" => LifecycleAction::Unpause,
+            "destroy" => LifecycleAction::Destroy,
+            _ => continue,
+        };
+        let timestamp = if event.time_nano == 0 {
+            OffsetDateTime::from_unix_timestamp(event.time)
+        } else {
+            if event.time_nano.div_euclid(1_000_000_000) != event.time {
+                continue;
+            }
+            OffsetDateTime::from_unix_timestamp_nanos(i128::from(event.time_nano))
+        };
+        if let Ok(timestamp) = timestamp {
+            accepted.push((timestamp, action));
+        }
+    }
+    accepted.sort_by_key(|&(timestamp, _)| timestamp);
+    accepted
+        .into_iter()
+        .rev()
+        .take(MAX_VISIBLE_EVENTS)
+        .map(|(timestamp, action)| {
+            let at = timestamp
+                .format(&Rfc3339)
+                .map_err(|_| DockerError::Protocol("Invalid Docker event timestamp".into()))?;
+            Ok(ContainerEvent { at, action })
+        })
+        .collect()
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -554,6 +667,7 @@ impl Inventory {
         let detail = self.clone();
         let stats = self.clone();
         let processes = self.clone();
+        let events = self.clone();
         let compose = self.clone();
         let compose_services = self.clone();
         let compose_stats = self.clone();
@@ -596,6 +710,21 @@ impl Inventory {
                 "Read bounded numeric Docker process metadata",
                 move |Path(id): Path<String>| async move {
                     processes.processes(&id).await.map(Json)
+                },
+            )
+            .modeled_route(
+                Method::GET,
+                "/api/docker/containers/{id}/events",
+                "Read up to 32 local container lifecycle events from the last hour",
+                RouteModels::default()
+                    .response::<ContainerEventHistory>()
+                    .error_response(StatusCode::BAD_REQUEST, "A full Docker container ID is required")
+                    .error_response(StatusCode::NOT_FOUND, "Docker container not found")
+                    .error_response(StatusCode::BAD_GATEWAY, "Docker inventory unavailable")
+                    .error_response(StatusCode::SERVICE_UNAVAILABLE, "Docker inventory is busy")
+                    .error_response(StatusCode::GATEWAY_TIMEOUT, "Docker inventory timed out"),
+                move |Path(id): Path<String>| async move {
+                    events.container_events(&id).await.map(Json)
                 },
             )
             .route(
@@ -988,6 +1117,47 @@ impl Inventory {
         self.read(self.read_stats(&id))
             .await?
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Docker container not found"))
+    }
+
+    async fn container_events(&self, id: &str) -> Result<ContainerEventHistory, ApiError> {
+        let id = full_action_id(id)?;
+        let events = self
+            .read(async {
+                let identity: ContainerIdentity = match self
+                    .client
+                    .inventory_json(&format!("/containers/{id}/json"), MAX_CONTAINER_BYTES)
+                    .await
+                {
+                    Ok(identity) => identity,
+                    Err(DockerError::Api { status: 404, .. }) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                if identity.id != id {
+                    return Err(DockerError::Protocol(
+                        "Invalid Docker container identity".into(),
+                    ));
+                }
+
+                let until = OffsetDateTime::now_utc().unix_timestamp();
+                let since = until.saturating_sub(EVENT_WINDOW_SECONDS);
+                let filters = serde_json::json!({"type": ["container"], "container": [id]});
+                let query = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("since", &since.to_string())
+                    .append_pair("until", &until.to_string())
+                    .append_pair("filters", &filters.to_string())
+                    .finish();
+                let bytes = self
+                    .client
+                    .inventory_bytes(&format!("/events?{query}"), MAX_EVENT_BYTES)
+                    .await?;
+                project_container_events(&bytes, &id, since, until).map(Some)
+            })
+            .await?
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Docker container not found"))?;
+        Ok(ContainerEventHistory {
+            container_id: id,
+            events,
+        })
     }
 
     async fn read_stats(&self, id: &str) -> Result<Option<ContainerStats>, DockerError> {
@@ -1470,6 +1640,29 @@ async fn run_action<T: Send + 'static>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn container_event_projection_sorts_subsecond_records_and_bounds_input() -> Result<()> {
+        let id = "a".repeat(64);
+        let event = |action, nanos| json!({"Type":"container", "Actor":{"ID":id}, "Action":action, "time":42, "timeNano":nanos});
+        let bytes = format!(
+            "\u{1e}{}\n\u{1e}{}\n\u{1e}{}\n",
+            event("restart", 42_900_000_000_i64),
+            event("stop", 42_100_000_000_i64),
+            event("pause", 41_900_000_000_i64)
+        );
+        let rows = project_container_events(bytes.as_bytes(), &id, 40, 44)?;
+        assert_eq!(
+            serde_json::to_value(rows)?,
+            json!([
+                {"at":"1970-01-01T00:00:42.9Z", "action":"restart"},
+                {"at":"1970-01-01T00:00:42.1Z", "action":"stop"}
+            ]),
+        );
+        let repeated = format!("{}\n", event("start", 0)).repeat(MAX_ENGINE_EVENTS + 1);
+        assert!(project_container_events(repeated.as_bytes(), &id, 40, 44).is_err());
+        Ok(())
+    }
 
     #[test]
     fn only_an_enabled_unix_socket_configuration_prepares_inventory() -> Result<()> {

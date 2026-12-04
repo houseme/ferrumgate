@@ -64,10 +64,13 @@ pub(super) fn panel(
     expanded: RwSignal<Option<String>>,
     saving: RwSignal<bool>,
 ) -> Option<AnyView> {
-    if !matches!(task.kind, TaskKind::Http) {
-        return None;
-    }
-    let path = task_path(&task.key, "http-execution")?;
+    let route = match task.kind {
+        TaskKind::Http => "http-execution",
+        TaskKind::Command => "command-execution",
+        TaskKind::Unknown => return None,
+    };
+    let path = task_path(&task.key, route)?;
+    let label = task.kind.label();
     let selection = StoredValue::new((task.key.clone(), path));
     let state = RwSignal::new(State::Unread);
     let load = move |_| {
@@ -75,11 +78,11 @@ pub(super) fn panel(
             return;
         }
         let path = selection.with_value(|(_, path)| path.clone());
-        state.set(State::Busy("正在读取当前 HTTP 执行…"));
+        state.set(State::Busy("正在读取当前执行…"));
         spawn_local(async move {
             let next = match read_execution(&path).await {
                 Ok(Some(run)) => State::Active(run),
-                Ok(None) => State::Message("当前没有 HTTP 执行。"),
+                Ok(None) => State::Message("当前没有正在运行的执行。"),
                 Err(error) => State::Message(error_notice(&error)),
             };
             let _ = state.try_set(next);
@@ -97,7 +100,7 @@ pub(super) fn panel(
         };
         let (key, path) = selection.get_value();
         batch(|| {
-            state.set(State::Busy("正在核对准备取消的 HTTP 执行…"));
+            state.set(State::Busy("正在核对准备取消的执行…"));
             saving.set(true);
         });
         spawn_local(async move {
@@ -129,14 +132,14 @@ pub(super) fn panel(
     };
     Some(
         view! {
-            <div class="perf-card-body" aria-label="当前 HTTP 执行">
+            <div class="perf-card-body" aria-label=format!("当前 {label} 执行")>
                 <button type="button" class="quiet"
                     disabled=move || saving.get() || state.with(|value| matches!(value, State::Busy(_)))
                     on:click=load>
                     {move || if state.with(|value| matches!(value, State::Unread)) {
-                        "读取当前 HTTP 执行"
+                        format!("读取当前 {label} 执行")
                     } else {
-                        "重新读取当前 HTTP 执行"
+                        format!("重新读取当前 {label} 执行")
                     }}
                 </button>
                 {move || state.with(|value| match value {
@@ -157,7 +160,7 @@ pub(super) fn panel(
                             </dl>
                             {administrator.then(|| view! {
                                 <button type="button" disabled=move || saving.get() on:click=cancel>
-                                    "确认取消本次 HTTP 执行"
+                                    {format!("确认取消本次 {label} 执行")}
                                 </button>
                             })}
                         }.into_any()
@@ -172,9 +175,10 @@ pub(super) fn panel(
 fn error_notice(error: &Error) -> &'static str {
     match error {
         Error::Http(401) => "会话已失效，请重新登录。",
-        Error::Http(403) => "当前会话无权操作 HTTP 执行。",
-        Error::Http(404 | 405) => "任务不存在，或此实例未提供 HTTP 执行接口。",
+        Error::Http(403) => "当前会话无权操作此次执行。",
+        Error::Http(404 | 405) => "任务不存在，或此实例未提供该执行接口。",
         Error::Http(409) => CHANGED,
+        Error::Http(501) => "当前实例不支持取消命令执行。",
         _ => error.notice(),
     }
 }
@@ -192,7 +196,7 @@ fn outcome_notice(
             Ok(_) => "已受理取消，原执行仍在结束中。请重新读取当前执行。",
             Err(_) => "已受理取消。当前状态读取失败，请重新读取。",
         },
-        Err(error @ Error::Http(401 | 403 | 404 | 405 | 409)) => error_notice(&error),
+        Err(error @ Error::Http(401 | 403 | 404 | 405 | 409 | 501)) => error_notice(&error),
         _ => "无法确认取消结果。请重新读取当前执行。",
     }
 }

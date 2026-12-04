@@ -24,6 +24,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     net::IpAddr,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::SystemTime,
@@ -38,7 +39,7 @@ use fg_net::{
     openports::{OpenPort, OpenPorts, Proto},
     trust_src::{self, TrustedSource},
 };
-use fg_proc::{LogHandle, Owner, Proc, Spec, Supervisor};
+use fg_proc::{LogHandle, ObservedRestartError, Owner, PinnedExecutable, Proc, Spec, Supervisor};
 use serde::Serialize;
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::{RwLock, watch};
@@ -177,6 +178,15 @@ pub struct ManagedClients {
     runtime: Arc<Runtime>,
     clients: HashMap<String, (PathBuf, String)>,
     servers: HashMap<String, (PathBuf, String)>,
+    frpc_pin: Option<PinnedExecutable>,
+    frps_pin: Option<PinnedExecutable>,
+    active: Mutex<Option<ActivePolicy>>,
+}
+
+#[derive(Clone)]
+struct ActivePolicy {
+    outbound: watch::Receiver<Arc<fg_core::settings::Settings>>,
+    drain: watch::Receiver<bool>,
 }
 
 struct PreparedStartup {
@@ -189,9 +199,23 @@ impl ManagedClients {
     pub(crate) fn new(store: &ConfigStore, config: FileConfig) -> Result<Self> {
         let PreparedStartup {
             config,
-            clients,
-            servers,
+            mut clients,
+            mut servers,
         } = Self::prepare_startup(store, config)?;
+        let frpc_pin = pin_managed_program(
+            store,
+            "frpc",
+            &config.settings.frpc_path,
+            config.settings.frpc_sha256.as_deref(),
+            &mut clients,
+        )?;
+        let frps_pin = pin_managed_program(
+            store,
+            "frps",
+            &config.settings.frps_path,
+            config.settings.frps_sha256.as_deref(),
+            &mut servers,
+        )?;
         let secrets = secrets_of(&config);
         let runtime = Runtime::open(
             Arc::new(RwLock::new(config)),
@@ -208,6 +232,9 @@ impl ManagedClients {
             runtime,
             clients,
             servers,
+            frpc_pin,
+            frps_pin,
+            active: Mutex::new(None),
         })
     }
 
@@ -305,6 +332,24 @@ impl ManagedClients {
             validate::validate(&config).is_empty(),
             "invalid managed FRP configuration"
         );
+        for (enabled, digest) in [
+            (
+                !config.clients.is_empty(),
+                config.settings.frpc_sha256.as_deref(),
+            ),
+            (
+                !config.servers.is_empty(),
+                config.settings.frps_sha256.as_deref(),
+            ),
+        ] {
+            if enabled && let Some(digest) = digest {
+                ensure!(cfg!(unix), "managed FRP executable snapshots require Unix");
+                ensure!(
+                    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                    "managed FRP executable SHA-256 must have 64 hexadecimal digits"
+                );
+            }
+        }
         let mut clients = HashMap::with_capacity(config.clients.len());
         if config.manage_clients {
             let executable = fg_proc::resolve::trusted_executable(
@@ -353,6 +398,62 @@ impl ManagedClients {
 
     pub async fn status(&self) -> Vec<InstanceStatus> {
         self.runtime.status().await
+    }
+
+    /// Reports whether this role runs from a retained, verified private executable.
+    pub fn program_pinned(&self, kind: &str) -> bool {
+        match kind {
+            "frpc" => self.frpc_pin.is_some(),
+            "frps" => self.frps_pin.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Restarts an observed child using its existing supervisor and pinned executable.
+    ///
+    /// # Errors
+    /// Reports stale identity, paused lifecycle or failure to complete the restart.
+    pub async fn restart_observed(
+        &self,
+        kind: &str,
+        key: &str,
+        pid: NonZeroU32,
+        since: SystemTime,
+    ) -> std::result::Result<(), ObservedRestartError> {
+        if !self.program_pinned(kind) {
+            return Err(ObservedRestartError::Stale);
+        }
+        let mut active = self
+            .active
+            .lock()
+            .expect("active FRP policy")
+            .clone()
+            .ok_or(ObservedRestartError::Unavailable)?;
+        let supervisors = match kind {
+            "frpc" => &self.runtime.clients,
+            _ => &self.runtime.servers,
+        };
+        let supervisor = supervisors
+            .lock()
+            .expect("supervisors lock")
+            .get(key)
+            .cloned()
+            .ok_or(ObservedRestartError::Stale)?;
+        tokio::select! {
+            biased;
+            _ = active.drain.wait_for(|stopping| *stopping) => Err(ObservedRestartError::Unavailable),
+            _ = active.outbound.wait_for(|settings| settings.restrict_outbound) => Err(ObservedRestartError::Unavailable),
+            result = supervisor.restart_if_current(pid, since) => match result {
+                Ok(true) => {
+                    *self.runtime.starts.lock().expect("starts lock")
+                        .entry(format!("{kind}:{key}"))
+                        .or_insert(0) += 1;
+                    Ok(())
+                },
+                Ok(false) => Err(ObservedRestartError::Stale),
+                Err(_) => Err(ObservedRestartError::Failed),
+            },
+        }
     }
 
     /// Starts enabled instances while outbound networking is allowed and
@@ -414,6 +515,10 @@ impl ManagedClients {
                 }
                 continue;
             }
+            *self.active.lock().expect("active FRP policy") = Some(ActivePolicy {
+                outbound: outbound.clone(),
+                drain: drain.clone(),
+            });
             tokio::select! {
                 biased;
                 _ = drain.wait_for(|stopping| *stopping) => {}
@@ -426,6 +531,7 @@ impl ManagedClients {
                     std::future::pending().await
                 } => {}
             }
+            *self.active.lock().expect("active FRP policy") = None;
             tokio::time::timeout(limits::DRAIN_STOP, self.runtime.stop_all())
                 .await
                 .context("managed FRP instances did not drain before the deadline")?;
@@ -433,6 +539,25 @@ impl ManagedClients {
         drop(gate);
         Ok(())
     }
+}
+
+fn pin_managed_program(
+    store: &ConfigStore,
+    program: &str,
+    configured_path: &str,
+    digest: Option<&str>,
+    instances: &mut HashMap<String, (PathBuf, String)>,
+) -> Result<Option<PinnedExecutable>> {
+    let Some(digest) = digest.filter(|_| !instances.is_empty()) else {
+        return Ok(None);
+    };
+    let pinned =
+        PinnedExecutable::prepare(Path::new(configured_path), store.dir(), program, digest)
+            .with_context(|| format!("prepare verified managed {program} executable"))?;
+    for (path, _) in instances.values_mut() {
+        *path = pinned.path().to_owned();
+    }
+    Ok(Some(pinned))
 }
 
 impl Runtime {

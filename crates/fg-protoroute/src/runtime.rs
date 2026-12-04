@@ -277,6 +277,12 @@ struct ActiveRule {
     bound_ports: Vec<(SocketAddr, bool)>,
     accept_cancel: CancellationToken,
     accept_tasks: Vec<JoinHandle<()>>,
+    appended_tasks: BTreeMap<u16, ListenerTask>,
+}
+
+struct ListenerTask {
+    cancel: CancellationToken,
+    task: JoinHandle<()>,
 }
 
 impl ActiveRule {
@@ -559,7 +565,7 @@ impl Manager {
                 .filter_map(|entry| validate::parse_ip_or_cidr(entry))
                 .collect(),
         ));
-        self.add_listener(
+        let listener_task = self.add_listener(
             active,
             net,
             listener,
@@ -567,7 +573,102 @@ impl Manager {
             port_quota,
             source_quota,
         );
+        active.appended_tasks.insert(port, listener_task);
         active.listeners.sort_by_key(|listener| listener.port);
+        state.config.rules[index] = next;
+        self.sync_open_ports(&state);
+        Ok(())
+    }
+
+    /// Saves a matching configuration and stops accepting on one socket added
+    /// by live append in this generation. Established relays continue draining.
+    ///
+    /// # Errors
+    /// Returns the save error or rejects unrelated pending edits, an inactive
+    /// rule, or a socket that this generation did not append.
+    pub async fn save_listener_remove<E>(
+        &self,
+        candidate: FileConfig,
+        key: &str,
+        port: u16,
+        save: impl Future<Output = std::result::Result<(), E>>,
+        reject: impl Fn(anyhow::Error) -> E,
+    ) -> std::result::Result<(), E> {
+        let mut state = self.state.lock().await;
+        let (index, next, spec, runtime) = (|| {
+            anyhow::ensure!(
+                state.running && !self.relay_cancel.is_cancelled(),
+                "routing is not running"
+            );
+            let index = state
+                .config
+                .rules
+                .iter()
+                .position(|rule| rule.key == key)
+                .context("routing rule is not loaded")?;
+            let next = candidate
+                .rules
+                .get(index)
+                .context("missing candidate rule")?;
+            let mut expected = state.config.clone();
+            expected.rules[index]
+                .listen_ports
+                .clone_from(&next.listen_ports);
+            anyhow::ensure!(expected == candidate, "unrelated routing edits are staged");
+            let active = state
+                .active
+                .get(key)
+                .context("routing rule is not listening")?;
+            anyhow::ensure!(
+                active.appended_tasks.contains_key(&port)
+                    && active.can_update(&state.config.rules[index], &state.config.settings),
+                "listener was not hot-added or existing listeners are not healthy"
+            );
+            let spec = ListenSpec::from_rule(next, &candidate.settings)?;
+            anyhow::ensure!(
+                !spec.ports.is_empty()
+                    && active
+                        .spec
+                        .ports
+                        .iter()
+                        .copied()
+                        .filter(|existing| *existing != port)
+                        .eq(spec.ports.iter().copied()),
+                "listener removal must leave every other port unchanged"
+            );
+            let old = active.runtime.load();
+            let runtime = RuleRuntime::compile(next, &candidate.settings, &self.deps, Some(&old))?;
+            anyhow::ensure!(
+                spec.ports
+                    .iter()
+                    .all(|&port| { old.default_port_for(port) == runtime.default_port_for(port) }),
+                "listener removal would change a remaining listener's fallback target"
+            );
+            Ok((index, next.clone(), spec, Arc::new(runtime)))
+        })()
+        .map_err(&reject)?;
+
+        let active = state
+            .active
+            .get_mut(key)
+            .context("routing rule stopped")
+            .map_err(&reject)?;
+        let listener = active
+            .appended_tasks
+            .get_mut(&port)
+            .context("appended listener stopped")
+            .map_err(reject)?;
+        save.await?;
+
+        listener.cancel.cancel();
+        let _ = (&mut listener.task).await;
+        active.appended_tasks.remove(&port);
+        active.listeners.retain(|status| status.port != port);
+        active
+            .bound_ports
+            .retain(|(endpoint, _)| endpoint.port() != port);
+        active.runtime.store(runtime);
+        active.spec = spec;
         state.config.rules[index] = next;
         self.sync_open_ports(&state);
         Ok(())
@@ -823,6 +924,7 @@ impl Manager {
             bound_ports: Vec::new(),
             accept_cancel: self.relay_cancel.child_token(),
             accept_tasks: Vec::new(),
+            appended_tasks: BTreeMap::new(),
         };
 
         for &port in &spec.ports {
@@ -839,7 +941,7 @@ impl Manager {
                     Ok(listener) => {
                         let actual = listener.local_addr();
                         let actual_port = actual.as_ref().map_or(port, SocketAddr::port);
-                        self.add_listener(
+                        let ListenerTask { task, .. } = self.add_listener(
                             &mut active,
                             net,
                             listener,
@@ -847,6 +949,7 @@ impl Manager {
                             Arc::clone(&port_quota),
                             Arc::clone(&source_quota),
                         );
+                        active.accept_tasks.push(task);
                     }
                     Err(err) => {
                         tracing::warn!(
@@ -879,7 +982,7 @@ impl Manager {
         endpoint: (u16, Option<SocketAddr>),
         port_quota: Arc<PortQuota>,
         source_quota: Arc<SourceQuota>,
-    ) {
+    ) -> ListenerTask {
         let (port, actual) = endpoint;
         active.listeners.push(ListenerStatus {
             protocol: net.as_str().to_owned(),
@@ -893,23 +996,30 @@ impl Manager {
                 socket2::SockRef::from(&listener).only_v6().unwrap_or(true),
             ));
         }
-        active.accept_tasks.push(spawn_accept_loop(
+        let cancel = active.accept_cancel.child_token();
+        let task = spawn_accept_loop(
             listener,
             port,
             Arc::clone(&active.runtime),
             port_quota,
             source_quota,
             self.deps.clone(),
-            active.accept_cancel.clone(),
+            cancel.clone(),
             self.relay_cancel.clone(),
             Arc::clone(&self.conn_tasks),
-        ));
+        );
+        ListenerTask { cancel, task }
     }
 }
 
 async fn stop_active_rule(active: ActiveRule) {
     active.accept_cancel.cancel();
-    for task in active.accept_tasks {
+    for task in active.accept_tasks.into_iter().chain(
+        active
+            .appended_tasks
+            .into_values()
+            .map(|listener| listener.task),
+    ) {
         let _ = task.await;
     }
 }

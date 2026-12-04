@@ -101,6 +101,12 @@ pub struct FileConfig {
 pub struct Settings {
     pub frpc_path: String,
     pub frps_path: String,
+    /// SHA-256 of the explicit frpc executable for managed Unix startup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frpc_sha256: Option<String>,
+    /// SHA-256 of the explicit frps executable for managed Unix startup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frps_sha256: Option<String>,
 }
 
 /// Online-install knobs for the frp programs (WP-43). The WP-44 table
@@ -434,6 +440,7 @@ mod tests {
             settings: Settings {
                 frpc_path: "/usr/bin/frpc".into(),
                 frps_path: String::new(),
+                ..Settings::default()
             },
             install: InstallConfig {
                 auto_check: false,

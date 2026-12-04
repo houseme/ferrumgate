@@ -214,6 +214,7 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
         ) | (&Method::GET, "/api/backup/secrets")
             | (&Method::POST, "/api/backup/retention-preview")
             | (&Method::POST, "/api/cloudflared/restart")
+            | (&Method::POST, "/api/netbird/instance/restart")
             | (&Method::POST, "/api/system/public-ip" | "/api/fileusers")
     ) {
         return Access::SessionOnly;
@@ -249,6 +250,16 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
     }
     let read = matches!(*method, Method::GET | Method::HEAD);
     if *method == Method::POST
+        && module == "frp"
+        && tail
+            .split_once('/')
+            .filter(|(collection, _)| matches!(*collection, "clients" | "servers"))
+            .and_then(|(_, item)| item.split_once('/'))
+            .is_some_and(|(key, operation)| !key.is_empty() && operation == "restart")
+    {
+        return Access::SessionOnly;
+    }
+    if *method == Method::POST
         && module == "docker"
         && tail
             .strip_prefix("security/")
@@ -263,12 +274,18 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
     {
         return Access::SessionOnly;
     }
-    if *method == Method::POST
-        && module == "protoroute"
+    if module == "protoroute"
         && tail
             .strip_prefix("rules/")
             .and_then(|item| item.split_once('/'))
-            .is_some_and(|(key, action)| !key.is_empty() && action == "listeners")
+            .is_some_and(|(key, action)| {
+                !key.is_empty()
+                    && ((*method == Method::POST && action == "listeners")
+                        || (*method == Method::DELETE
+                            && action
+                                .strip_prefix("listeners/")
+                                .is_some_and(|port| !port.is_empty() && !port.contains('/'))))
+            })
     {
         return Access::SessionOnly;
     }

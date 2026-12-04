@@ -25,6 +25,7 @@ const NETWORKS_PATH: &str = "api/docker/networks";
 const VISIBLE_IMAGE_TAGS: usize = 3;
 const MAX_VISIBLE_CONTAINER_PORTS: usize = 50;
 const MAX_CONTAINER_PROCESSES: usize = 1_000;
+const MAX_CONTAINER_EVENTS: usize = 32;
 
 #[derive(Deserialize)]
 struct Container {
@@ -231,6 +232,65 @@ fn process_snapshot(rows: Vec<ContainerProcess>) -> Result<ContainerSnapshot, Er
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ContainerEventHistory {
+    container_id: String,
+    events: Vec<ContainerEvent>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContainerEvent {
+    at: String,
+    action: LifecycleAction,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LifecycleAction {
+    Create,
+    Start,
+    Stop,
+    Restart,
+    Die,
+    Kill,
+    Oom,
+    Pause,
+    Unpause,
+    Destroy,
+}
+
+impl LifecycleAction {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Create => "创建",
+            Self::Start => "启动",
+            Self::Stop => "停止",
+            Self::Restart => "重启",
+            Self::Die => "退出",
+            Self::Kill => "发送信号",
+            Self::Oom => "内存不足",
+            Self::Pause => "暂停",
+            Self::Unpause => "恢复运行",
+            Self::Destroy => "删除",
+        }
+    }
+}
+
+fn event_snapshot(history: ContainerEventHistory, id: &str) -> Result<ContainerSnapshot, Error> {
+    if !matching_container_id(&history.container_id, id)
+        || history.events.len() > MAX_CONTAINER_EVENTS
+        || history
+            .events
+            .iter()
+            .any(|row| api::utc_timestamp(&row.at).is_none())
+    {
+        return Err(Error::BadResponse);
+    }
+    Ok(ContainerSnapshot::Events(history.events))
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ContainerDetails {
     id: String,
@@ -382,21 +442,24 @@ enum ContainerRead {
     Details,
     Stats,
     Processes,
+    Events,
 }
 
 impl ContainerRead {
-    const OPTIONS: [Self; 3] = [Self::Details, Self::Stats, Self::Processes];
+    const OPTIONS: [Self; 4] = [Self::Details, Self::Stats, Self::Processes, Self::Events];
 
     fn label(self) -> &'static str {
         match self {
             Self::Details => "详情",
             Self::Stats => "统计",
             Self::Processes => "进程",
+            Self::Events => "事件",
         }
     }
 
     fn accepts_id(self, id: &str) -> bool {
-        valid_container_id(id) && (self != Self::Processes || id.len() == 64)
+        valid_container_id(id)
+            && (!matches!(self, Self::Processes | Self::Events) || id.len() == 64)
     }
 
     fn path(self, id: &str) -> Option<String> {
@@ -405,6 +468,7 @@ impl ContainerRead {
                 Self::Details => "",
                 Self::Stats => "/stats",
                 Self::Processes => "/processes",
+                Self::Events => "/events",
             };
             format!("{CONTAINERS_PATH}/{id}{suffix}")
         })
@@ -415,6 +479,7 @@ enum ContainerSnapshot {
     Details(ContainerDetails),
     Stats(Stats),
     Processes(Vec<ContainerProcess>),
+    Events(Vec<ContainerEvent>),
 }
 
 struct Selection {
@@ -669,6 +734,9 @@ fn load_container_selection(
                 .and_then(Stats::checked)
                 .map(ContainerSnapshot::Stats),
             ContainerRead::Processes => api::get(&path).await.and_then(process_snapshot),
+            ContainerRead::Events => api::get(&path)
+                .await
+                .and_then(|history| event_snapshot(history, &target.id)),
         };
         batch(|| {
             match result {
@@ -685,6 +753,7 @@ fn load_container_selection(
                                 ContainerRead::Details => "容器或详情接口不存在。",
                                 ContainerRead::Stats => "容器或统计接口不存在。",
                                 ContainerRead::Processes => "容器或进程接口不存在。",
+                                ContainerRead::Events => "容器或事件接口不存在。",
                             };
                             selection.snapshot = match result {
                                 Ok(snapshot) => Load::Ready(snapshot),
@@ -876,6 +945,7 @@ pub fn DockerView(administrator: bool) -> impl IntoView {
                         }),
                         Load::Ready(ContainerSnapshot::Stats(stats)) => stats_view(stats).into_any(),
                         Load::Ready(ContainerSnapshot::Processes(rows)) => processes_view(rows),
+                        Load::Ready(ContainerSnapshot::Events(rows)) => events_view(rows),
                     };
                     view! {
                         <section class="module-panel configuration-panel">
@@ -1974,6 +2044,29 @@ fn processes_view(rows: &[ContainerProcess]) -> AnyView {
     .into_any()
 }
 
+fn events_view(rows: &[ContainerEvent]) -> AnyView {
+    if rows.is_empty() {
+        return view! { <p class="list-empty" role="status">"Engine 暂无最近一小时的容器生命周期事件。"</p> }.into_any();
+    }
+    let rows = rows
+        .iter()
+        .map(|row| {
+            let at = row.at.clone();
+            let display = at.clone();
+            let label = row.action.label();
+            view! { <tr><td><time datetime=at>{display}</time></td><td>{label}</td></tr> }
+        })
+        .collect_view();
+    view! {
+        <div class="table-scroll">
+            <table aria-label="最近一小时的容器生命周期事件">
+                <thead><tr><th scope="col">"时间（UTC）"</th><th scope="col">"事件"</th></tr></thead>
+                <tbody>{rows}</tbody>
+            </table>
+        </div>
+    }.into_any()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2193,6 +2286,40 @@ mod tests {
                 .path(&format!("{}g", &full_id[..63]))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn event_reads_require_exact_container_id_and_bounded_typed_events() {
+        let full_id = "0123456789abcdef".repeat(4);
+        assert_eq!(
+            ContainerRead::Events.path(&full_id),
+            Some(format!("api/docker/containers/{full_id}/events")),
+        );
+        assert!(ContainerRead::Events.path(&full_id[..12]).is_none());
+        let history = |id: &str, events| {
+            serde_json::from_value::<ContainerEventHistory>(
+                serde_json::json!({"containerId":id, "events":events}),
+            )
+        };
+        let row = serde_json::json!({"at":"2026-12-05T01:02:03Z", "action":"start"});
+        assert!(matches!(
+            event_snapshot(history(&full_id, vec![row.clone()]).unwrap(), &full_id),
+            Ok(ContainerSnapshot::Events(rows)) if rows.len() == 1
+        ));
+        assert!(event_snapshot(history(&"a".repeat(64), Vec::new()).unwrap(), &full_id).is_err());
+        assert!(
+            event_snapshot(
+                history(&full_id, vec![row; MAX_CONTAINER_EVENTS + 1]).unwrap(),
+                &full_id
+            )
+            .is_err()
+        );
+        let malformed_time = serde_json::json!({"at":"engine-private-timestamp", "action":"start"});
+        assert!(
+            event_snapshot(history(&full_id, vec![malformed_time]).unwrap(), &full_id).is_err()
+        );
+        let unsupported_action = serde_json::json!({"at":"2026-12-05T01:02:03Z", "action":"exec_start: private command"});
+        assert!(history(&full_id, vec![unsupported_action]).is_err());
     }
 
     #[test]

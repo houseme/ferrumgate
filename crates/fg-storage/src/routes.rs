@@ -24,7 +24,7 @@
 //! and upstream `/api/storage/files/{key}/*` paths):
 //! - `GET  /api/storage/{mounts,files}/{key}/list?path=...`
 //! - `GET  /api/storage/{mounts,files}/{key}/download?path=...` (streaming + HTTP `Range`)
-//! - `GET  /api/storage/files/{key}/webdav-stream?path=...&expectedSize=...` (version-checked attachment)
+//! - `GET  /api/storage/files/{key}/webdav-stream?path=...&expectedSize=...&expectedRevision=...` (version-checked attachment with optional single HTTP range)
 //! - `POST /api/storage/files/{key}/sha256` (confined local regular file, read-only on disk)
 //! - `POST /api/storage/{mounts,files}/{key}/upload?path=...` (constant-memory streaming)
 //! - `POST /api/storage/{mounts,files}/{key}/mkdir`
@@ -50,7 +50,7 @@ use axum::{
         HeaderMap, HeaderValue, Method, StatusCode, Uri,
         header::{
             ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-            CONTENT_TYPE, RANGE, X_CONTENT_TYPE_OPTIONS,
+            CONTENT_TYPE, ETAG, IF_RANGE, RANGE, X_CONTENT_TYPE_OPTIONS,
         },
     },
     response::{IntoResponse, Response},
@@ -70,6 +70,7 @@ use tokio::{
 use crate::{
     fs::{
         ByteRange, ChannelAsyncReader, FsError, join_segments, normalize_rel_path,
+        resolve_byte_range, suffix_range,
         webdav::{
             MANAGED_COLLECTION_DEPTH, ManagedDavStream, STREAM_FILE_LIMIT, valid_managed_child_name,
         },
@@ -272,9 +273,18 @@ pub(crate) fn mount_admin(
         "Stream a verified file of at most 1 GiB from a trusted read-only HTTPS WebDAV mount",
         RouteModels::default()
             .query::<WebDavStreamQuery>()
+            .optional_header("Range", "One byte range within the observed file size")
+            .optional_header(
+                "If-Range",
+                "Exact strong ETag from a previous response for this revision",
+            )
             .stream(StreamPolicy::WritersOnly, &["application/octet-stream"])
+            .additional_success_status(StatusCode::PARTIAL_CONTENT)
             .response_header("content-length", "Verified length in bytes")
             .response_header("content-disposition", "Validated file attachment name")
+            .response_header("accept-ranges", "Supports one bytes range")
+            .response_header("content-range", "Verified byte range on a 206 response")
+            .response_header("etag", "Strong ETag representing the opaque file revision")
             .response_header(
                 WEBDAV_FILE_REVISION,
                 "Opaque SHA-256 revision of the verified file",
@@ -286,6 +296,14 @@ pub(crate) fn mount_admin(
             .error_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "File exceeds the WebDAV streaming limit",
+            )
+            .error_response(
+                StatusCode::PRECONDITION_FAILED,
+                "If-Range does not match the observed revision",
+            )
+            .error_response(
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "Range is invalid or outside the observed file size",
             )
             .error_response(
                 StatusCode::NOT_IMPLEMENTED,
@@ -308,11 +326,8 @@ pub(crate) fn mount_admin(
             if !uri
                 .query()
                 .is_some_and(|query| query.len() <= WEBDAV_STREAM_QUERY_LIMIT)
-                || headers.contains_key(RANGE)
             {
-                return bad_request(
-                    "WebDAV streaming requires a bounded query and no Range header",
-                );
+                return bad_request("WebDAV streaming requires a bounded query");
             }
             let Ok(Query(query)) = Query::<WebDavStreamQuery>::try_from_uri(&uri) else {
                 return bad_request("invalid WebDAV streaming query");
@@ -330,6 +345,14 @@ pub(crate) fn mount_admin(
             if query.expected_size > STREAM_FILE_LIMIT {
                 return webdav_stream_too_large();
             }
+            let range = match webdav_stream_range(
+                &headers,
+                query.expected_size,
+                &query.expected_revision,
+            ) {
+                Ok(range) => range,
+                Err(response) => return response,
+            };
             managed_webdav(
                 remote,
                 remote_budget,
@@ -339,6 +362,7 @@ pub(crate) fn mount_admin(
                     file,
                     expected_size: query.expected_size,
                     expected_revision: query.expected_revision,
+                    range,
                 },
             )
             .await
@@ -974,6 +998,83 @@ fn same_origin_webdav_stream(headers: &HeaderMap) -> bool {
     valid_site && sites.next().is_none() && !headers.contains_key("origin")
 }
 
+fn webdav_stream_etag(revision: &str) -> HeaderValue {
+    HeaderValue::from_str(&format!("\"{revision}\"")).expect("valid hex revision")
+}
+
+fn webdav_stream_range(
+    headers: &HeaderMap,
+    total_size: u64,
+    revision: &str,
+) -> Result<Option<Range<u64>>, Response> {
+    let mut ranges = headers.get_all(RANGE).iter();
+    let Some(value) = ranges.next() else {
+        return Ok(None);
+    };
+    let unsatisfiable = || fs_error_response(FsError::RangeNotSatisfiable { total_size });
+    if ranges.next().is_some() || value.len() > 64 {
+        return Err(unsatisfiable());
+    }
+    let span = match value
+        .to_str()
+        .ok()
+        .and_then(|raw| parse_range_header(raw).ok())
+    {
+        Some(ParsedRange::FromStart(span)) => span,
+        Some(ParsedRange::Suffix(length)) => {
+            suffix_range(total_size, length).map_err(fs_error_response)?
+        }
+        None => return Err(unsatisfiable()),
+    };
+    let (start, end) = resolve_byte_range(span, total_size).map_err(fs_error_response)?;
+    let mut validators = headers.get_all(IF_RANGE).iter();
+    if let Some(validator) = validators.next()
+        && (validators.next().is_some() || validator != webdav_stream_etag(revision))
+    {
+        // A revision-bound download cannot fall back to a different representation.
+        return Err(fg_admin::ApiError::new(
+            StatusCode::PRECONDITION_FAILED,
+            "WebDAV If-Range does not match the observed revision",
+        )
+        .into_response());
+    }
+    Ok(Some(start..end + 1))
+}
+
+#[cfg(test)]
+mod webdav_stream_range_tests {
+    use super::*;
+
+    const REVISION: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn stream_resolves_one_suffix_and_checks_all_validator_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RANGE, HeaderValue::from_static("bytes=-4"));
+        headers.insert(IF_RANGE, webdav_stream_etag(REVISION));
+        assert_eq!(
+            webdav_stream_range(&headers, 20, REVISION).expect("valid suffix request"),
+            Some(16..20),
+        );
+
+        headers.append(IF_RANGE, webdav_stream_etag(REVISION));
+        assert_eq!(
+            webdav_stream_range(&headers, 20, REVISION)
+                .expect_err("repeated validators must be rejected")
+                .status(),
+            StatusCode::PRECONDITION_FAILED,
+        );
+        headers.remove(IF_RANGE);
+        headers.append(RANGE, HeaderValue::from_static("bytes=2-3"));
+        assert_eq!(
+            webdav_stream_range(&headers, 20, REVISION)
+                .expect_err("repeated ranges must be rejected")
+                .status(),
+            StatusCode::RANGE_NOT_SATISFIABLE,
+        );
+    }
+}
+
 #[derive(serde::Serialize, schemars::JsonSchema)]
 struct WebDavFileDigest {
     name: String,
@@ -992,6 +1093,7 @@ enum WebDavOperation {
         file: WebDavTarget,
         expected_size: u64,
         expected_revision: String,
+        range: Option<Range<u64>>,
     },
     FileSha256(WebDavTarget),
 }
@@ -1033,12 +1135,16 @@ fn webdav_stream_too_large() -> Response {
 
 fn webdav_stream_attachment(
     stream: ManagedDavStream,
-    length: u64,
     filename: &str,
     mut policy: watch::Receiver<Arc<Settings>>,
     permit: OwnedSemaphorePermit,
 ) -> Response {
-    let ManagedDavStream { response, revision } = stream;
+    let ManagedDavStream {
+        response,
+        length,
+        content_range,
+        revision,
+    } = stream;
     let (tx, rx) = mpsc::channel(limits::STREAM_CHANNEL_CAPACITY);
     tokio::spawn(async move {
         let result = tokio::select! {
@@ -1059,7 +1165,17 @@ fn webdav_stream_attachment(
         Some(permit),
     ));
     let mut response = webdav_attachment_response(body, length, filename);
-    response.headers_mut().insert(
+    if let Some(content_range) = content_range {
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+        response.headers_mut().insert(
+            CONTENT_RANGE,
+            HeaderValue::from_str(&content_range).expect("valid numeric range"),
+        );
+    }
+    let headers = response.headers_mut();
+    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(ETAG, webdav_stream_etag(&revision));
+    headers.insert(
         WEBDAV_FILE_REVISION,
         HeaderValue::from_str(&revision).expect("valid hex revision"),
     );
@@ -1199,6 +1315,7 @@ async fn managed_webdav(
                 file,
                 expected_size,
                 expected_revision,
+                range,
             } => {
                 let stream = open_managed_stream(
                     &mount,
@@ -1206,11 +1323,11 @@ async fn managed_webdav(
                     &file.name,
                     *expected_size,
                     expected_revision,
+                    range.as_ref(),
                 )
                 .await?;
                 Ok(webdav_stream_attachment(
                     stream,
-                    *expected_size,
                     &file.name,
                     stream_policy,
                     permit,

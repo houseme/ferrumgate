@@ -920,6 +920,9 @@ fn document<'a>(operations: impl Iterator<Item = &'a Operation>) -> Value {
             definition["responses"][success]["headers"] =
                 Value::Object(route.models.response_headers.clone());
         }
+        if let Some(status) = route.models.additional_success_status {
+            definition["responses"][status.as_str()] = definition["responses"][success].clone();
+        }
         for (status, error) in &route.models.error_responses {
             definition["responses"][status] = error.clone();
         }

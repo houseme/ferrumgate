@@ -353,6 +353,7 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         ),
         ("/api/docker/images", "get", "docker:read"),
         ("/api/docker/compose/projects", "get", "docker:read"),
+        ("/api/docker/containers/{id}/events", "get", "docker:read"),
         (
             "/api/docker/compose/projects/{name}/services/{service}/containers/{id}/stats",
             "get",
@@ -458,6 +459,13 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         "string"
     );
     assert!(file_hash["responses"]["413"].is_object());
+    let events = &spec["paths"]["/api/docker/containers/{id}/events"]["get"]["responses"];
+    let event_schema = &events["200"]["content"]["application/json"]["schema"];
+    assert_eq!(event_schema["properties"]["containerId"]["type"], "string");
+    assert_eq!(event_schema["properties"]["events"]["type"], "array");
+    for status in ["400", "404", "502", "503", "504"] {
+        assert!(events[status].is_object(), "{status}");
+    }
     let streaming_path = "/api/storage/files/{key}/webdav-stream";
     let streaming = &spec["paths"][streaming_path]["get"];
     assert!(markdown.contains(streaming_path));
@@ -478,7 +486,23 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
             "{name}"
         );
     }
-    for status in ["409", "413", "501"] {
+    for name in ["Range", "If-Range"] {
+        assert!(parameters.iter().any(|parameter| {
+            parameter["in"] == "header"
+                && parameter["name"]
+                    .as_str()
+                    .is_some_and(|actual| actual.eq_ignore_ascii_case(name))
+        }));
+    }
+    let partial = &streaming["responses"]["206"];
+    assert_eq!(
+        partial["content"]["application/octet-stream"]["schema"]["format"],
+        "binary"
+    );
+    for name in ["accept-ranges", "content-range", "etag"] {
+        assert!(partial["headers"][name].is_object(), "{name}");
+    }
+    for status in ["409", "412", "413", "416", "501"] {
         assert!(streaming["responses"][status].is_object(), "{status}");
     }
     for path in [
@@ -707,6 +731,23 @@ fn api_docs_exports_selected_tunnel_inventory_routes_without_loading_deployment(
         } else {
             assert!(spec["paths"][enabled].is_null());
         }
+        for path in [
+            "/api/frp/clients/{key}/restart",
+            "/api/frp/servers/{key}/restart",
+        ] {
+            assert_eq!(markdown.contains(path), expected[0]);
+            let operation = &spec["paths"][path]["post"];
+            if expected[0] {
+                assert_eq!(operation["x-required-scope"], "!denied");
+                assert_eq!(operation["x-token-allowed"], false);
+                assert_eq!(operation["x-upload-max-bytes"], 1024);
+                for status in ["409", "503"] {
+                    assert!(operation["responses"][status].is_object(), "{status}");
+                }
+            } else {
+                assert!(operation.is_null());
+            }
+        }
     }
     assert_eq!(std::fs::read_dir(config.path())?.count(), 2);
     for file in ["frp.json", "cloudflared.json"] {
@@ -775,6 +816,18 @@ fn api_docs_exports_selected_cron_and_performance_routes() -> Result<()> {
             (
                 "cron",
                 "/api/cron/tasks/{key}/http-execution/cancel",
+                "post",
+                "cron:write",
+            ),
+            (
+                "cron",
+                "/api/cron/tasks/{key}/command-execution",
+                "get",
+                "cron:read",
+            ),
+            (
+                "cron",
+                "/api/cron/tasks/{key}/command-execution/cancel",
                 "post",
                 "cron:write",
             ),
@@ -849,7 +902,10 @@ fn api_docs_exports_selected_mesh_inventories() -> Result<()> {
                 .filter(|route| route.starts_with(&prefix))
                 .collect();
             if selected.contains(&provider) {
-                assert_eq!(routes.len(), expected_routes.len() + 1);
+                assert_eq!(
+                    routes.len(),
+                    expected_routes.len() + 1 + usize::from(provider == "netbird")
+                );
                 for route in &expected_routes {
                     assert!(markdown.contains(route.as_str()));
                     assert_eq!(
@@ -865,6 +921,15 @@ fn api_docs_exports_selected_mesh_inventories() -> Result<()> {
                     format!("{provider}:write")
                 );
                 assert_eq!(paths[&route]["put"]["x-token-allowed"], true);
+                if provider == "netbird" {
+                    let restart = &paths["/api/netbird/instance/restart"]["post"];
+                    assert_eq!(restart["x-required-scope"], "!denied");
+                    assert_eq!(restart["x-token-allowed"], false);
+                    assert_eq!(restart["x-upload-max-bytes"], 1024);
+                    for status in ["409", "503"] {
+                        assert!(restart["responses"][status].is_object(), "{status}");
+                    }
+                }
             } else {
                 assert!(routes.is_empty(), "unexpected routes for {provider}");
             }
@@ -1596,6 +1661,14 @@ fn api_docs_exports_selected_routing_and_policy_routes() -> Result<()> {
             assert_eq!(append["x-token-allowed"], false);
             assert_eq!(append["x-required-scope"], "!denied");
             assert_eq!(append["x-upload-max-bytes"], 1024);
+            let remove_path = "/api/protoroute/rules/{key}/listeners/{port}";
+            let remove = &spec["paths"][remove_path]["delete"];
+            assert!(markdown.contains(remove_path));
+            assert_eq!(remove["x-token-allowed"], false);
+            assert_eq!(remove["x-required-scope"], "!denied");
+            for status in ["409", "412", "428"] {
+                assert!(remove["responses"][status].is_object(), "{status}");
+            }
             for path in [append_path, "/api/protoroute/rules/{key}/listeners/preview"] {
                 let request = &spec["paths"][path]["post"]["requestBody"]["content"]["application/json"]
                     ["schema"];

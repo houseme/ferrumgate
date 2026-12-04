@@ -23,6 +23,8 @@ use crate::{
 };
 
 const MAX_REQUEST_BYTES: u64 = 16 * 1024;
+#[cfg(unix)]
+const BINDING_FILE: &str = "build-plan.json";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +69,110 @@ struct BuildPlan {
 struct PlannedArtifact {
     target: &'static str,
     filename: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ArtifactBinding<'a> {
+    schema: u8,
+    artifact_key: &'a str,
+    profile: &'a str,
+    artifacts: Vec<&'a PlannedArtifact>,
+}
+
+enum OutputMode {
+    Preview,
+    Binding,
+    #[cfg(unix)]
+    Verify {
+        directory: std::path::PathBuf,
+        public_key: std::path::PathBuf,
+    },
+}
+
+impl BuildPlan {
+    fn binding(&self) -> Result<ArtifactBinding<'_>> {
+        let artifact_key = self
+            .artifact_key
+            .as_deref()
+            .context("a build plan binding requires a release version")?;
+        let mut expected_artifact_count = 0;
+        for target in &self.targets {
+            expected_artifact_count += match target.kind {
+                Kind::Tar | Kind::Fpk => 1,
+                Kind::Openwrt => 2,
+                Kind::Docker => {
+                    anyhow::bail!("Docker images require a separate verification workflow")
+                }
+            };
+        }
+        let artifacts: Vec<_> = self
+            .tar_archives
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .chain(self.installers.as_deref().unwrap_or_default())
+            .collect();
+        ensure!(
+            artifacts.len() == expected_artifact_count,
+            "the build plan requires a portable artifact name for every selected package"
+        );
+        Ok(ArtifactBinding {
+            schema: 1,
+            artifact_key,
+            profile: &self.selection.profile,
+            artifacts,
+        })
+    }
+}
+
+impl ArtifactBinding<'_> {
+    fn document(&self) -> Result<String> {
+        let mut document = serde_json::to_string(self)?;
+        document.push('\n');
+        Ok(document)
+    }
+
+    #[cfg(unix)]
+    fn verify(&self, directory: &Path, public_key: &Path) -> Result<()> {
+        use std::collections::HashSet;
+
+        let binding_digest = sha256_bytes(self.document()?.as_bytes());
+        let (signer_key_id, _) = crate::sign::verify_directory(directory, public_key, |entries| {
+            let mut expected: HashSet<_> = self
+                .artifacts
+                .iter()
+                .map(|artifact| artifact.filename.as_str())
+                .chain([BINDING_FILE])
+                .collect();
+            for entry in entries {
+                ensure!(
+                    expected.remove(entry.filename.as_str()),
+                    "signed file `{}` is outside the requested build plan",
+                    entry.filename
+                );
+                if entry.filename == BINDING_FILE {
+                    ensure!(
+                        entry.sha256 == binding_digest,
+                        "signed build-plan.json does not match the resolved plan"
+                    );
+                }
+            }
+            if let Some(name) = expected.into_iter().min() {
+                anyhow::bail!("file `{name}` is missing from the signed build plan bundle");
+            }
+            Ok(())
+        })?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "artifactKey": self.artifact_key,
+                "signerKeyId": signer_key_id,
+                "verifiedArtifacts": self.artifacts.len(),
+            })
+        );
+        Ok(())
+    }
 }
 
 impl BuildRequest {
@@ -231,19 +337,39 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<()> {
     if matches!(args, [flag] if matches!(flag.as_str(), "-h" | "--help")) {
         println!(concat!(
             "Usage: cargo xtask build-plan < request.json\n",
-            "       cargo xtask build-plan --options\n\n",
+            "       cargo xtask build-plan --options\n",
+            "       cargo xtask build-plan --binding < request.json > build-plan.json\n",
+            "       cargo xtask build-plan --verify-dir DIR --public-key KEY < request.json (Unix)\n\n",
             "Request fields: modules (ID array) or preset (ID), lang (ID), targets (ID array).\n",
-            "Set version (release tag, e.g. v1.2.3) to include artifactKey, tarArchives and installers."
+            "Set version (release tag, e.g. v1.2.3) to include artifactKey, tarArchives and installers.\n",
+            "Bundle verification requires the signed build-plan.json and exactly its planned local files."
         ));
         return Ok(());
     }
     if matches!(args, [flag] if flag == "--options") {
         return build_options(root);
     }
-    ensure!(
-        args.is_empty(),
-        "build-plan reads a JSON request from stdin"
-    );
+    let output = match args {
+        [] => OutputMode::Preview,
+        [flag] if flag == "--binding" => OutputMode::Binding,
+        _ if args
+            .iter()
+            .any(|flag| flag == "--verify-dir" || flag == "--public-key") =>
+        {
+            #[cfg(unix)]
+            {
+                let [directory, public_key] =
+                    crate::sign::options(args, ["--verify-dir", "--public-key"])?;
+                OutputMode::Verify {
+                    directory: directory.into(),
+                    public_key: public_key.into(),
+                }
+            }
+            #[cfg(not(unix))]
+            anyhow::bail!("build plan directory verification requires a Unix host")
+        }
+        _ => anyhow::bail!("build-plan reads a JSON request from stdin"),
+    };
 
     let mut bytes = Vec::new();
     std::io::stdin()
@@ -265,6 +391,14 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<()> {
     let manifest = Manifest::load(&root.join("features.toml"))?;
     let implemented = implemented_modules(root, &manifest);
     let plan = request.resolve(&manifest, &implemented)?;
-    println!("{}", serde_json::to_string(&plan)?);
+    match output {
+        OutputMode::Preview => println!("{}", serde_json::to_string(&plan)?),
+        OutputMode::Binding => print!("{}", plan.binding()?.document()?),
+        #[cfg(unix)]
+        OutputMode::Verify {
+            directory,
+            public_key,
+        } => plan.binding()?.verify(&directory, &public_key)?,
+    }
     Ok(())
 }

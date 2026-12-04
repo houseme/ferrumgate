@@ -240,6 +240,166 @@ async fn launch_docker(
 }
 
 #[tokio::test]
+async fn container_events_read_a_bounded_redacted_history_for_the_exact_id() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let socket = directory.path().join("engine.sock");
+    let listener = UnixListener::bind(&socket)?;
+    let mode = Arc::new(AtomicUsize::new(0));
+    let event_requests = Arc::new(AtomicUsize::new(0));
+    let engine = tokio::spawn({
+        let (mode, event_requests) = (mode.clone(), event_requests.clone());
+        async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (mode, event_requests) = (mode.clone(), event_requests.clone());
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service_fn(move |req| {
+                        let mode = mode.load(Ordering::Relaxed);
+                        let event_requests = event_requests.clone();
+                        async move {
+                            assert_eq!(req.method(), Method::GET);
+                            let (status, body) = if req.uri().path() == format!("/containers/{CONTAINER_ID}/json") {
+                                assert!(req.uri().query().is_none());
+                                match mode {
+                                    1 => (StatusCode::NOT_FOUND, Bytes::from_static(b"engine-private-error")),
+                                    2 => (StatusCode::OK, json!({"Id":SECOND_CONTAINER_ID}).to_string().into()),
+                                    _ => (StatusCode::OK, json!({"Id":CONTAINER_ID,"Config":{"Env":["engine-private-inspect"]}}).to_string().into()),
+                                }
+                            } else {
+                                assert_eq!(req.uri().path(), "/events");
+                                event_requests.fetch_add(1, Ordering::Relaxed);
+                                let query: std::collections::BTreeMap<_, _> = req.uri().query()
+                                    .expect("finite query")
+                                    .split('&')
+                                    .map(|pair| pair.split_once('=').expect("query pair"))
+                                    .collect();
+                                assert_eq!(query.len(), 3);
+                                let since: i64 = query["since"].parse().unwrap();
+                                let until: i64 = query["until"].parse().unwrap();
+                                assert_eq!(until - since, 3600);
+                                let container = format!("%22container%22%3A%5B%22{CONTAINER_ID}%22%5D");
+                                let kind = "%22type%22%3A%5B%22container%22%5D";
+                                assert!(
+                                    query["filters"] == format!("%7B{container}%2C{kind}%7D")
+                                    || query["filters"] == format!("%7B{kind}%2C{container}%7D"),
+                                    "unexpected upstream filter: {}", query["filters"],
+                                );
+                                let event = |kind: &str, action: &str, id: &str, at: i64| json!({
+                                    "Type": kind, "Action": action, "Actor":{"ID":id,"Attributes":{"secret":"engine-private-event"}},"time":at
+                                }).to_string();
+                                let body = match mode {
+                                    3 => Bytes::from_static(b"{engine-private-malformed"),
+                                    4 => Bytes::from(vec![b' '; 512 * 1024 + 1]),
+                                    5 => {
+                                        std::future::pending::<()>().await;
+                                        unreachable!("stalled Engine request")
+                                    }
+                                    _ => (1..=40).map(|offset| event("container", "start", CONTAINER_ID, until - offset))
+                                        .chain([
+                                            event("container", "restart", SECOND_CONTAINER_ID, until),
+                                            event("image", "start", CONTAINER_ID, until),
+                                            event("container", "exec_start: engine-private-command", CONTAINER_ID, until),
+                                            event("container", "pause", CONTAINER_ID, since - 1),
+                                            event("container", "stop", CONTAINER_ID, until + 1),
+                                        ]).collect::<Vec<_>>().join("\n").into(),
+                                };
+                                (StatusCode::OK, body)
+                            };
+                            Ok::<_, Infallible>(Response::builder().status(status).body(Full::new(body)).unwrap())
+                        }
+                    }))
+                    .await;
+            }
+        }
+    });
+    let config = directory.path().join("config");
+    let store = ConfigStore::open(&config)?;
+    AccountManager::open(store.clone(), Some("Docker-admin-fixture$123"))?;
+    store.save(
+        "docker",
+        &json!({"host":format!("unix://{}", socket.display())}),
+    )?;
+    let tokens = TokenManager::open(store, ["docker".into(), "status".into()], Instant::now())?;
+    let token = |name: &str, scope: &str| -> Result<String> {
+        Ok(tokens
+            .create(
+                TokenInput {
+                    name: name.to_owned(),
+                    scopes: vec![scope.to_owned()],
+                    disabled: false,
+                    expires_at: None,
+                    group: None,
+                },
+                OffsetDateTime::now_utc(),
+            )?
+            .1)
+    };
+    let reader = token("events-reader", "docker:read")?;
+    let unrelated = token("unrelated-reader", "status:read")?;
+    drop(tokens);
+    let (mut child, _logs, address) = launch_docker(&config).await?;
+    let path = format!("{CONTAINERS}/{CONTAINER_ID}/events");
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(unrelated.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(call(address, Method::GET, &path, token).await?.0, expected);
+    }
+    let prefix = format!("{CONTAINERS}/{}/events", &CONTAINER_ID[..12]);
+    assert_eq!(
+        call(address, Method::GET, &prefix, Some(&reader)).await?.0,
+        StatusCode::BAD_REQUEST
+    );
+    for (selected_mode, expected) in [(1, StatusCode::NOT_FOUND), (2, StatusCode::BAD_GATEWAY)] {
+        mode.store(selected_mode, Ordering::Relaxed);
+        assert_eq!(
+            call(address, Method::GET, &path, Some(&reader)).await?.0,
+            expected
+        );
+    }
+    assert_eq!(event_requests.load(Ordering::Relaxed), 0);
+
+    mode.store(0, Ordering::Relaxed);
+    let (status, body) = call(address, Method::GET, &path, Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!String::from_utf8_lossy(&body).contains("engine-private"));
+    let history: Value = serde_json::from_slice(&body)?;
+    assert_eq!(history["containerId"], CONTAINER_ID);
+    let rows = history["events"].as_array().context("event rows")?;
+    assert_eq!(rows.len(), 32);
+    for row in rows {
+        assert_eq!(row.as_object().context("event object")?.len(), 2);
+        assert_eq!(row["action"], "start");
+    }
+    for rows in rows.windows(2) {
+        let timestamp = |row: &Value| {
+            OffsetDateTime::parse(
+                row["at"].as_str().unwrap(),
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            timestamp(&rows[0]).unix_timestamp() - timestamp(&rows[1]).unix_timestamp(),
+            1
+        );
+    }
+
+    for (selected_mode, expected) in [
+        (3, StatusCode::BAD_GATEWAY),
+        (4, StatusCode::BAD_GATEWAY),
+        (5, StatusCode::GATEWAY_TIMEOUT),
+    ] {
+        mode.store(selected_mode, Ordering::Relaxed);
+        let (status, body) = call(address, Method::GET, &path, Some(&reader)).await?;
+        assert_eq!(status, expected);
+        assert!(!String::from_utf8_lossy(&body).contains("engine-private"));
+    }
+    child.kill().await?;
+    engine.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn compose_stats_require_a_stable_replica_and_cancel_on_disconnect() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let socket = directory.path().join("engine.sock");

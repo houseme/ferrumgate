@@ -105,6 +105,8 @@ pub(crate) struct ManagedDavRange {
 
 pub(crate) struct ManagedDavStream {
     pub response: reqwest::Response,
+    pub length: u64,
+    pub content_range: Option<String>,
     pub revision: String,
 }
 
@@ -229,13 +231,14 @@ pub(crate) async fn download_managed_range(
     })
 }
 
-/// Opens a whole-file body only after the server confirms the observed representation.
+/// Opens a whole-file or partial body after the server confirms the observed representation.
 pub(crate) async fn open_managed_stream(
     mount: &Mount,
     ancestors: &[String],
     name: &str,
     expected_size: u64,
     expected_revision: &str,
+    range: Option<&Range<u64>>,
 ) -> Result<ManagedDavStream, FsError> {
     let (client, target) = managed_endpoint(mount, ManagedDavTarget::File { ancestors, name })?;
     let xml = managed_propfind(&client, mount, &target, "0", MANAGED_FILE_DOWNLOAD_BODY).await?;
@@ -254,17 +257,39 @@ pub(crate) async fn open_managed_stream(
     if size != expected_size || expected_revision != revision {
         return Err(FsError::SourceChanged);
     }
-    let response = managed_request(&client, mount, Method::GET, target)
+    let mut request = managed_request(&client, mount, Method::GET, target)
         .header(ACCEPT_ENCODING, "identity")
-        .header(IF_MATCH, validator.clone())
-        .send()
-        .await
-        .map_err(|_| download_failed())?;
+        .header(IF_MATCH, validator.clone());
+    let (length, content_range) = if let Some(range) = range {
+        if range.is_empty() || range.end > size {
+            return Err(FsError::RangeNotSatisfiable { total_size: size });
+        }
+        let start = range.start;
+        let last = range.end - 1;
+        request = request.header(RANGE, format!("bytes={start}-{last}"));
+        (
+            range.end - start,
+            Some(format!("bytes {start}-{last}/{size}")),
+        )
+    } else {
+        (size, None)
+    };
+    let response = request.send().await.map_err(|_| download_failed())?;
     if response.status() == StatusCode::PRECONDITION_FAILED {
         return Err(FsError::SourceChanged);
     }
-    validate_download_headers(&response, Some(&validator), Some(size), None)?;
-    Ok(ManagedDavStream { response, revision })
+    validate_download_headers(
+        &response,
+        Some(&validator),
+        Some(length),
+        content_range.as_deref(),
+    )?;
+    Ok(ManagedDavStream {
+        response,
+        length,
+        content_range,
+        revision,
+    })
 }
 
 fn managed_range_revision(

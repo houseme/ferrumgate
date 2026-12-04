@@ -12,6 +12,7 @@ pub struct RouteModels {
     pub(crate) response_headers: serde_json::Map<String, Value>,
     pub(crate) error_responses: serde_json::Map<String, Value>,
     pub(crate) success_status: Option<StatusCode>,
+    pub(crate) additional_success_status: Option<StatusCode>,
     pub(crate) stream: Option<StreamPolicy>,
 }
 
@@ -119,6 +120,16 @@ impl RouteModels {
             "a success response requires a 2xx status"
         );
         self.success_status = Some(status);
+        self
+    }
+
+    /// Documents a second successful status with the same content and headers.
+    pub fn additional_success_status(mut self, status: StatusCode) -> Self {
+        assert!(
+            status.is_success(),
+            "a success response requires a 2xx status"
+        );
+        self.additional_success_status = Some(status);
         self
     }
 

@@ -2,11 +2,12 @@
 
 use std::collections::HashSet;
 use std::fs::File;
+use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use fg_release_sig::{SIGNATURE_FILE, sha256_reader};
+use fg_release_sig::{ChecksumEntry, SIGNATURE_FILE, sha256_reader};
 use rustix::fs::{self, AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat};
 
 use super::{MAX_CHECKSUMS, MAX_SIGNATURE, options, read_bounded, verify_manifest_bytes};
@@ -20,6 +21,20 @@ const READ_FLAGS: OFlags = OFlags::RDONLY
 
 pub(super) fn verify(args: &[String]) -> Result<()> {
     let [directory, public_key] = options(args, ["--dir", "--public-key"])?.map(Path::new);
+    let (key_id, count) = verify_directory(directory, public_key, |_| Ok(()))?;
+    println!("Verified release directory with {count} signed artifacts (minisign key {key_id})");
+    Ok(())
+}
+
+/// Verifies the signed manifest and all directory entries against one anchored snapshot.
+///
+/// The caller can require additional properties of the authenticated manifest before
+/// streaming the artifacts. The returned count includes all signed entries.
+pub(crate) fn verify_directory(
+    directory: &Path,
+    public_key: &Path,
+    check_manifest: impl FnOnce(&[ChecksumEntry]) -> Result<()>,
+) -> Result<(String, usize)> {
     // Remove trailing separators before opening the last component with NOFOLLOW.
     let directory: PathBuf = directory.components().collect();
     let root = fs::open(&directory, READ_FLAGS | OFlags::DIRECTORY, Mode::empty())
@@ -33,6 +48,7 @@ pub(super) fn verify(args: &[String]) -> Result<()> {
         read_bounded(file, MAX_SIGNATURE)
     })?;
     let (key_id, entries) = verify_manifest_bytes(public_key, &checksums, &signature)?;
+    check_manifest(&entries)?;
     let mut missing: HashSet<_> = entries
         .iter()
         .map(|entry| entry.filename.as_str())
@@ -61,8 +77,10 @@ pub(super) fn verify(args: &[String]) -> Result<()> {
         (SIGNATURE_FILE, signature_stat),
     ]);
     for entry in &entries {
-        let (digest, metadata) =
-            read_file(&root, &entry.filename, |file| Ok(sha256_reader(file)?))?;
+        let (digest, metadata) = read_file(&root, &entry.filename, |file| {
+            let limit = file.metadata()?.len().saturating_add(1);
+            Ok(sha256_reader(file.take(limit))?)
+        })?;
         ensure!(
             digest == entry.sha256,
             "SHA-256 mismatch for artifact `{}`",
@@ -84,11 +102,7 @@ pub(super) fn verify(args: &[String]) -> Result<()> {
         same_object(&directory_before, &directory_now),
         "release directory changed during verification"
     );
-    println!(
-        "Verified release directory with {} signed artifacts (minisign key {key_id})",
-        entries.len()
-    );
-    Ok(())
+    Ok((key_id, entries.len()))
 }
 
 fn read_file<T>(

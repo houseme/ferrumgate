@@ -204,7 +204,15 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
     const STREAM_OVERFLOW: u8 = 69;
     const STREAM_HOLD: u8 = 70;
     const STREAM_PRECONDITION: u8 = 71;
+    const STREAM_RANGE_READY: u8 = 72;
+    const STREAM_RANGE_SHORT: u8 = 73;
+    const STREAM_RANGE_WRONG: u8 = 74;
+    const STREAM_RANGE_PRECONDITION: u8 = 75;
     const STREAM_BYTES: usize = 9 * 1024 * 1024;
+    const STREAM_RANGE_LENGTH: usize = 2 * 1024 * 1024;
+    const STREAM_REQUEST_RANGE: &str = "bytes=7340032-";
+    const STREAM_UPSTREAM_RANGE: &str = "bytes=7340032-9437183";
+    const STREAM_CONTENT_RANGE: &str = "bytes 7340032-9437183/9437184";
     const DEEP_PREFIX_XML: &str = "/dav/sub/inner%20&amp;%20notes/three/four/five/six/seven/eight/";
     const DEEP_ANCESTORS: [&str; 8] = [
         "sub",
@@ -268,7 +276,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                             let mode = mode.load(Ordering::Relaxed);
                             let download_get = matches!(
                                 mode,
-                                DOWNLOAD_ROOT..=RANGE_RESIZED | NESTED_DOWNLOAD | NESTED_RANGE | DEEP_DOWNLOAD | DEEP_RANGE | STREAM_READY..=STREAM_PRECONDITION
+                                DOWNLOAD_ROOT..=RANGE_RESIZED | NESTED_DOWNLOAD | NESTED_RANGE | DEEP_DOWNLOAD | DEEP_RANGE | STREAM_READY..=STREAM_RANGE_PRECONDITION
                             ) && request.method() == Method::GET;
                             let depth = if matches!(
                                 mode,
@@ -282,19 +290,21 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                 CHILD_READY..=CHILD_HOLD | CHILD_WITH_FOLDER => "/dav/sub/",
                                 NESTED_LIST..=NESTED_LIST_HOLD => "/dav/sub/inner%20&%20notes/",
                                 NESTED_STAT..=NESTED_RANGE => "/dav/sub/inner%20&%20notes/report%20&%20notes.txt",
-                                FILE_STAT..=FILE_STAT_HOLD | DOWNLOAD_ROOT | DOWNLOAD_LARGE_STAT..=RANGE_ROOT | RANGE_WEAK_TAG..=RANGE_RESIZED | STREAM_READY..=STREAM_PRECONDITION => "/dav/report%20&%20notes.txt",
+                                FILE_STAT..=FILE_STAT_HOLD | DOWNLOAD_ROOT | DOWNLOAD_LARGE_STAT..=RANGE_ROOT | RANGE_WEAK_TAG..=RANGE_RESIZED | STREAM_READY..=STREAM_RANGE_PRECONDITION => "/dav/report%20&%20notes.txt",
                                 CHILD_STAT..=CHILD_STAT_HOLD | DOWNLOAD_CHILD | RANGE_CHILD => "/dav/sub%20&%20docs/report%20&%20notes.txt",
                                 DEEP_LIST | DEEP_LIST_OUTSIDE => "/dav/sub/inner%20&%20notes/three/four/five/six/seven/eight/",
                                 DEEP_STAT..=DEEP_RANGE => "/dav/sub/inner%20&%20notes/three/four/five/six/seven/eight/report%20&%20notes.txt",
                                 _ => "/dav/",
                             };
                             let method_and_headers = if download_get {
-                                let expects_range = matches!(mode, RANGE_ROOT..=RANGE_RESIZED | NESTED_RANGE | DEEP_RANGE);
+                                let expects_range = matches!(mode, RANGE_ROOT..=RANGE_RESIZED | NESTED_RANGE | DEEP_RANGE | STREAM_RANGE_READY..=STREAM_RANGE_PRECONDITION);
                                 let expects_tag = expects_range || matches!(mode, DOWNLOAD_TAG..=DOWNLOAD_TAG_DUPLICATE | STREAM_READY..=STREAM_PRECONDITION);
                                 request.headers().get(header::ACCEPT_ENCODING).is_some_and(|value| value == "identity")
                                     && !request.headers().contains_key("depth")
                                     && if expects_range {
-                                        let expected = if mode == RANGE_NEXT {
+                                        let expected = if matches!(mode, STREAM_RANGE_READY..=STREAM_RANGE_PRECONDITION) {
+                                            STREAM_UPSTREAM_RANGE
+                                        } else if mode == RANGE_NEXT {
                                             "bytes=1048582-1048583"
                                         } else {
                                             "bytes=1048578-1048581"
@@ -323,15 +333,15 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                     .is_some_and(|value| value == "Basic dXNlcjpwYXNz");
                             let seen = seen.clone();
                             async move {
-                                let requested_validator = if !download_get && matches!(mode, DOWNLOAD_TAG..=RANGE_RESIZED | NESTED_RANGE | DEEP_RANGE | STREAM_READY..=STREAM_PRECONDITION) {
+                                let requested_validator = if !download_get && matches!(mode, DOWNLOAD_TAG..=RANGE_RESIZED | NESTED_RANGE | DEEP_RANGE | STREAM_READY..=STREAM_RANGE_PRECONDITION) {
                                     let body = request.into_body().collect().await.ok().map(|body| body.to_bytes());
                                     body.is_some_and(|bytes| bytes.windows(b"<D:getetag/>".len()).any(|part| part == b"<D:getetag/>"))
                                 } else {
                                     true
                                 };
                                 let _ = seen.send((mode, valid && requested_validator));
-                                if download_get && matches!(mode, STREAM_READY..=STREAM_PRECONDITION) {
-                                    if mode == STREAM_PRECONDITION {
+                                if download_get && matches!(mode, STREAM_READY..=STREAM_RANGE_PRECONDITION) {
+                                    if matches!(mode, STREAM_PRECONDITION | STREAM_RANGE_PRECONDITION) {
                                         return Ok(Response::builder().status(StatusCode::PRECONDITION_FAILED)
                                             .body(Full::new(Bytes::new()).boxed_unsync()).unwrap());
                                     }
@@ -345,14 +355,24 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                             })).boxed()
                                     } else {
                                         let pieces = match mode {
-                                            STREAM_SHORT => 1,
+                                            STREAM_SHORT | STREAM_RANGE_SHORT => 1,
+                                            STREAM_RANGE_READY | STREAM_RANGE_WRONG => STREAM_RANGE_LENGTH / PIECE.len(),
                                             _ => STREAM_BYTES / PIECE.len(),
                                         };
                                         stream::iter((0..pieces).map(|_| Ok(Frame::data(Bytes::from_static(PIECE)))))
                                             .chain(stream::iter((mode == STREAM_OVERFLOW).then(|| Ok(Frame::data(Bytes::from_static(b"!")))))).boxed()
                                     };
-                                    return Ok(Response::builder().header(header::ETAG, EXPECTED_TAG)
-                                        .body(StreamBody::new(frames).boxed_unsync()).unwrap());
+                                    let mut response = Response::builder().header(header::ETAG, EXPECTED_TAG);
+                                    if matches!(mode, STREAM_RANGE_READY..=STREAM_RANGE_WRONG) {
+                                        let returned_range = if mode == STREAM_RANGE_WRONG {
+                                            "bytes 7340032-9437183/9437185"
+                                        } else {
+                                            STREAM_CONTENT_RANGE
+                                        };
+                                        response = response.status(StatusCode::PARTIAL_CONTENT)
+                                            .header(header::CONTENT_RANGE, returned_range);
+                                    }
+                                    return Ok(response.body(StreamBody::new(frames).boxed_unsync()).unwrap());
                                 }
                                 if download_get {
                                     if matches!(mode, DOWNLOAD_HOLD | RANGE_HOLD) {
@@ -519,7 +539,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
                                         };
                                         format!(r#"<D:multistatus xmlns:D="DAV:">{file}</D:multistatus>"#)
                                     }
-                                    STREAM_READY..=STREAM_PRECONDITION => {
+                                    STREAM_READY..=STREAM_RANGE_PRECONDITION => {
                                         let file = FILE_XML.replace("<D:getcontentlength>19", &format!("<D:getcontentlength>{STREAM_BYTES}"))
                                             .replace("</D:prop>", "<D:getetag>&quot;fixture&amp;v1&quot;</D:getetag></D:prop>");
                                         format!("<D:multistatus xmlns:D=\"DAV:\">{file}</D:multistatus>")
@@ -1428,32 +1448,38 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
     assert_eq!(revision.len(), 64);
     assert_eq!(traffic.try_recv()?, (STREAM_READY, true));
     let stream_url = format!("{stream_base}&expectedRevision={revision}");
-    let open_stream = |site: &'static str| {
-        let stream_url = stream_url.as_str();
-        let cookie = cookie.as_str();
-        async move {
-            timeout(DEADLINE, async {
-                let stream = TcpStream::connect(admin).await?;
-                let (mut sender, connection) =
-                    hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-                let client = tokio::spawn(connection);
-                let response = sender
-                    .send_request(
-                        Request::builder()
-                            .uri(stream_url)
-                            .header(header::HOST, admin.to_string())
-                            .header(header::CONNECTION, "close")
-                            .header(header::COOKIE, cookie)
-                            .header("sec-fetch-site", site)
-                            .body(Full::new(Bytes::new()))?,
-                    )
-                    .await?;
-                Ok::<_, anyhow::Error>((response, client))
-            })
-            .await?
-        }
-    };
-    let (cross_origin, cross_client) = open_stream("same-site").await?;
+    let open_stream =
+        |site: &'static str, range: Option<&'static str>, if_range: Option<header::HeaderValue>| {
+            let stream_url = stream_url.as_str();
+            let cookie = cookie.as_str();
+            async move {
+                timeout(DEADLINE, async {
+                    let stream = TcpStream::connect(admin).await?;
+                    let (mut sender, connection) =
+                        hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+                    let client = tokio::spawn(connection);
+                    let mut request = Request::builder()
+                        .uri(stream_url)
+                        .header(header::HOST, admin.to_string())
+                        .header(header::CONNECTION, "close")
+                        .header(header::COOKIE, cookie)
+                        .header("sec-fetch-site", site);
+                    if let Some(range) = range {
+                        request = request.header(header::RANGE, range);
+                    }
+                    if let Some(if_range) = if_range {
+                        request = request.header(header::IF_RANGE, if_range);
+                    }
+                    let response = sender
+                        .send_request(request.body(Full::new(Bytes::new()))?)
+                        .await?;
+                    Ok::<_, anyhow::Error>((response, client))
+                })
+                .await?
+            }
+        };
+    let (cross_origin, cross_client) =
+        open_stream("same-site", Some(STREAM_REQUEST_RANGE), None).await?;
     assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
     cross_client.abort();
     assert!(traffic.try_recv().is_err());
@@ -1469,11 +1495,85 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
     assert_eq!(headers[FILE_REVISION], revision);
+    assert_eq!(headers[header::ETAG], format!("\"{revision}\""));
+    assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
     assert_eq!(body.len(), STREAM_BYTES);
     assert!(body.iter().all(|byte| *byte == b'x'));
     for _ in 0..2 {
         assert_eq!(traffic.try_recv()?, (STREAM_READY, true));
     }
+
+    let strong_tag = headers[header::ETAG].clone();
+    mode.store(STREAM_RANGE_READY, Ordering::Relaxed);
+    let (partial, _) = open_stream(
+        "same-origin",
+        Some(STREAM_REQUEST_RANGE),
+        Some(strong_tag.clone()),
+    )
+    .await?;
+    assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        partial.headers()[header::CONTENT_RANGE],
+        STREAM_CONTENT_RANGE
+    );
+    assert_eq!(
+        partial.headers()[header::CONTENT_LENGTH],
+        STREAM_RANGE_LENGTH.to_string()
+    );
+    assert_eq!(partial.headers()[header::ETAG], strong_tag);
+    assert_eq!(partial.headers()[FILE_REVISION], revision);
+    let bytes = timeout(DEADLINE, partial.into_body().collect())
+        .await??
+        .to_bytes();
+    assert_eq!(bytes.len(), STREAM_RANGE_LENGTH);
+    assert!(bytes.iter().all(|byte| *byte == b'x'));
+    for _ in 0..2 {
+        assert_eq!(traffic.try_recv()?, (STREAM_RANGE_READY, true));
+    }
+
+    for bad_range in ["bytes=0-3,4-5", "bytes=bad", "bytes=9437184-"] {
+        let (response, _) = open_stream("same-origin", Some(bad_range), None).await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            "{bad_range}"
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_RANGE],
+            format!("bytes */{STREAM_BYTES}")
+        );
+    }
+    let (changed, _) = open_stream(
+        "same-origin",
+        Some(STREAM_REQUEST_RANGE),
+        Some(header::HeaderValue::from_static("\"old\"")),
+    )
+    .await?;
+    assert_eq!(changed.status(), StatusCode::PRECONDITION_FAILED);
+    assert!(traffic.try_recv().is_err());
+
+    for (mode_value, expected) in [
+        (STREAM_RANGE_WRONG, StatusCode::BAD_GATEWAY),
+        (STREAM_RANGE_PRECONDITION, StatusCode::CONFLICT),
+        (STREAM_RANGE_SHORT, StatusCode::PARTIAL_CONTENT),
+    ] {
+        mode.store(mode_value, Ordering::Relaxed);
+        let (response, _) = open_stream("same-origin", Some(STREAM_REQUEST_RANGE), None).await?;
+        assert_eq!(response.status(), expected);
+        if mode_value == STREAM_RANGE_SHORT {
+            assert!(
+                timeout(DEADLINE, response.into_body().collect())
+                    .await?
+                    .is_err()
+            );
+        } else {
+            assert!(!response.headers().contains_key(header::CONTENT_DISPOSITION));
+        }
+        for _ in 0..2 {
+            assert_eq!(traffic.try_recv()?, (mode_value, true));
+        }
+    }
+    mode.store(STREAM_READY, Ordering::Relaxed);
 
     let stale_url = format!("{stream_base}&expectedRevision={}", "0".repeat(64));
     let (status, headers, _) = download(&stale_url).await?;
@@ -1492,7 +1592,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
 
     for failure in [STREAM_SHORT, STREAM_OVERFLOW] {
         mode.store(failure, Ordering::Relaxed);
-        let (response, _) = open_stream("same-origin").await?;
+        let (response, _) = open_stream("same-origin", None, None).await?;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(
             timeout(DEADLINE, response.into_body().collect())
@@ -1505,7 +1605,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
     }
 
     mode.store(STREAM_HOLD, Ordering::Relaxed);
-    let (response, connection) = open_stream("same-origin").await?;
+    let (response, connection) = open_stream("same-origin", None, None).await?;
     let mut body = response.into_body();
     let frame = timeout(DEADLINE, body.frame())
         .await?
@@ -1522,7 +1622,7 @@ async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Re
     );
 
     mode.store(STREAM_HOLD, Ordering::Relaxed);
-    let (response, _) = open_stream("same-origin").await?;
+    let (response, _) = open_stream("same-origin", None, None).await?;
     let mut body = response.into_body();
     let frame = timeout(DEADLINE, body.frame())
         .await?

@@ -14,6 +14,8 @@ use crate::package::tools::{sha256_file, verify_file_sha256};
 
 #[cfg(unix)]
 mod directory;
+#[cfg(unix)]
+pub(super) use directory::verify_directory;
 
 const USAGE: &str = "cargo run -p xtask -- sign <command>\n\
     keygen --dir <dir> --password-file <file>\n\
@@ -51,7 +53,10 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn options<'a, const N: usize>(args: &'a [String], names: [&str; N]) -> Result<[&'a str; N]> {
+pub(super) fn options<'a, const N: usize>(
+    args: &'a [String],
+    names: [&str; N],
+) -> Result<[&'a str; N]> {
     let mut values = [""; N];
     let mut args = args.iter();
     while let Some(flag) = args.next() {

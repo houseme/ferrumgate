@@ -36,6 +36,76 @@ fn build_fixture(dir: &Path) -> Result<std::path::PathBuf> {
     Ok(executable)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn prepare_filebrowser(source: &Path, output: &Path, digest: &str) -> Result<std::process::Output> {
+    Ok(std::process::Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["prepare-file-browser", "--source"])
+        .arg(source)
+        .args(["--sha256", digest, "--output"])
+        .arg(output)
+        .output()?)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn filebrowser_preparation_rejects_unverified_or_existing_paths() -> Result<()> {
+    use sha2::{Digest as _, Sha256};
+    use std::{fs, os::unix::fs::symlink};
+
+    let directory = tempfile::tempdir()?;
+    let source = directory.path().join("source");
+    let source_link = directory.path().join("source-link");
+    let output = directory.path().join("filebrowser");
+    let bytes = b"local fixture bytes";
+    let digest = hex::encode(Sha256::digest(bytes));
+    let wrong_digest = "00".repeat(32);
+    fs::write(&source, bytes)?;
+    symlink(&source, &source_link)?;
+    let oversized = directory.path().join("oversized");
+    fs::File::create(&oversized)?
+        .set_len(fg_filebrowser::model::limits::PROGRAM_SNAPSHOT_MAX_BYTES + 1)?;
+    let empty = directory.path().join("empty");
+    fs::File::create(&empty)?;
+
+    for (source_path, checksum, reason) in [
+        (&source, "not-a-digest", "64 hexadecimal characters"),
+        (&source, wrong_digest.as_str(), "SHA-256 mismatch"),
+        (&source_link, digest.as_str(), "not a regular file"),
+        (&oversized, digest.as_str(), "nonempty and at most"),
+        (&empty, digest.as_str(), "nonempty and at most"),
+    ] {
+        let rejected = prepare_filebrowser(source_path, &output, checksum)?;
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(!rejected.status.success(), "{source_path:?}");
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(rejected.stdout.is_empty());
+        assert!(!output.exists());
+    }
+
+    fs::write(&output, b"existing")?;
+    let rejected = prepare_filebrowser(&source, &output, &digest)?;
+    assert!(!rejected.status.success());
+    assert_eq!(fs::read(&output)?, b"existing");
+    let dangling = directory.path().join("new-target");
+    let symlink_output = directory.path().join("output-link");
+    symlink(&dangling, &symlink_output)?;
+    let rejected = prepare_filebrowser(&source, &symlink_output, &digest)?;
+    assert!(!rejected.status.success());
+    assert_eq!(fs::read_link(&symlink_output)?, dangling);
+    assert!(!dangling.exists());
+
+    for entry in fs::read_dir(directory.path())? {
+        assert!(
+            !entry?
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ferrumgate-binary-")
+        );
+    }
+    assert_eq!(fs::read(&source)?, bytes);
+    Ok(())
+}
+
 async fn launch(store: &ConfigStore) -> Result<(Child, SocketAddr)> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
         .args(["run", "-c"])
@@ -781,6 +851,28 @@ async fn filebrowser_restarts_only_the_pinned_local_executable() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let executable = build_fixture(directory.path())?;
     let fingerprint = hex::encode(Sha256::digest(fs::read(&executable)?));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let executable = {
+        let candidate = directory.path().join("verified-filebrowser");
+        let result = prepare_filebrowser(&executable, &candidate, &fingerprint.to_uppercase())?;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let file = fs::metadata(&candidate)?;
+        assert_eq!(file.permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::read(&candidate)?, fs::read(&executable)?);
+        let receipt: Value = serde_json::from_slice(&result.stdout)?;
+        assert_eq!(
+            receipt,
+            json!({
+                "settings":{"binPath": candidate.canonicalize()?, "binSha256":fingerprint},
+                "bytes": file.len()
+            })
+        );
+        candidate
+    };
     let saved_executable = directory.path().join("actual-program");
     fs::copy(&executable, &saved_executable)?;
     let symlink = directory.path().join("program-link");

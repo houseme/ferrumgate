@@ -198,7 +198,7 @@ pub trait StorageFs: Send + Sync {
     fn remove<'a>(&'a self, rel: &'a str, recursive: bool) -> BoxFuture<'a, Result<(), FsError>>;
 }
 
-fn suffix_range(total_size: u64, length: u64) -> Result<ByteRange, FsError> {
+pub(crate) fn suffix_range(total_size: u64, length: u64) -> Result<ByteRange, FsError> {
     if total_size == 0 || length == 0 {
         return Err(FsError::RangeNotSatisfiable { total_size });
     }

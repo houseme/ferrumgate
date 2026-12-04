@@ -1,4 +1,8 @@
-use std::sync::Arc;
+use std::{
+    num::NonZeroU32,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use anyhow::{Context as _, Result};
 use axum::{
@@ -11,12 +15,12 @@ use data_encoding::BASE64URL_NOPAD;
 use fg_admin::{ApiError, ApiJson, ApiRouter, RouteModels, SettingsState};
 use fg_config::ConfigStore;
 use fg_frp::{
-    CONFIG_NAME, FileConfig, FrpInventory, ManagedClients,
+    CONFIG_NAME, FileConfig, FrpInventory, ManagedClients, ObservedRestartError,
     import::{PreviewError, preview_metadata},
 };
 use hmac::{Mac, SimpleHmac};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use tokio::sync::{Semaphore, watch};
@@ -39,6 +43,22 @@ struct PreviewRequest {
 struct EnableCandidate {
     enable: bool,
     revision: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestartObservation {
+    /// PID from the selected process row in the status response.
+    expected_pid: NonZeroU32,
+    /// UTC start time from the same process row, including fractional seconds.
+    #[schemars(extend("format" = "date-time"))]
+    expected_since: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct RestartReceipt {
+    /// The supervisor has spawned the replacement process.
+    ok: bool,
 }
 
 struct SavedClients {
@@ -112,7 +132,7 @@ pub(super) fn mount(
 }
 
 fn mount_with_saved_clients(
-    router: ApiRouter,
+    mut router: ApiRouter,
     inventory: &FrpInventory,
     runtime: Option<Arc<ManagedClients>>,
     saved_clients: Option<Arc<SavedClients>>,
@@ -123,6 +143,43 @@ fn mount_with_saved_clients(
     let settings = clients.clone();
     let import_worker = Arc::new(Semaphore::new(1));
     let read = saved_clients.clone();
+    let restart_worker = Arc::new(Semaphore::new(1));
+    for (path, kind) in [
+        ("/api/frp/clients/{key}/restart", "frpc"),
+        ("/api/frp/servers/{key}/restart", "frps"),
+    ] {
+        let runtime = runtime.clone();
+        let worker = restart_worker.clone();
+        router = router.modeled_upload_route(
+            Method::POST,
+            path,
+            "Restart the observed managed frp process from its verified executable",
+            1024,
+            RouteModels::default()
+                .request::<RestartObservation>()
+                .response::<RestartReceipt>()
+                .error_response(StatusCode::BAD_REQUEST, "Invalid process observation")
+                .error_response(
+                    StatusCode::CONFLICT,
+                    "Observation is stale or no running verified process exists",
+                )
+                .error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Restart JSON exceeds 1024 bytes",
+                )
+                .error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Supervisor could not finish the restart",
+                )
+                .error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "FRP restart is busy, paused or draining",
+                ),
+            move |Path(key): Path<String>, ApiJson(observation): ApiJson<RestartObservation>| {
+                restart_instance(runtime, worker, kind, key, observation)
+            },
+        );
+    }
     router
         .route(
             Method::GET,
@@ -207,13 +264,70 @@ fn mount_with_saved_clients(
                             json!(entries.clone().filter(|instance| instance.running).count());
                         status[field] = json!(entries.map(|instance| json!({
                             "key": instance.key, "running": instance.running, "pid": instance.pid,
-                            "restarts": instance.restarts
+                            "since": instance.since, "restarts": instance.restarts,
+                            "restartAvailable": instance.running && runtime.program_pinned(kind)
                         })).collect::<Vec<_>>());
                     }
                 }
                 Json(status)
             },
         )
+}
+
+async fn restart_instance(
+    runtime: Option<Arc<ManagedClients>>,
+    worker: Arc<Semaphore>,
+    kind: &'static str,
+    key: String,
+    observation: RestartObservation,
+) -> Result<Json<RestartReceipt>, ApiError> {
+    let since = time::OffsetDateTime::parse(
+        &observation.expected_since,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()
+    .filter(|timestamp| timestamp.offset().is_utc())
+    .and_then(|timestamp| {
+        let seconds = u64::try_from(timestamp.unix_timestamp()).ok()?;
+        SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, timestamp.nanosecond()))
+    })
+    .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid process start time"))?;
+    let runtime = runtime.ok_or_else(stale_instance)?;
+    let permit = worker
+        .try_acquire_owned()
+        .map_err(|_| restart_unavailable())?;
+
+    // Finish the supervisor operation even if the management request disconnects.
+    tokio::spawn(async move {
+        let _permit = permit;
+        runtime
+            .restart_observed(kind, &key, observation.expected_pid, since)
+            .await
+    })
+    .await
+    .unwrap_or(Err(ObservedRestartError::Failed))
+    .map_err(|error| match error {
+        ObservedRestartError::Stale => stale_instance(),
+        ObservedRestartError::Unavailable => restart_unavailable(),
+        ObservedRestartError::Failed => {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "FRP restart failed")
+        }
+    })?;
+    Ok(Json(RestartReceipt { ok: true }))
+}
+
+fn stale_instance() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "FRP process changed or has no running verified executable",
+    )
+}
+
+fn restart_unavailable() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "FRP restart is busy, paused or draining",
+    )
 }
 
 async fn with_saved_clients<T: Send + 'static>(

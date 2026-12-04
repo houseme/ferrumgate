@@ -42,6 +42,8 @@ use crate::{
 const JOURNAL_FILE: &str = "dns-cleanup.json";
 const DEFAULT_API: &str = "https://api.cloudflare.com/client/v4";
 const API_TIMEOUT: Duration = Duration::from_secs(10);
+const CLEANUP_PAGE_SIZE: usize = 100;
+const CLEANUP_MAX_PAGES: usize = 10;
 
 mod tencent;
 
@@ -195,6 +197,20 @@ struct Pending {
 struct Envelope<T> {
     success: bool,
     result: Option<T>,
+    result_info: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct PageInfo {
+    page: usize,
+    per_page: usize,
+    count: usize,
+    total_count: usize,
+}
+
+#[derive(Deserialize)]
+struct DeletedRecord {
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -575,6 +591,7 @@ impl Cloudflare {
         let zones: Vec<ProviderZone> = self
             .request(Method::GET, &uri, Vec::new(), false)
             .await?
+            .and_then(|reply| reply.result)
             .context("missing Cloudflare zone list")?;
         ensure!(
             zones.len() < 50,
@@ -611,6 +628,7 @@ impl Cloudflare {
         let response: DnsRecord = self
             .request(Method::POST, &zone.records_path(), body, false)
             .await?
+            .and_then(|reply| reply.result)
             .context("missing DNS provider record")?;
         ensure!(
             valid_id(&response.id) && same_record(&response, record),
@@ -624,46 +642,100 @@ impl Cloudflare {
             ensure!(valid_id(id), "invalid DNS record ID in cleanup journal");
             return self.remove_if_owned(zone, id, record).await;
         }
-        let query = format!(
-            "{}?type=TXT&name.exact={}&comment.exact={}&per_page=100",
-            zone.records_path(),
-            record.name,
-            record.comment
-        );
-        let records: Vec<DnsRecord> = self
-            .request(Method::GET, &query, Vec::new(), false)
-            .await?
-            .context("missing DNS provider record list")?;
-        let possibly_truncated = records.len() >= 100;
-        let mut found = false;
-        for entry in records
-            .into_iter()
-            .filter(|entry| same_record(entry, record))
-        {
-            ensure!(
-                valid_id(&entry.id),
-                "invalid DNS record ID recovered from provider"
-            );
-            self.remove_if_owned(zone, &entry.id, record).await?;
-            found = true;
+        let ids = self.recover_owned_ids(zone, record).await?;
+        if ids.is_empty() {
+            return confirm_absence(record);
         }
-        ensure!(
-            found || !possibly_truncated,
-            "DNS provider record list was incomplete"
-        );
-        ensure!(
-            found || unix_now().saturating_sub(record.created_at) >= 60,
-            "awaiting read-back of a DNS record with an uncertain creation outcome"
-        );
+        for id in ids {
+            self.remove_if_owned(zone, &id, record).await?;
+        }
         Ok(())
+    }
+
+    async fn recover_owned_ids(&self, zone: &Zone, record: &Pending) -> Result<Vec<String>> {
+        let endpoint = zone.records_path();
+        let mut owned_ids = Vec::new();
+        let mut seen_ids = HashSet::new();
+        let mut pagination = None;
+        for page in 1..=CLEANUP_MAX_PAGES {
+            let query = format!(
+                "{endpoint}?type=TXT&name.exact={}&comment.exact={}&per_page={CLEANUP_PAGE_SIZE}&page={page}",
+                record.name, record.comment
+            );
+            let reply: Envelope<Vec<DnsRecord>> = self
+                .request(Method::GET, &query, Vec::new(), false)
+                .await?
+                .context("missing DNS provider record list")?;
+            let rows = reply.result.context("missing DNS provider records")?;
+            let page_info = reply
+                .result_info
+                .map(serde_json::from_value::<PageInfo>)
+                .transpose()
+                .map_err(|_| anyhow::anyhow!("invalid DNS provider record pagination"))?;
+            let last = match page_info {
+                Some(info) => {
+                    ensure!(
+                        info.page == page
+                            && (1..=CLEANUP_PAGE_SIZE).contains(&info.per_page)
+                            && info.total_count <= CLEANUP_MAX_PAGES * info.per_page
+                            && pagination
+                                .is_none_or(|initial| initial == (info.per_page, info.total_count)),
+                        "DNS provider record pagination changed or exceeds the cleanup limit"
+                    );
+                    pagination = Some((info.per_page, info.total_count));
+                    let remaining = info.total_count.saturating_sub(seen_ids.len());
+                    ensure!(
+                        info.count == rows.len() && rows.len() == remaining.min(info.per_page),
+                        "DNS provider record list was incomplete"
+                    );
+                    rows.len() == remaining
+                }
+                None => {
+                    // Legacy single-page replies lack pagination metadata.
+                    ensure!(
+                        page == 1 && rows.len() < CLEANUP_PAGE_SIZE,
+                        "DNS provider record list was incomplete"
+                    );
+                    true
+                }
+            };
+            for row in rows {
+                ensure!(
+                    valid_id(&row.id) && seen_ids.insert(row.id.to_ascii_lowercase()),
+                    "DNS provider returned an invalid or duplicate record ID"
+                );
+                if same_record(&row, record) {
+                    owned_ids.push(row.id);
+                }
+            }
+            if last {
+                return Ok(owned_ids);
+            }
+        }
+        anyhow::bail!("DNS provider record list exceeds the cleanup limit")
     }
 
     async fn remove_if_owned(&self, zone: &Zone, id: &str, record: &Pending) -> Result<()> {
         let uri = format!("{}/{id}", zone.records_path());
-        let current: Option<DnsRecord> = self.request(Method::GET, &uri, Vec::new(), true).await?;
-        if current.is_some_and(|current| current.id == id && same_record(&current, record)) {
-            let _: Option<serde_json::Value> =
-                self.request(Method::DELETE, &uri, Vec::new(), true).await?;
+        let Some(current) = self
+            .request::<DnsRecord>(Method::GET, &uri, Vec::new(), true)
+            .await?
+        else {
+            return confirm_absence(record);
+        };
+        let current = current
+            .result
+            .context("missing DNS provider record read-back")?;
+        ensure!(current.id == id, "DNS provider returned another record ID");
+        if same_record(&current, record)
+            && let Some(reply) = self
+                .request::<DeletedRecord>(Method::DELETE, &uri, Vec::new(), true)
+                .await?
+        {
+            ensure!(
+                reply.result.is_some_and(|deleted| deleted.id == id),
+                "DNS provider did not confirm deleting the selected record"
+            );
         }
         Ok(())
     }
@@ -674,7 +746,7 @@ impl Cloudflare {
         path: &str,
         body: Vec<u8>,
         allow_missing: bool,
-    ) -> Result<Option<T>> {
+    ) -> Result<Option<Envelope<T>>> {
         let request = Request::builder()
             .method(method)
             .uri(format!("{}{path}", self.api_base))
@@ -703,11 +775,19 @@ impl Cloudflare {
                 response.success,
                 "DNS provider reported an unsuccessful operation"
             );
-            Ok(response.result)
+            Ok(Some(response))
         })
         .await
         .context("DNS provider request timed out")?
     }
+}
+
+fn confirm_absence(record: &Pending) -> Result<()> {
+    ensure!(
+        unix_now().saturating_sub(record.created_at) >= 60,
+        "awaiting read-back of a DNS record with an uncertain creation outcome"
+    );
+    Ok(())
 }
 
 #[derive(Deserialize)]

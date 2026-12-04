@@ -32,6 +32,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 const REVISION_HEADER: &str = "x-ferrumgate-config-revision";
 const ENABLE_PATH: &str = "/api/protoroute/rules/{key}/enable";
 const LISTENERS_PATH: &str = "/api/protoroute/rules/{key}/listeners";
+const REMOVE_LISTENER_PATH: &str = "/api/protoroute/rules/{key}/listeners/{port}";
 const PREVIEW_HEADER: &str = "x-ferrumgate-protoroute-preview";
 const ACTIVATION: &str = "x-ferrumgate-activation";
 const PREVIEW_DOMAIN: &[u8] = b"ferrumgate:protoroute-enable:v1\0";
@@ -87,6 +88,10 @@ pub(super) fn mount(
     let append_writer = writers.clone();
     let append_knock = enable_knock.clone();
     let append_guarded = guarded.clone();
+    let remove_store = store.clone();
+    let remove_manager = append_manager.clone();
+    let remove_writer = writers.clone();
+    let remove_guarded = guarded.clone();
     router
         .route(
             Method::GET,
@@ -299,6 +304,39 @@ pub(super) fn mount(
                 })).await
             },
         )
+        .modeled_route(
+            Method::DELETE,
+            REMOVE_LISTENER_PATH,
+            "Remove a TCP listener added live in this gateway generation",
+            RouteModels::default()
+                .optional_header("if-match", "Exact saved protocol routing configuration revision")
+                .optional_header(CONFIRM_HEADER, "Send 1 from a direct administrator session")
+                .response_header(ACTIVATION, "The listener stopped accepting live")
+                .error_response(StatusCode::CONFLICT, "The listener is not removable in this generation, or configuration is staged")
+                .error_response(StatusCode::PRECONDITION_FAILED, "The saved protocol routing configuration revision changed")
+                .error_response(StatusCode::PRECONDITION_REQUIRED, "Live listener removal requires confirmation and an If-Match revision"),
+            move |accepted: Option<Extension<TcpAcceptedAt>>,
+                  source: Option<Extension<fg_net::ClientAddr>>,
+                  uri: Uri,
+                  headers: HeaderMap,
+                  Path((key, port)): Path<(String, u16)>| async move {
+                if !confirmation_requested(&headers)? {
+                    return Err(ApiError::new(StatusCode::PRECONDITION_REQUIRED, "live listener removal requires confirmation"));
+                }
+                let Some((settings, accounts)) = remove_guarded else {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "live listener removal is unavailable for this launch"));
+                };
+                if !settings.direct_confirmation_session(accepted, source, &uri, &headers, &accounts) {
+                    return Err(ApiError::new(StatusCode::FORBIDDEN, "direct administrator session required for listener removal"));
+                }
+                if settings.snapshot().disabled_modules.iter().any(|module| module == CONFIG_NAME) {
+                    return Err(ApiError::new(StatusCode::CONFLICT, "protocol routing is disabled in saved settings"));
+                }
+                let expected = required_revision(&headers)?;
+                let permit = remove_writer.try_acquire_owned().map_err(|_| busy())?;
+                remove_live_listener(remove_store, remove_manager, permit, key, port, expected).await
+            },
+        )
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -336,14 +374,7 @@ enum RuleEdit {
     Fallback(RuleFallback),
 }
 
-async fn update_rule(
-    store: Arc<ConfigStore>,
-    manager: Arc<Manager>,
-    writers: Arc<Semaphore>,
-    key: String,
-    headers: HeaderMap,
-    edit: RuleEdit,
-) -> Result<(HeaderMap, Json<Value>), ApiError> {
+fn required_revision(headers: &HeaderMap) -> Result<HeaderValue, ApiError> {
     let mut revisions = headers.get_all(header::IF_MATCH).iter();
     let expected = revisions
         .next()
@@ -355,6 +386,18 @@ async fn update_rule(
             "expected one configuration revision",
         ));
     }
+    Ok(expected)
+}
+
+async fn update_rule(
+    store: Arc<ConfigStore>,
+    manager: Arc<Manager>,
+    writers: Arc<Semaphore>,
+    key: String,
+    headers: HeaderMap,
+    edit: RuleEdit,
+) -> Result<(HeaderMap, Json<Value>), ApiError> {
+    let expected = required_revision(&headers)?;
     let permit = writers.try_acquire_owned().map_err(|_| busy())?;
     // Finish publication even if the HTTP client disconnects after the save.
     join_writer(tokio::spawn(async move {
@@ -627,31 +670,114 @@ async fn append_live_listener(
                 candidate,
                 &key,
                 port,
-                async move {
-                    join_writer(tokio::task::spawn_blocking(move || {
-                        let _confirmation = fg_config::confirm::lock_for_restore(store.dir())
-                            .map_err(|_| busy())?;
-                        if fg_config::confirm::read_status(store.dir())
-                            .map_err(|_| internal("could not read routing confirmation status"))?
-                            .is_some()
-                        {
-                            return Err(ApiError::new(
-                                StatusCode::CONFLICT,
-                                "configuration has a pending confirmation",
-                            ));
-                        }
-                        store
-                            .save_if_unchanged(CONFIG_NAME, Some(&raw), &document)
-                            .map_err(|_| internal("could not save routing configuration"))?
-                            .ok_or_else(stale_receipt)?;
-                        Ok(())
-                    }))
-                    .await
-                },
+                save_live_listener_config(store, raw, document),
                 |_| {
                     ApiError::new(
                         StatusCode::CONFLICT,
                         "live listener append requires matching healthy routing and a free port",
+                    )
+                },
+            )
+            .await?;
+        let mut headers = HeaderMap::new();
+        headers.insert(ACTIVATION, HeaderValue::from_static("live"));
+        Ok((headers, Json(json!({"ok": true}))))
+    }))
+    .await
+}
+
+async fn save_live_listener_config(
+    store: Arc<ConfigStore>,
+    raw: Vec<u8>,
+    document: Value,
+) -> Result<(), ApiError> {
+    join_writer(tokio::task::spawn_blocking(move || {
+        let _confirmation =
+            fg_config::confirm::lock_for_restore(store.dir()).map_err(|_| busy())?;
+        if fg_config::confirm::read_status(store.dir())
+            .map_err(|_| internal("could not read routing confirmation status"))?
+            .is_some()
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "configuration has a pending confirmation",
+            ));
+        }
+        store
+            .save_if_unchanged(CONFIG_NAME, Some(&raw), &document)
+            .map_err(|_| internal("could not save routing configuration"))?
+            .ok_or_else(stale_receipt)?;
+        Ok(())
+    }))
+    .await
+}
+
+async fn remove_live_listener(
+    store: Arc<ConfigStore>,
+    manager: Arc<Manager>,
+    permit: OwnedSemaphorePermit,
+    key: String,
+    port: u16,
+    expected: HeaderValue,
+) -> Result<(HeaderMap, Json<Value>), ApiError> {
+    // The socket must stop accepting even if the HTTP request ends after the save.
+    join_writer(tokio::spawn(async move {
+        let _permit = permit;
+        let (raw, document, candidate) = join_writer(tokio::task::spawn_blocking({
+            let store = store.clone();
+            let key = key.clone();
+            let knock = manager.deps().knock.clone();
+            move || {
+                let (raw, index, rule) = load_rule(&store, &key)?;
+                if expected != revision(&raw) {
+                    return Err(ApiError::new(
+                        StatusCode::PRECONDITION_FAILED,
+                        "routing configuration changed",
+                    ));
+                }
+                let ranges = fg_protoroute::validate::parse_listen_ports(&rule.listen_ports)
+                    .map_err(|_| invalid())?;
+                let mut remaining = Vec::new();
+                for &(first, last) in &ranges {
+                    if !(first..=last).contains(&port) {
+                        remaining.push((first, last));
+                        continue;
+                    }
+                    if first < port {
+                        remaining.push((first, port - 1));
+                    }
+                    if port < last {
+                        remaining.push((port + 1, last));
+                    }
+                }
+                if remaining == ranges || remaining.is_empty() {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "port must select one removable listener",
+                    ));
+                }
+                let mut document: Value = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+                document["rules"][index]["listenPorts"] =
+                    json!(fg_protoroute::validate::render_listen_ports(&remaining));
+                let candidate = normalize_managed_with_knock(
+                    serde_json::from_value(document.clone()).map_err(|_| invalid())?,
+                    knock.as_deref(),
+                )
+                .map_err(|_| invalid())?;
+                Ok((raw, document, candidate))
+            }
+        }))
+        .await?;
+        manager
+            .save_listener_remove(
+                candidate,
+                &key,
+                port,
+                save_live_listener_config(store, raw, document),
+                |_| {
+                    ApiError::new(
+                        StatusCode::CONFLICT,
+                        "live removal requires a matching hot-added listener",
                     )
                 },
             )

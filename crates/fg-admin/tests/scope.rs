@@ -10,7 +10,14 @@ fn scope_matches_every_pinned_upstream_operation() {
         let [method, path, scope, token] = line.split('\t').collect::<Vec<_>>().try_into().unwrap();
         let method = Method::from_bytes(method.as_bytes()).unwrap();
         let access = required(&method, path);
-        if access.to_string() != scope
+        if method == Method::POST
+            && matches!(
+                path,
+                "/api/frp/clients/{key}/restart" | "/api/frp/servers/{key}/restart"
+            )
+        {
+            assert_eq!(access, Access::SessionOnly, "{method} {path}");
+        } else if access.to_string() != scope
             || (!matches!(access, Access::SessionOnly | Access::Public)) != (token == "true")
         {
             mismatches.push(format!(

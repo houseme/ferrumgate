@@ -1559,7 +1559,16 @@ macOS arm64、Rust stable 1.100.0。用 `cargo test --workspace --locked --offli
 
 ### WP-66 File Browser 运行入口
 
-显式 `filebrowser.json` 及绝对 `settings.binPath` 可启动操作员指定的 File Browser 程序。默认实例监听回环，`proxy` 和 `noauth` 模式限定为回环，配置目录和共享目录的隔离规则保持生效。`filebrowser:read` 可查询实例和设置，响应遮蔽管理员密码。演示模式停用该模块。程序安装、自动下载、配置写入和真实 Quantum 联调待完成。
+显式 `filebrowser.json` 及绝对 `settings.binPath` 可启动操作员指定的 File Browser 程序。默认实例监听回环，`proxy` 和 `noauth` 模式限定为回环，配置目录和共享目录须隔离。`filebrowser:read` 可查询实例和设置，响应遮蔽管理员密码。演示模式停用该模块。
+
+Linux 和 macOS 的 `mod-filebrowser` 构建可用本地程序文件和独立信任的 SHA-256 准备新候选。`--output` 使用现有私有部署目录中的新路径。
+
+```sh
+fgate prepare-file-browser --source ./filebrowser-local --sha256 "$FILEBROWSER_SHA256" \
+  --output ./private-bin/filebrowser
+```
+
+命令流式复制至多 128 MiB，按复制后的文件核对摘要，并以 `0700` 权限原子发布。成功后打印候选文件字节数以及可写入 `filebrowser.json` 的 `settings.binPath` 和 `settings.binSha256`。保存配置并按部署流程重启后，实例从再次核对摘要的私有副本运行。自动下载与真实 Quantum 联调待完成。
 
 ### WP-94 更新缓存状态
 
@@ -6236,3 +6245,20 @@ macOS arm64、Rust stable 1.100.1 上，锁定离线整仓初跑通过 3,416 项
 - WP-94 Linux/macOS 下 `verify-release --inspect-layout --expect-target TARGET --prepare-binary PATH` 从同一份已验签归档流式准备根可执行文件，以 `0700` 权限原子发布到新路径。
 
 macOS arm64、Rust stable 1.100.1 上，锁定离线整仓通过 3,432 项，39 项默认忽略。管理台 457 项宿主测试、Wasm 严格 Clippy、21 项 Pebble 回环、15 项管理 API 契约、全特性全目标严格 Clippy、严格 Rustdoc、离线依赖检查、格式和差异检查均通过。外部供应商、网关和容器的协议验收使用本机替身。
+
+### 2026-12-05 第二十九轮并行模块实现与验收
+
+本轮以 `6151bb5` 为基线，基线 GitHub CI 的 16 个作业通过。[基线 CI](https://github.com/houseme/ferrumgate/actions/runs/47405550133)
+
+- WP-05 管理台支持从已保存的停用规则和监听器中选择 Web 与端口转发候选，并调用 `combinedCandidates` 联合预检。页面展示各模块的冲突或检查结果，候选配置变化时要求重新读取。
+- WP-32 Cloudflare DNS-01 清理先验证列表分页和记录 ID 的完整性。近期已知记录返回 404 时保留清理记录，删除回执须包含操作目标 ID。现有恢复流程可继续处理暂未确认的清理。
+- WP-35 直接管理员会话可用确认头和当前配置修订移除同代进程热追加的 TCP 监听。停止接收新连接后，已建立的中继仍可传输。配置替换后若目录同步失败，运行态仍沿用现有的重启恢复路径。
+- WP-44 `frpcSha256` 与 `frpsSha256` 可为两类程序分别固定启动摘要。管理员提交同次状态读取中的 PID 和 UTC 启动时间后，可从已加载配置及对应的校验副本重启实例。
+- WP-45 管理员可按 PID 和 UTC 启动时间条件重启已验证的 NetBird 实例。暂停、出站受限及排空期间拒绝请求。
+- WP-60 Docker 可按正在查看的完整容器 ID 查询 Engine 最近一小时的生命周期事件。接口最多读取 512 KiB 或 256 条原始记录，限时 3 秒，只返回最多 32 条匹配事件的时间与类型。
+- WP-62 Unix Cron 命令执行支持按准确的运行 ID 取消，监督器终止该次命令拥有的进程组，按原任务身份记录取消结果。Windows 端报告该操作不适用。
+- WP-66 Linux/macOS 上 `fgate prepare-file-browser --source PATH --sha256 DIGEST --output PATH` 可为本地程序准备固定摘要的启动候选。输入上限为 128 MiB，成功时以 `0700` 原子发布到新路径，并返回可用于托管配置的路径和摘要。
+- WP-67 可信 WebDAV 流式下载可提交一个 `Range`，沿用原来的观察大小和强版本。验证上游 `Content-Range`、长度和回传版本后返回 `206`。`If-Range` 与观察版本冲突返回 `412`，非法范围返回 `416`。
+- WP-96 `cargo xtask build-plan --binding` 输出确定性的 `build-plan.json`。将该文件与计划里的 tar、FPK、IPK 或 APK 一同签名后，Unix 上的 `--verify-dir DIR --public-key KEY` 核对计划绑定、文件名集合、签名及每个文件摘要，并输出 JSON 回执。
+
+macOS arm64、Rust stable 1.100.1 上，锁定离线整仓初跑通过 3,440 项，39 项默认忽略，上游权限对照中的 FRP 重启期待值有一项失败。将这两条操作按会话策略显式核对后，6 项权限测试全部通过。459 项管理台宿主测试、Wasm 严格 Clippy、21 项 Pebble 回环、15 项管理 API 契约、严格 Rustdoc、全特性全目标严格 Clippy、离线依赖检查、格式和差异检查均通过。

@@ -22,7 +22,7 @@ pub struct RunRecord {
     pub manual: bool,
     /// The trigger was skipped because the previous run was still going.
     pub skipped: bool,
-    /// An operator cancelled this admitted HTTP execution.
+    /// An operator cancelled this admitted execution.
     pub cancelled: bool,
     /// Merged output summary, at most [`limits::OUTPUT_MAX_CHARS`] chars.
     pub output: String,
@@ -59,7 +59,7 @@ pub(crate) struct RunSummary {
     pub success: bool,
     pub manual: bool,
     pub skipped: bool,
-    /// Present when an operator cancelled the HTTP execution.
+    /// Present when an operator cancelled the execution.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cancelled: bool,
 }

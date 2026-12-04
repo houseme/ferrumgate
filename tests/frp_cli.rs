@@ -318,6 +318,23 @@ async fn wait_for_exit(pid: u64) -> Result<()> {
 }
 
 #[cfg(unix)]
+async fn compile_frp_fixture(executable: &std::path::Path) -> Result<()> {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("crates/fg-frp/tests/fixtures/frp_fixture.rs");
+    assert!(
+        Command::new(rustc)
+            .args(["--edition=2024", "-o"])
+            .arg(executable)
+            .arg(fixture)
+            .status()
+            .await?
+            .success()
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn managed_frpc_uses_trusted_executable_and_follows_outbound_policy() -> Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -325,18 +342,7 @@ async fn managed_frpc_uses_trusted_executable_and_follows_outbound_policy() -> R
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
     let executable = directory.path().join("trusted-frpc");
-    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("crates/fg-frp/tests/fixtures/frp_fixture.rs");
-    assert!(
-        Command::new(rustc)
-            .args(["--edition=2024", "-o"])
-            .arg(&executable)
-            .arg(fixture)
-            .status()
-            .await?
-            .success()
-    );
+    compile_frp_fixture(&executable).await?;
     let (accounts, _) = AccountManager::open(store.clone(), Some("Fixture-frp$321"))?;
     accounts.change_credentials("Fixture-frp$321", "operator", "Managed-frpc$123")?;
     let session = accounts
@@ -505,6 +511,171 @@ async fn managed_frpc_uses_trusted_executable_and_follows_outbound_policy() -> R
     assert_eq!(blocked["clients"], json!([]));
     restarted.kill().await?;
     restarted.wait().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_frp_restarts_only_observed_pinned_processes() -> Result<()> {
+    use sha2::{Digest as _, Sha256};
+
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let program = directory.path().join("trusted-frp");
+    compile_frp_fixture(&program).await?;
+    let digest = hex::encode(Sha256::digest(std::fs::read(&program)?));
+    let (accounts, _) = AccountManager::open(store.clone(), Some("Fixture-frp$321"))?;
+    accounts.change_credentials("Fixture-frp$321", "operator", "Managed-frp$123")?;
+    let session = accounts
+        .login("operator", "Managed-frp$123")?
+        .context("fixture session")?;
+    drop(accounts);
+    let cookie = || Some((header::COOKIE, format!("gately_token={}", session.token)));
+    let tokens = TokenManager::open(store.clone(), ["frp".into()], std::time::Instant::now())?;
+    let bearer = token(&tokens, "frp-writer", "frp:write")?;
+    drop(tokens);
+    let mut config = json!({
+        "manageClients": true, "manageServers": true,
+        "settings": {"frpcPath": program, "frpsPath": program, "frpcSha256": digest, "frpsSha256": digest},
+        "clients": [{"key":"client","name":"fixture client","enable":true,"serverAddr":"127.0.0.1",
+            "serverPort":7000,"token":"loopback-frp-fixture"}],
+        "servers": [{"key":"server","name":"fixture server","enable":true,"bindAddr":"127.0.0.1",
+            "proxyBindAddr":"127.0.0.1","bindPort":7000,"allowPorts":"8000","autoFirewall":false,
+            "token":"loopback-frp-fixture","ipMode":"white","ipList":["127.0.0.1/32"]}]
+    });
+    store.save("frp", &config)?;
+    let (mut child, admin) = start(&store).await?;
+    let snapshot = || async {
+        timeout(DEADLINE, async {
+            loop {
+                let (code, view) =
+                    request_with_credentials(admin, Method::GET, STATUS, cookie(), None).await?;
+                assert_eq!(code, StatusCode::OK, "{view}");
+                assert!(!view.to_string().contains("loopback-frp-fixture"));
+                if view["runningClients"] == 1 && view["runningServers"] == 1 {
+                    return Ok::<_, anyhow::Error>(view);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?
+    };
+    let mut observed = snapshot().await?;
+    // The replacement path has no executable. Only the verified private copy can start.
+    std::fs::remove_file(&program)?;
+    config["clients"][0]["token"] = json!("saved-only-frp-fixture");
+    store.save("frp", &config)?;
+    let staged = store.load_raw("frp")?;
+    let rendered = store.data_dir("frp")?.join("frpc-client.toml");
+    let unchanged = std::fs::read(&rendered)?;
+
+    let mut last_request = None;
+    for (collection, key, sibling) in [
+        ("clients", "client", "servers"),
+        ("servers", "server", "clients"),
+    ] {
+        let path = format!("/api/frp/{collection}/{key}/restart");
+        let row = &observed[collection][0];
+        assert_eq!(row["restartAvailable"], true);
+        let body = json!({"expectedPid": row["pid"], "expectedSince": row["since"]});
+        let restart = |credentials, body| {
+            request_with_credentials(admin, Method::POST, &path, credentials, Some(body))
+        };
+        assert_eq!(
+            restart(None, body.clone()).await?.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            restart(
+                Some((header::AUTHORIZATION, format!("Bearer {bearer}"))),
+                body.clone()
+            )
+            .await?
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            restart(
+                cookie(),
+                json!({"expectedPid": 0, "expectedSince": row["since"]})
+            )
+            .await?
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        let wrong_role = &observed[sibling][0];
+        assert_eq!(
+            restart(
+                cookie(),
+                json!({"expectedPid": wrong_role["pid"], "expectedSince": wrong_role["since"]})
+            )
+            .await?
+            .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            restart(cookie(), body.clone()).await?,
+            (StatusCode::OK, json!({"ok":true}))
+        );
+        wait_for_exit(row["pid"].as_u64().context("previous fixture PID")?).await?;
+        let replaced = snapshot().await?;
+        assert_ne!(replaced[collection][0]["since"], row["since"]);
+        assert_eq!(replaced[sibling], observed[sibling]);
+        assert_eq!(restart(cookie(), body).await?.0, StatusCode::CONFLICT);
+        let now = &replaced[collection][0];
+        last_request = Some((
+            path,
+            json!({"expectedPid": now["pid"], "expectedSince": now["since"]}),
+        ));
+        observed = replaced;
+    }
+    assert_eq!(store.load_raw("frp")?, staged);
+    assert_eq!(std::fs::read(&rendered)?, unchanged);
+    assert_eq!(
+        request_with_credentials(
+            admin,
+            Method::PUT,
+            "/api/system/settings",
+            cookie(),
+            Some(json!({"restrictOutbound":true}))
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    for role in ["clients", "servers"] {
+        wait_for_exit(
+            observed[role][0]["pid"]
+                .as_u64()
+                .context("replacement PID")?,
+        )
+        .await?;
+    }
+    let (path, body) = last_request.context("server restart request")?;
+    assert_eq!(
+        request_with_credentials(admin, Method::POST, &path, cookie(), Some(body))
+            .await?
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().context("fgate pid")?.to_string()])
+            .status()
+            .await?
+            .success()
+    );
+    assert!(timeout(DEADLINE, child.wait()).await??.success());
+    for role in ["frpc", "frps"] {
+        assert!(
+            !std::fs::read_dir(directory.path())?
+                .filter_map(Result::ok)
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!(".{role}-program-")))
+        );
+    }
     Ok(())
 }
 

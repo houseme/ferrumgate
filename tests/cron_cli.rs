@@ -739,6 +739,117 @@ async fn cron_conditional_enable_keeps_other_timers_and_rejects_disk_drift() -> 
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn cron_cancels_only_the_observed_command_process_group() -> Result<()> {
+    let backend = TcpListener::bind("127.0.0.1:0").await?;
+    let executable = command_fixture::sh_quote(&command_fixture::fixture());
+    let command = format!("{executable} hold {} & wait", backend.local_addr()?);
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash("Fixture-cron$123", 4)?,
+            "sessionSecret": "fixture-session-secret-for-cron-tests",
+        }),
+    )?;
+    let original = fg_cron::validate::normalize(serde_json::from_value(json!({"tasks": [
+        {"key":TASK,"name":"cancellable command","enable":true,"spec":"@every 1h",
+         "type":"command","command": command}
+    ]}))?);
+    store.save("cron", &original)?;
+    let raw = store.load_raw("cron")?;
+    let tokens = TokenManager::open(store.clone(), ["cron".into()], Instant::now())?;
+    let reader = token(&tokens, "read")?;
+    let writer = token(&tokens, "write")?;
+    drop(tokens);
+    let (mut child, admin) = start(directory.path(), &[]).await?;
+    let task = format!("/api/cron/tasks/{TASK}");
+    let execution = format!("{task}/command-execution");
+    let cancel = format!("{execution}/cancel");
+    let status = || request(admin, Method::GET, &execution, Some(&reader));
+    let start_run = || {
+        let writer = writer.clone();
+        let path = format!("{task}/run");
+        tokio::spawn(async move { request(admin, Method::POST, &path, Some(&writer)).await })
+    };
+    let request_cancel =
+        |path, credential, body| request_with_body(admin, Method::POST, path, credential, body);
+
+    assert_eq!(status().await?, (StatusCode::OK, json!({"execution":null})));
+    let first_run = start_run();
+    let (mut first, _) = timeout(DEADLINE, backend.accept()).await??;
+    let (code, first_snapshot) = status().await?;
+    assert_eq!(code, StatusCode::OK);
+    let first_metadata = first_snapshot["execution"]
+        .as_object()
+        .context("observed command execution")?;
+    assert_eq!(first_metadata.len(), 4);
+    assert_eq!(first_metadata["manual"], true);
+    assert_eq!(
+        first_metadata["timeout"],
+        fg_cron::model::limits::COMMAND_TIMEOUT.as_secs()
+    );
+    let first_id = first_metadata["id"]
+        .as_str()
+        .context("first execution ID")?;
+    let observed = Bytes::from(json!({"id": first_id}).to_string());
+
+    for (credential, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(reader.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            request_cancel(&cancel, credential, observed.clone())
+                .await?
+                .0,
+            expected
+        );
+    }
+    let http_cancel = format!("{task}/http-execution/cancel");
+    assert_eq!(
+        request_cancel(&http_cancel, Some(&writer), observed.clone())
+            .await?
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(status().await?.1, first_snapshot);
+    assert_eq!(
+        request_cancel(&cancel, Some(&writer), observed.clone()).await?,
+        (StatusCode::OK, json!({"cancelled": true}))
+    );
+    assert_eq!(timeout(DEADLINE, first.read(&mut [0])).await??, 0);
+    assert_eq!(
+        timeout(DEADLINE, first_run).await???.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(status().await?, (StatusCode::OK, json!({"execution":null})));
+
+    let next_run = start_run();
+    let (mut next, _) = timeout(DEADLINE, backend.accept()).await??;
+    let next_snapshot = status().await?.1;
+    assert_ne!(next_snapshot["execution"]["id"], first_id);
+    assert_eq!(
+        request_cancel(&cancel, Some(&writer), observed).await?.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(status().await?.1, next_snapshot);
+    next.shutdown().await?;
+    assert_eq!(timeout(DEADLINE, next_run).await???.0, StatusCode::OK);
+    let history = format!("{task}/history?outcome=cancelled");
+    let (code, history) = request(admin, Method::GET, &history, Some(&reader)).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(history["total"], 1);
+    assert_eq!(history["history"][0]["cancelled"], true);
+    assert_eq!(history["history"][0]["success"], false);
+    assert_eq!(history["history"][0]["skipped"], false);
+    assert_eq!(store.load_raw("cron")?, raw);
+    child.kill().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn cron_cancels_only_the_observed_local_http_execution() -> Result<()> {
     const SIBLING: &str = "112345abcdef";

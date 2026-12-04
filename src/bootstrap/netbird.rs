@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{num::NonZeroU32, sync::Arc, time::SystemTime};
 
 use anyhow::Result;
 use axum::{
@@ -8,20 +8,29 @@ use axum::{
 };
 use fg_admin::{ApiError, ApiJson, ApiRouter, RouteModels, SettingsState};
 use fg_config::ConfigStore;
-use fg_netbird::{MODULE_ID, ManagedInstance, NetBirdInventory};
+use fg_core::settings::Settings;
+use fg_netbird::{MODULE_ID, ManagedInstance, NetBirdInventory, ObservedRestartError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::watch;
+use time::format_description::well_known::Rfc3339;
+use tokio::sync::{Semaphore, watch};
+
+const RESTART_PATH: &str = "/api/netbird/instance/restart";
 
 pub(super) struct Module {
     inventory: NetBirdInventory,
     managed: Option<Arc<ManagedInstance>>,
-    outbound: watch::Receiver<Arc<fg_core::settings::Settings>>,
+    outbound: watch::Receiver<Arc<Settings>>,
 }
 
 impl Module {
     pub(super) fn mount(&self, router: ApiRouter) -> ApiRouter {
-        mount(router, &self.inventory, self.managed.clone())
+        mount(
+            router,
+            &self.inventory,
+            self.managed.clone(),
+            Some(self.outbound.clone()),
+        )
     }
 
     pub(super) async fn run(self, drain: watch::Receiver<bool>) -> Result<()> {
@@ -36,11 +45,14 @@ pub(super) fn mount(
     router: ApiRouter,
     inventory: &NetBirdInventory,
     managed: Option<Arc<ManagedInstance>>,
+    outbound: Option<watch::Receiver<Arc<Settings>>>,
 ) -> ApiRouter {
     let inventory = inventory.clone();
     let mut status = inventory.status();
     status.runtime_available = managed.is_some();
     let pause_instance = managed.clone();
+    let restart = managed.clone().zip(outbound);
+    let restart_permits = Arc::new(Semaphore::new(1));
     router
         .route(
             Method::GET,
@@ -55,10 +67,13 @@ pub(super) fn mount(
             move || async move {
                 let mut status = json!(status);
                 if let Some(instance) = managed {
-                    let sample = instance.status();
+                    let (sample, since) = instance.observed_status();
                     let pinned = instance.program_pin_configured();
                     let verified = pinned && sample.running && sample.pid.is_some();
                     let mut process = json!(sample);
+                    let since = since
+                        .and_then(|since| time::OffsetDateTime::from(since).format(&Rfc3339).ok());
+                    process["since"] = json!(since);
                     process["paused"] = json!(instance.paused());
                     process["programPinConfigured"] = json!(pinned);
                     process["runningProgramVerified"] = json!(verified);
@@ -85,12 +100,106 @@ pub(super) fn mount(
                 Ok::<_, ApiError>(Json(request))
             },
         )
+        .modeled_upload_route(
+            Method::POST,
+            RESTART_PATH,
+            "Restart the observed NetBird peer from its verified program snapshot",
+            1024,
+            RouteModels::default()
+                .request::<RestartObservation>()
+                .response::<RestartReceipt>()
+                .error_response(StatusCode::BAD_REQUEST, "Invalid process observation")
+                .error_response(
+                    StatusCode::CONFLICT,
+                    "Observation is stale or no running verified peer exists",
+                )
+                .error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Restart JSON exceeds 1024 bytes",
+                )
+                .error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Supervisor could not finish the restart",
+                )
+                .error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Peer restart is busy, paused or draining",
+                ),
+            move |ApiJson(observation): ApiJson<RestartObservation>| {
+                restart_instance(restart, restart_permits, observation)
+            },
+        )
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PauseState {
     paused: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestartObservation {
+    /// PID from the NetBird instance status.
+    expected_pid: NonZeroU32,
+    /// UTC start time from the same status response, including fractional seconds.
+    #[schemars(extend("format" = "date-time"))]
+    expected_since: String,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+struct RestartReceipt {
+    /// The supervisor has spawned the replacement peer.
+    ok: bool,
+}
+
+async fn restart_instance(
+    restart: Option<(Arc<ManagedInstance>, watch::Receiver<Arc<Settings>>)>,
+    permits: Arc<Semaphore>,
+    observation: RestartObservation,
+) -> Result<Json<RestartReceipt>, ApiError> {
+    let since = time::OffsetDateTime::parse(&observation.expected_since, &Rfc3339)
+        .ok()
+        .filter(|timestamp| timestamp.offset().is_utc())
+        .and_then(|timestamp| {
+            let seconds = u64::try_from(timestamp.unix_timestamp()).ok()?;
+            SystemTime::UNIX_EPOCH
+                .checked_add(std::time::Duration::new(seconds, timestamp.nanosecond()))
+        })
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid process start time"))?;
+    let stale = || {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "NetBird peer changed or has no running verified program",
+        )
+    };
+    let busy = || {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "NetBird peer restart is busy, paused or draining",
+        )
+    };
+    let (instance, outbound) = restart.ok_or_else(stale)?;
+    let permit = permits.try_acquire_owned().map_err(|_| busy())?;
+
+    // A disconnected management client cannot cancel a stop already sent to the child.
+    tokio::spawn(async move {
+        let _permit = permit;
+        instance
+            .restart_observed(observation.expected_pid, since, outbound)
+            .await
+    })
+    .await
+    .unwrap_or(Err(ObservedRestartError::Failed))
+    .map_err(|error| match error {
+        ObservedRestartError::Stale => stale(),
+        ObservedRestartError::Unavailable => busy(),
+        ObservedRestartError::Failed => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "NetBird peer restart failed",
+        ),
+    })?;
+    Ok(Json(RestartReceipt { ok: true }))
 }
 
 pub(super) fn prepare(

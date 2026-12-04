@@ -6,6 +6,11 @@ mod bootstrap;
 #[cfg(feature = "mod-cron")]
 mod cron;
 mod ctl;
+#[cfg(all(
+    feature = "mod-filebrowser",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod filebrowser_prepare;
 mod listen;
 mod logging;
 mod mcp;
@@ -106,6 +111,12 @@ enum Command {
     },
     /// Verify a local release artifact against a signed checksum manifest.
     VerifyRelease(release_verify::VerifyReleaseArgs),
+    /// Prepare a private File Browser executable from a local artifact and its trusted digest.
+    #[cfg(all(
+        feature = "mod-filebrowser",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    PrepareFileBrowser(filebrowser_prepare::PrepareFileBrowserArgs),
     /// Recover a backup into a new private configuration directory.
     #[cfg(all(feature = "mod-backup", any(target_os = "linux", target_os = "macos")))]
     RestoreBackup(backup_restore::RestoreBackupArgs),
@@ -354,6 +365,11 @@ async fn run_cli(
             Ok(())
         }
         Command::VerifyRelease(args) => release_verify::run(args),
+        #[cfg(all(
+            feature = "mod-filebrowser",
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        Command::PrepareFileBrowser(args) => filebrowser_prepare::run(args),
         #[cfg(all(feature = "mod-backup", any(target_os = "linux", target_os = "macos")))]
         Command::RestoreBackup(args) => backup_restore::run(args).await,
         Command::Migrate {

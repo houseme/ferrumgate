@@ -962,7 +962,7 @@ fn mount_api_docs_modules(
         store.save(fg_netbird::CONFIG_NAME, &fg_netbird::FileConfig::default())?;
         let inventory = fg_netbird::NetBirdInventory::configured(store)?
             .context("prepare NetBird documentation fixture")?;
-        netbird::mount(router, &inventory, None)
+        netbird::mount(router, &inventory, None, None)
     } else {
         router
     };
