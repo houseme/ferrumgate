@@ -24,6 +24,8 @@ const RULES: &str = "/api/portforward/rules";
 const SETTINGS: &str = "/api/portforward/settings";
 const UDP_SESSION_USAGE: &str = "x-ferrumgate-udp-session-usage";
 const TCP_ACTIVE_CONNECTIONS: &str = "x-ferrumgate-tcp-active-connections";
+const TCP_STARTUP_LISTENERS: &str = "x-ferrumgate-tcp-startup-listeners";
+const UDP_STARTUP_LISTENERS: &str = "x-ferrumgate-udp-startup-listeners";
 const GROUP: &str = "/api/portforward/rules-group";
 
 #[cfg(unix)]
@@ -195,6 +197,8 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(!headers.contains_key(UDP_SESSION_USAGE));
     assert!(!headers.contains_key(TCP_ACTIVE_CONNECTIONS));
+    assert!(!headers.contains_key(TCP_STARTUP_LISTENERS));
+    assert!(!headers.contains_key(UDP_STARTUP_LISTENERS));
     let (status, before) = call(admin, Method::GET, RULES, Some(&read), None).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(before[0]["key"], "edge");
@@ -208,6 +212,8 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
     assert_eq!(headers["x-ferrumgate-saved-udp-startup-limit"], "1024");
     assert_eq!(headers[UDP_SESSION_USAGE], "0/1024");
     assert_eq!(headers[TCP_ACTIVE_CONNECTIONS], "0");
+    assert_eq!(headers[TCP_STARTUP_LISTENERS], "1");
+    assert_eq!(headers[UDP_STARTUP_LISTENERS], "1");
 
     let (status, schema) = call(admin, Method::GET, "/api/openapi.json", Some(&read), None).await?;
     assert_eq!(status, StatusCode::OK);
@@ -906,6 +912,11 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
         call(admin, Method::GET, RULES, Some(&read), None).await?,
         (StatusCode::OK, json!([]))
     );
+    let (status, _, headers) =
+        call_with_headers(admin, Method::GET, SETTINGS, Some(&read), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[TCP_STARTUP_LISTENERS], "1");
+    assert_eq!(headers[UDP_STARTUP_LISTENERS], "1");
     child.kill().await?;
     Ok(())
 }

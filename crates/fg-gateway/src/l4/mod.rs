@@ -17,6 +17,13 @@ use crate::{
     udp_forward::UdpForward,
 };
 
+/// Directory forwarding sockets successfully bound at process startup.
+#[derive(Clone, Copy, Debug)]
+pub struct StartupListenerCounts {
+    pub tcp: usize,
+    pub udp: usize,
+}
+
 pub(crate) struct L4 {
     tcp: Vec<(TcpForward, TcpListener)>,
     udp: Vec<(UdpForward, UdpSocket)>,
@@ -90,6 +97,13 @@ impl L4 {
             .as_ref()
             .map(TcpListener::local_addr)
             .transpose()
+    }
+
+    pub fn startup_listener_counts(&self) -> StartupListenerCounts {
+        StartupListenerCounts {
+            tcp: self.tcp.len(),
+            udp: self.udp.len(),
+        }
     }
 
     /// Exposes one shared TCP gauge to management if TCP listeners are bound.

@@ -15,6 +15,7 @@ use fg_admin::{
 use fg_auth::AccountManager;
 use fg_config::{ConfigStore, confirm::GuardedConfig};
 use fg_core::access_path::{PathRisk, RiskKind};
+use fg_gateway::l4::StartupListenerCounts;
 use fg_gateway::l4::portforward::{
     FileConfig, Protocol as ForwardProtocol, Rule, Settings, SharedSessionBudget, TcpRelayUsage,
     normalize,
@@ -36,6 +37,8 @@ const UDP_APPEND_PREVIEW_DOMAIN: &[u8] = b"ferrumgate:portforward-udp-append:v1\
 const ACTIVATION: &str = "x-ferrumgate-activation";
 const UDP_SESSION_USAGE: &str = "x-ferrumgate-udp-session-usage";
 const TCP_ACTIVE_CONNECTIONS: &str = "x-ferrumgate-tcp-active-connections";
+const TCP_STARTUP_LISTENERS: &str = "x-ferrumgate-tcp-startup-listeners";
+const UDP_STARTUP_LISTENERS: &str = "x-ferrumgate-udp-startup-listeners";
 const MAX_CONFIG_WORKERS: usize = 2;
 // The data-plane loader rejects portforward.json above 1 MiB.
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
@@ -320,13 +323,19 @@ enum ChangeKind {
     SettingsReplacement,
 }
 
+#[derive(Clone, Default)]
+pub(super) struct RuntimeReadings {
+    pub udp_budget: Option<SharedSessionBudget>,
+    pub tcp_usage: Option<TcpRelayUsage>,
+    pub startup_listeners: Option<StartupListenerCounts>,
+}
+
 pub(super) fn mount(
     router: ApiRouter,
     store: Arc<ConfigStore>,
     preview_key: Option<[u8; 32]>,
     guarded: Option<(Arc<SettingsState>, Arc<AccountManager>)>,
-    udp_budget: Option<SharedSessionBudget>,
-    tcp_usage: Option<TcpRelayUsage>,
+    readings: RuntimeReadings,
 ) -> ApiRouter {
     let admin = Arc::new(PortforwardAdmin {
         store,
@@ -355,6 +364,14 @@ pub(super) fn mount(
                 .response_header(
                     TCP_ACTIVE_CONNECTIONS,
                     "Number of admitted TCP relay tasks currently active, including upstream connection attempts",
+                )
+                .response_header(
+                    TCP_STARTUP_LISTENERS,
+                    "Number of TCP forwarding sockets successfully bound by the directory runtime at startup",
+                )
+                .response_header(
+                    UDP_STARTUP_LISTENERS,
+                    "Number of UDP forwarding sockets successfully bound by the directory runtime at startup",
                 ),
             move || {
                 settings.with_config(move |_, _, config| {
@@ -369,14 +386,18 @@ pub(super) fn mount(
                             HeaderValue::from(startup_udp_session_limit(configured)),
                         ),
                     ].map(|(name, value)| (axum::http::HeaderName::from_static(name), value)));
-                    if let Some(budget) = &udp_budget {
+                    if let Some(budget) = &readings.udp_budget {
                         let (active, limit) = budget.usage();
                         let usage = HeaderValue::from_str(&format!("{active}/{limit}"))
                             .expect("two decimal integers form a valid header");
                         headers.insert(UDP_SESSION_USAGE, usage);
                     }
-                    if let Some(usage) = &tcp_usage {
+                    if let Some(usage) = &readings.tcp_usage {
                         headers.insert(TCP_ACTIVE_CONNECTIONS, HeaderValue::from(usage.active()));
+                    }
+                    if let Some(counts) = readings.startup_listeners {
+                        headers.insert(TCP_STARTUP_LISTENERS, HeaderValue::from(counts.tcp));
+                        headers.insert(UDP_STARTUP_LISTENERS, HeaderValue::from(counts.udp));
                     }
                     Ok((headers, Json(normalize(config).settings)))
                 })

@@ -19,7 +19,10 @@ use crate::{
 const SETTINGS_PATH: &str = "api/portforward/settings";
 const UDP_SESSION_USAGE: &str = "x-ferrumgate-udp-session-usage";
 const TCP_ACTIVE_CONNECTIONS: &str = "x-ferrumgate-tcp-active-connections";
+const TCP_STARTUP_LISTENERS: &str = "x-ferrumgate-tcp-startup-listeners";
+const UDP_STARTUP_LISTENERS: &str = "x-ferrumgate-udp-startup-listeners";
 const MAX_LOADED_UDP_SESSIONS: u32 = 4096;
+const MAX_STARTUP_LISTENERS: u64 = 64;
 const MAX_LISTENER_FINDINGS: usize = 128;
 const MAX_PATH_FINDINGS: usize = 8;
 
@@ -257,17 +260,23 @@ fn udp_session_usage(header: &str) -> Option<UdpSessionUsage> {
         .then_some(UdpSessionUsage { active, limit })
 }
 
-fn tcp_active_connections(header: &str) -> Option<u64> {
+fn unsigned_decimal_header(header: &str) -> Option<u64> {
     if !header.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     header.parse().ok()
 }
 
+fn startup_listener_count(header: &str) -> Option<u64> {
+    unsigned_decimal_header(header).filter(|count| *count <= MAX_STARTUP_LISTENERS)
+}
+
 struct PolicySnapshot {
     saved: SavedPolicy,
     udp: Option<UdpSessionUsage>,
     tcp_active: Option<u64>,
+    tcp_listeners: Option<u64>,
+    udp_listeners: Option<u64>,
 }
 
 fn load_policy(snapshot: RwSignal<Option<PolicySnapshot>>, read: RwSignal<PolicyRead>) {
@@ -276,15 +285,25 @@ fn load_policy(snapshot: RwSignal<Option<PolicySnapshot>>, read: RwSignal<Policy
     }
     read.set(PolicyRead::Pending);
     spawn_local(async move {
-        let result =
-            api::get_with_headers(SETTINGS_PATH, [UDP_SESSION_USAGE, TCP_ACTIVE_CONNECTIONS]).await;
+        let result = api::get_with_headers(
+            SETTINGS_PATH,
+            [
+                UDP_SESSION_USAGE,
+                TCP_ACTIVE_CONNECTIONS,
+                TCP_STARTUP_LISTENERS,
+                UDP_STARTUP_LISTENERS,
+            ],
+        )
+        .await;
         batch(|| {
             let next = match result {
-                Ok((saved, [udp, tcp])) => {
+                Ok((saved, [udp, tcp, tcp_listeners, udp_listeners])) => {
                     let _ = snapshot.try_set(Some(PolicySnapshot {
                         saved,
                         udp: udp.as_deref().and_then(udp_session_usage),
-                        tcp_active: tcp.as_deref().and_then(tcp_active_connections),
+                        tcp_active: tcp.as_deref().and_then(unsigned_decimal_header),
+                        tcp_listeners: tcp_listeners.as_deref().and_then(startup_listener_count),
+                        udp_listeners: udp_listeners.as_deref().and_then(startup_listener_count),
                     }));
                     PolicyRead::Ready
                 }
@@ -340,14 +359,20 @@ fn SavedPolicyPanel() -> impl IntoView {
                     let limit = snapshot.udp.map_or_else(|| "未提供".to_owned(), |usage| usage.limit.to_string());
                     let tcp_active = snapshot.tcp_active
                         .map_or_else(|| "未提供".to_owned(), |active| active.to_string());
+                    let tcp_listeners = snapshot.tcp_listeners
+                        .map_or_else(|| "未提供".to_owned(), |count| count.to_string());
+                    let udp_listeners = snapshot.udp_listeners
+                        .map_or_else(|| "未提供".to_owned(), |count| count.to_string());
                     view! {
                         {saved_policy_view(&snapshot.saved)}
                         <h3>"TCP 转发（读取时）"</h3>
                         <dl class="perf-card-body perf-readings">
+                            <div><dt>"启动时绑定的 TCP 监听数"</dt><dd>{tcp_listeners}</dd></div>
                             <div><dt>"活动中继连接"</dt><dd>{tcp_active}</dd></div>
                         </dl>
                         <h3>"UDP 会话池（读取时）"</h3>
                         <dl class="perf-card-body perf-readings">
+                            <div><dt>"启动时绑定的 UDP 监听数"</dt><dd>{udp_listeners}</dd></div>
                             <div><dt>"已占用会话槽位"</dt><dd>{active}</dd></div>
                             <div><dt>"已加载会话上限"</dt><dd>{limit}</dd></div>
                         </dl>
@@ -640,14 +665,23 @@ mod tests {
 
     #[test]
     fn tcp_activity_header_requires_an_unsigned_decimal() {
-        assert_eq!(tcp_active_connections("0"), Some(0));
-        assert_eq!(tcp_active_connections("8"), Some(8));
+        assert_eq!(unsigned_decimal_header("0"), Some(0));
+        assert_eq!(unsigned_decimal_header("8"), Some(8));
         assert_eq!(
-            tcp_active_connections("18446744073709551615"),
+            unsigned_decimal_header("18446744073709551615"),
             Some(u64::MAX)
         );
         for invalid in ["", "-1", "+1", "1/2", " 1", "1, 2", "18446744073709551616"] {
-            assert_eq!(tcp_active_connections(invalid), None, "{invalid}");
+            assert_eq!(unsigned_decimal_header(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn startup_listener_header_preserves_zero_and_rejects_unbounded_counts() {
+        assert_eq!(startup_listener_count("0"), Some(0));
+        assert_eq!(startup_listener_count("64"), Some(64));
+        for invalid in ["", "-1", "65", "1, 2", "18446744073709551616"] {
+            assert_eq!(startup_listener_count(invalid), None, "{invalid}");
         }
     }
 

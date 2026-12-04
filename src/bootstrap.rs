@@ -614,8 +614,7 @@ fn mount_directory_routes(
     certificates: Option<fg_gateway::DirectoryCertificates>,
     preview_key: Option<[u8; 32]>,
     guarded_data_plane: Option<(Arc<SettingsState>, Arc<AccountManager>)>,
-    portforward_udp_budget: Option<fg_gateway::l4::portforward::SharedSessionBudget>,
-    portforward_tcp_usage: Option<fg_gateway::l4::portforward::TcpRelayUsage>,
+    portforward_readings: portforward_admin::RuntimeReadings,
 ) -> ApiRouter {
     let router = nginx_import::mount(router, store.clone());
     let router = web_admin::mount(
@@ -629,8 +628,7 @@ fn mount_directory_routes(
         store.clone(),
         preview_key,
         guarded_data_plane,
-        portforward_udp_budget,
-        portforward_tcp_usage,
+        portforward_readings,
     );
     cert_admin::mount(router, store.clone(), certificates)
 }
@@ -760,7 +758,7 @@ pub(crate) fn export_api_docs(
         )
         .with_settings(settings.clone(), accounts.clone(), None);
     let router = mount_restart_route(router, RestartTrigger::default());
-    let router = mount_directory_routes(router, &store, None, None, None, None, None);
+    let router = mount_directory_routes(router, &store, None, None, None, Default::default());
     let router = mount_api_docs_modules(router, &store, &settings, modules)?;
     let router = fg_admin::update::mount_cached_state(
         router,
@@ -1204,8 +1202,11 @@ impl ManagementService {
                 ready.directory_certificates,
                 Some(key),
                 guarded_data_plane.then(|| (settings.clone(), accounts.clone())),
-                ready.portforward_udp_budget,
-                ready.portforward_tcp_usage,
+                portforward_admin::RuntimeReadings {
+                    udp_budget: ready.portforward_udp_budget,
+                    tcp_usage: ready.portforward_tcp_usage,
+                    startup_listeners: ready.portforward_startup_listeners,
+                },
             )
         } else {
             router
