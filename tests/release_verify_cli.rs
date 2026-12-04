@@ -56,7 +56,15 @@ fn verify_packaged_release_layouts(targets: &[(&str, &str, &str, &str)]) -> Resu
         )?
         .len();
         writeln!(manifest, "{digest}  {name}")?;
-        cases.push((name, archive, digest, format, architecture, binary_bytes));
+        cases.push((
+            name,
+            archive,
+            digest,
+            os,
+            format,
+            architecture,
+            binary_bytes,
+        ));
     }
     fs::write(&checksums, &manifest)?;
     fs::write(
@@ -68,11 +76,13 @@ fn verify_packaged_release_layouts(targets: &[(&str, &str, &str, &str)]) -> Resu
         )?,
     )?;
 
-    for (name, archive, digest, format, architecture, binary_bytes) in cases {
+    for (name, archive, digest, os, format, architecture, binary_bytes) in cases {
         let output = Command::new(env!("CARGO_BIN_EXE_fgate"))
             .arg("verify-release")
             .arg(archive)
             .args(["--inspect-layout", "--json"])
+            .arg("--expect-target")
+            .arg(format!("{os}-{architecture}"))
             .arg("--checksums")
             .arg(&checksums)
             .arg("--signature")
@@ -159,9 +169,12 @@ fn inspects_only_a_digest_verified_release_archive() -> Result<()> {
     let inspect = |path: &Path| command().arg(path).arg("--inspect-layout").output();
     let linux = "fgate_v1.0.0_linux_amd64.tar.gz";
     let windows = "fgate_v1.0.0_windows_amd64.tar.gz";
-    for (name, contents, format, binary_bytes) in
-        [(linux, &elf, "elf", 64), (windows, &pe, "pe", 512)]
-    {
+    let freebsd = "fgate_v1.0.0_freebsd_amd64.tar.gz";
+    for (name, contents, format, binary_bytes, target) in [
+        (linux, &elf, "elf", 64, "linux-amd64"),
+        (windows, &pe, "pe", 512, "windows-amd64"),
+        (freebsd, &elf, "elf", 64, "freebsd-amd64"),
+    ] {
         let path = signed_fixture(name, contents)?;
         let default = command().arg(&path).output()?;
         assert!(default.status.success(), "{default:?}");
@@ -199,13 +212,54 @@ fn inspects_only_a_digest_verified_release_archive() -> Result<()> {
                 }]
             })
         );
+        let guarded = command()
+            .arg(&path)
+            .args(["--inspect-layout", "--json", "--expect-target", target])
+            .output()?;
+        assert!(guarded.status.success(), "{guarded:?}");
+        assert_eq!(guarded.stdout, json.stdout);
         assert_eq!(&fs::read(&path)?, contents);
+    }
+
+    for (name, target) in [
+        (linux, "freebsd-amd64"),
+        (freebsd, "linux-amd64"),
+        (linux, "linux-arm64"),
+        ("custom_linux_amd64.tar.gz", "linux-amd64"),
+        ("fgate__linux_amd64.tar.gz", "linux-amd64"),
+    ] {
+        let path = signed_fixture(name, &elf)?;
+        let rejected = command()
+            .arg(&path)
+            .args(["--inspect-layout", "--json", "--expect-target", target])
+            .output()?;
+        assert!(!rejected.status.success(), "{name}: {rejected:?}");
+        assert!(rejected.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr)
+                .contains("does not match expected release target")
+        );
+    }
+
+    let signed_linux = signed_fixture(linux, &elf)?;
+    for args in [
+        &["--expect-target", "linux-amd64"][..],
+        &["--inspect-layout", "--expect-target", "linux-riscv64"][..],
+    ] {
+        let rejected = command().arg(&signed_linux).args(args).output()?;
+        assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+        assert!(rejected.stdout.is_empty());
     }
 
     let wrong_target = signed_fixture(linux, &pe)?;
     let invalid = command()
         .arg(&wrong_target)
-        .args(["--inspect-layout", "--json"])
+        .args([
+            "--inspect-layout",
+            "--json",
+            "--expect-target",
+            "linux-amd64",
+        ])
         .output()?;
     assert!(!invalid.status.success());
     assert!(invalid.stdout.is_empty());
@@ -236,7 +290,7 @@ fn inspects_only_a_digest_verified_release_archive() -> Result<()> {
     let directory = command()
         .arg("--directory")
         .arg(scratch.path())
-        .arg("--inspect-layout")
+        .args(["--inspect-layout", "--expect-target", "linux-amd64"])
         .output()?;
     assert!(!directory.status.success());
     assert!(directory.stdout.is_empty());

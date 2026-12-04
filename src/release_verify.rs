@@ -27,6 +27,18 @@ pub(super) struct VerifyReleaseArgs {
     /// Also inspect a single verified .tar.gz archive and report its executable layout.
     #[arg(long, conflicts_with = "directory")]
     inspect_layout: bool,
+    /// Require the signed archive name to declare this published release target.
+    #[arg(
+        long,
+        requires = "inspect_layout",
+        conflicts_with = "directory",
+        value_name = "TARGET",
+        value_parser = [
+            "linux-amd64", "linux-arm64", "linux-arm", "darwin-amd64", "darwin-arm64",
+            "windows-amd64", "freebsd-amd64",
+        ]
+    )]
+    expect_target: Option<String>,
     /// Emit one JSON document after all selected artifacts are verified.
     #[arg(long)]
     json: bool,
@@ -89,6 +101,19 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
             .iter()
             .find(|entry| entry.filename == name)
             .with_context(|| format!("artifact {name:?} is missing from the signed checksums"))?;
+        if let Some(target) = &args.expect_target {
+            // The signed name declares the OS. An executable header alone cannot
+            // distinguish targets that share a format and CPU architecture.
+            let suffix = format!("_{}.tar.gz", target.replace('-', "_"));
+            ensure!(
+                entry
+                    .filename
+                    .strip_prefix("fgate_")
+                    .and_then(|name| name.strip_suffix(&suffix))
+                    .is_some_and(|version| !version.is_empty()),
+                "signed archive {name:?} does not match expected release target {target}"
+            );
+        }
         let layout = read_regular(path, |file, metadata| {
             let size = metadata.len();
             if args.inspect_layout {
