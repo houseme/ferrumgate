@@ -16,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 const SETTINGS_PATH: &str = "/api/ftp/settings";
-const MAX_STAGED_PASSIVE_PORTS: u32 = 512;
 
 pub(super) fn prepare(
     store: Arc<ConfigStore>,
@@ -82,6 +81,12 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
 struct SettingsUpdate {
     enable: Option<bool>,
     listen_ip: Option<String>,
+    #[serde(default, deserialize_with = "provided")]
+    expected_listen_ip: Option<String>,
+    #[serde(default, deserialize_with = "provided")]
+    public_host: Option<String>,
+    #[serde(default, deserialize_with = "provided")]
+    expected_public_host: Option<String>,
     port: Option<u16>,
     passive_start: Option<u16>,
     passive_end: Option<u16>,
@@ -122,6 +127,8 @@ enum SettingsOperation {
 struct ListenerPreview {
     enable: bool,
     listen_ip: Option<IpAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_host: Option<IpAddr>,
     port: u16,
     passive_start: u16,
     passive_end: u16,
@@ -173,6 +180,7 @@ async fn settings_view(
                 return Ok(Json(ListenerPreview {
                     enable: candidate.enable,
                     listen_ip: candidate.managed_listen_ip(),
+                    public_host: candidate.public_host,
                     port: candidate.port,
                     passive_start: candidate.passive_start,
                     passive_end: candidate.passive_end,
@@ -271,6 +279,18 @@ fn check_expected_timeout(
     Ok(())
 }
 
+fn parse_topology_address(value: &str) -> Result<Option<IpAddr>, ApiError> {
+    if value.trim().is_empty() {
+        return Ok(None);
+    }
+    value.trim().parse().map(Some).map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "FTP listener topology requires literal IP addresses",
+        )
+    })
+}
+
 fn apply_settings_update(
     mut config: Settings,
     update: SettingsUpdate,
@@ -333,7 +353,8 @@ fn apply_settings_update(
     if passive_start != 0 && passive_start <= passive_end {
         // Keep older saved pools readable and editable outside their port fields.
         if passive_changed
-            && u32::from(passive_end) - u32::from(passive_start) + 1 > MAX_STAGED_PASSIVE_PORTS
+            && u32::from(passive_end) - u32::from(passive_start) + 1
+                > fg_ftp::limits::MAX_MANAGED_PASSIVE_PORTS
         {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -394,32 +415,71 @@ fn apply_settings_update(
             "invalid FTP connection limit",
         ));
     }
-    let mut listen_ip = config.listen_ip;
-    if let Some(raw_ip) = update.listen_ip {
-        let raw_ip = raw_ip.trim();
-        let requested = if raw_ip.is_empty() {
-            None
-        } else {
-            Some(
-                raw_ip
-                    .parse::<IpAddr>()
-                    .ok()
-                    .filter(IpAddr::is_loopback)
-                    .ok_or_else(|| {
-                        ApiError::new(
-                            StatusCode::BAD_REQUEST,
-                            "FTP listener must bind to loopback",
-                        )
-                    })?,
-            )
-        };
-        if requested != config.managed_listen_ip() {
-            listen_ip = requested;
+    let previous_listen = config.managed_listen_ip();
+    let desired_listen = update
+        .listen_ip
+        .as_deref()
+        .map(parse_topology_address)
+        .transpose()?;
+    if desired_listen
+        .flatten()
+        .is_some_and(|address| !validate::is_managed_listen_address(address))
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "FTP listenIp must be loopback or a concrete IPv4 address",
+        ));
+    }
+    let listen_ip = desired_listen
+        .filter(|requested| *requested != previous_listen)
+        .unwrap_or(config.listen_ip);
+    if let Some(expected) = &update.expected_listen_ip {
+        if desired_listen.is_none() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "expectedListenIp requires listenIp",
+            ));
+        }
+        if parse_topology_address(expected)? != previous_listen {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "FTP listenIp has changed; read it and retry",
+            ));
         }
     }
+    let public_host = match (&update.public_host, &update.expected_public_host) {
+        (None, None) => config.public_host,
+        (None, Some(_)) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "expectedPublicHost requires publicHost",
+            ));
+        }
+        (Some(_), None) => {
+            return Err(ApiError::new(
+                StatusCode::PRECONDITION_REQUIRED,
+                "changing publicHost requires expectedPublicHost",
+            ));
+        }
+        (Some(requested), Some(expected)) => {
+            if parse_topology_address(expected)? != config.public_host {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "FTP publicHost has changed; read it and retry",
+                ));
+            }
+            parse_topology_address(requested)?
+        }
+    };
+    let listen_changed = listen_ip != config.listen_ip;
+    let touches_external_listener = [listen_ip, config.listen_ip]
+        .into_iter()
+        .flatten()
+        .any(|ip| !ip.is_loopback());
     if enable == config.enable
         && port == config.port
-        && listen_ip == config.listen_ip
+        && !listen_changed
+        && public_host == config.public_host
         && passive_start == config.passive_start
         && passive_end == config.passive_end
         && idle_timeout == config.idle_timeout
@@ -429,15 +489,30 @@ fn apply_settings_update(
     {
         return Ok((config, false));
     }
+    let validate_topology = desired_listen.is_some()
+        || public_host != config.public_host
+        || (touches_external_listener
+            && (passive_changed || port != config.port || tls_mode != config.tls_mode));
     config.enable = enable;
     config.port = port;
     config.listen_ip = listen_ip;
+    config.public_host = public_host;
     config.passive_start = passive_start;
     config.passive_end = passive_end;
     config.idle_timeout = idle_timeout;
     config.connection_timeout = connection_timeout;
     config.max_connections = max_connections;
     config.tls_mode = tls_mode;
+    if validate_topology {
+        validate::validate_managed_listener(&config)
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid FTP listener topology"))?;
+    }
+    if listen_changed && touches_external_listener && update.expected_listen_ip.is_none() {
+        return Err(ApiError::new(
+            StatusCode::PRECONDITION_REQUIRED,
+            "changing a non-loopback FTP listener requires expectedListenIp",
+        ));
+    }
     Ok((config, true))
 }
 

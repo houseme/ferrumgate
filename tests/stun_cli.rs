@@ -537,6 +537,147 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn natpmp_renews_the_granted_port_before_its_short_lease_expires() -> Result<()> {
+    use tokio::sync::mpsc;
+
+    const GRANTED_PORT: u16 = 40_001;
+    const LEASE_SECS: u32 = 8;
+    let stun = UdpSocket::bind("127.0.0.1:0").await?;
+    let stun_addr = stun.local_addr()?;
+    let stun_peer = tokio::spawn(async move {
+        let mut wire = [0; MAX_MESSAGE_SIZE];
+        let public = "203.0.113.20:44000".parse()?;
+        while let Ok((len, peer)) = stun.recv_from(&mut wire).await {
+            let tx = message::message_tx_id(&wire[..len]).context("fixture binding request")?;
+            stun.send_to(&message::encode_binding_response(tx, public), peer)
+                .await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    });
+    let gateway = UdpSocket::bind("127.0.0.1:0").await?;
+    let gateway_addr = gateway.local_addr()?;
+    let (requests, mut received) = mpsc::channel(8);
+    let gateway_peer = tokio::spawn(async move {
+        let mut wire = [0; 16];
+        let mut attempts = 0;
+        while let Ok((len, peer)) = gateway.recv_from(&mut wire).await {
+            let response = match &wire[..len] {
+                // Different from the STUN address, so the initial port selection
+                // must be made by this gateway instead of using the outer port.
+                [0, 0] => vec![0, 0x80, 0, 0, 0, 0, 0, 1, 192, 0, 2, 20],
+                [0, 1, 0, 0, internal_high, internal_low, ph, pl, a, b, c, d] => {
+                    let port = u16::from_be_bytes([*ph, *pl]);
+                    let lifetime = u32::from_be_bytes([*a, *b, *c, *d]);
+                    requests.try_send((port, lifetime, Instant::now()))?;
+                    if lifetime > 0 {
+                        attempts += 1;
+                    }
+                    if lifetime > 0 && attempts == 2 {
+                        gateway.send_to(&[0, 0x81, 0, 3, 0, 0, 0, 1], peer).await?;
+                        continue;
+                    }
+                    let port = match (lifetime, port, attempts) {
+                        (0, _, _) => 0,
+                        (_, 0, 1) => GRANTED_PORT,
+                        (_, 0, _) => GRANTED_PORT + 1,
+                        _ => port,
+                    };
+                    let mut reply = vec![0, 0x81, 0, 0, 0, 0, 0, 1, *internal_high, *internal_low];
+                    reply.extend_from_slice(&port.to_be_bytes());
+                    reply.extend_from_slice(
+                        &if lifetime == 0 { 0 } else { LEASE_SECS }.to_be_bytes(),
+                    );
+                    reply
+                }
+                _ => continue,
+            };
+            gateway.send_to(&response, peer).await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    });
+
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save(
+        "stun",
+        &json!({
+            "settings": {"enable": true, "stunServers": [stun_addr.to_string()]},
+            "rules": [{
+                "key": "012345abcdef", "name": "short lease fixture", "enable": true,
+                "protocol": "udp", "bind": {"mode": "ip", "ip": "127.0.0.1"},
+                "useGlobalServers": true, "heartbeatInterval": 500,
+                "disableCheck": true, "disableForward": true,
+                "natpmp": true, "natpmpGateway": gateway_addr.to_string(),
+            }],
+        }),
+    )?;
+    AccountManager::open(store.clone(), Some("Fixture-stun$123"))?;
+    let manager = TokenManager::open(store, ["stun".into()], Instant::now())?;
+    let (_, token) = manager.create(
+        TokenInput {
+            name: "fixture".into(),
+            scopes: vec!["stun:read".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    drop(manager);
+    let bearer = format!("Bearer {token}");
+    let (mut fgate, admin) = start(directory.path()).await?;
+    let initial = await_gateway_mapping(admin, &bearer, "active").await?;
+    assert_eq!(initial["externalPort"], GRANTED_PORT);
+    let (port, lifetime, started) = timeout(DEADLINE, received.recv())
+        .await?
+        .context("initial mapping")?;
+    assert_eq!(port, 0);
+    assert!(lifetime > 0);
+
+    let retrying = await_gateway_mapping(admin, &bearer, "renewalRetry")
+        .await
+        .context("gateway should expose the temporary renewal failure")?;
+    assert_eq!(retrying["expiresAt"], initial["expiresAt"]);
+    assert_eq!(retrying["externalPort"], GRANTED_PORT);
+    let renewed = await_gateway_mapping(admin, &bearer, "active")
+        .await
+        .context("gateway should recover during the original lease")?;
+    assert_eq!(renewed["externalPort"], GRANTED_PORT);
+    assert_ne!(renewed["expiresAt"], initial["expiresAt"]);
+    for attempt in ["failed renewal", "successful retry"] {
+        let (port, lifetime, requested_at) =
+            timeout(DEADLINE, received.recv()).await?.context(attempt)?;
+        assert_eq!(port, GRANTED_PORT, "{attempt}");
+        assert!(lifetime > 0);
+        assert!(
+            requested_at.duration_since(started) < Duration::from_secs(u64::from(LEASE_SECS)),
+            "{attempt}"
+        );
+    }
+
+    let pid = fgate.id().context("fgate pid")?.to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .await?
+            .success()
+    );
+    assert!(
+        timeout(Duration::from_secs(4), fgate.wait())
+            .await??
+            .success()
+    );
+    let (port, lifetime, _) = timeout(DEADLINE, received.recv())
+        .await?
+        .context("lease cleanup")?;
+    assert_eq!((port, lifetime), (GRANTED_PORT, 0));
+    stun_peer.abort();
+    gateway_peer.abort();
+    Ok(())
+}
+
 #[cfg(feature = "mod-ddns")]
 #[tokio::test]
 async fn changed_stun_mapping_syncs_ddns_variables_by_key_and_name() -> Result<()> {

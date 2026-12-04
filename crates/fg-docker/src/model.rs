@@ -519,7 +519,7 @@ pub struct ContainerProcessList {
     pub processes: Vec<Vec<String>>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ContainerStats {
     pub cpu_percent: f64,

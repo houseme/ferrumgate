@@ -10,12 +10,16 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use fg_auth::{AccountManager, token::TokenManager};
-use fg_backup::{archive, crypto, limits};
+use fg_backup::{
+    archive::{self, ArchiveFileMetadata},
+    crypto, limits,
+};
 use fg_config::ConfigStore;
 use rustix::fs::{
     AtFlags, Mode, OFlags, RenameFlags, fstat, fsync, open, openat, renameat_with, statat,
 };
 use rustix::io::Errno;
+use serde::Serialize;
 use tempfile::TempDir;
 
 #[derive(Args)]
@@ -23,12 +27,18 @@ pub(crate) struct RestoreBackupArgs {
     /// Local ZIP or encrypted backup archive.
     #[arg(long)]
     archive: PathBuf,
-    /// New configuration directory under an existing private parent.
+    /// Print a redacted JSON inventory and the SHA-256 of the input file.
     #[arg(long)]
-    dir: PathBuf,
+    inspect: bool,
+    /// New configuration directory under an existing private parent.
+    #[arg(long, required_unless_present = "inspect", conflicts_with = "inspect")]
+    dir: Option<PathBuf>,
     /// Explicitly recover archived credentials, including any API tokens.
-    #[arg(long, required = true)]
+    #[arg(long, required_unless_present = "inspect", conflicts_with = "inspect")]
     restore_credentials: bool,
+    /// Require the original archive bytes to match a SHA-256 from inspection.
+    #[arg(long, conflicts_with = "inspect", value_parser = parse_sha256)]
+    expected_sha256: Option<String>,
     /// Read the encryption password from a private file, omitting one final newline.
     #[arg(long)]
     password_file: Option<PathBuf>,
@@ -42,7 +52,21 @@ struct PreparedRestore {
     file_count: usize,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveInspection {
+    archive_sha256: String,
+    encrypted: bool,
+    files: Vec<ArchiveFileMetadata>,
+}
+
 pub(crate) async fn run(args: RestoreBackupArgs) -> Result<()> {
+    if args.inspect {
+        return tokio::task::spawn_blocking(move || {
+            inspect_archive(&args.archive, args.password_file.as_deref())
+        })
+        .await?;
+    }
     let restore = tokio::task::spawn_blocking(move || PreparedRestore::prepare(args)).await??;
     restore.check_stage()?;
     fg_gateway::check_config(restore.stage.path())
@@ -51,18 +75,32 @@ pub(crate) async fn run(args: RestoreBackupArgs) -> Result<()> {
     tokio::task::spawn_blocking(move || restore.publish()).await?
 }
 
+fn inspect_archive(path: &Path, password_file: Option<&Path>) -> Result<()> {
+    let raw = read_archive(path)?;
+    let archive_sha256 = archive::sha256_hex(&raw);
+    let encrypted = crypto::is_encrypted(&raw);
+    let zip = decode_backup_zip(raw, password_file)?;
+    let files = archive::inspect_and_validate(&zip).context("validate backup archive")?;
+    let inspection = ArchiveInspection {
+        archive_sha256,
+        encrypted,
+        files,
+    };
+    println!("{}", serde_json::to_string_pretty(&inspection)?);
+    Ok(())
+}
+
 impl PreparedRestore {
     fn prepare(args: RestoreBackupArgs) -> Result<Self> {
         ensure!(
             args.restore_credentials,
             "--restore-credentials is required"
         );
-        let name = args
-            .dir
+        let directory = args.dir.as_deref().context("--dir is required")?;
+        let name = directory
             .file_name()
             .context("name the recovery directory")?;
-        let parent_path = args
-            .dir
+        let parent_path = directory
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or(Path::new("."))
@@ -82,23 +120,14 @@ impl PreparedRestore {
             Err(error) => return Err(error).context("check recovery directory destination"),
         }
 
-        let mut file = open_regular(&args.archive).context("open backup archive")?;
-        let raw = read_bounded(&mut file, limits::MAX_LOCAL_DOWNLOAD_BYTES)
-            .context("read backup archive")?;
-        let zip = if crypto::is_encrypted(&raw) {
-            let path = args
-                .password_file
-                .context("encrypted backup requires --password-file")?;
-            let password = read_password(&path)?;
-            crypto::decrypt_with_default_budget(&raw, &password)
-                .context("decrypt backup archive")?
-        } else {
+        let raw = read_archive(&args.archive)?;
+        if let Some(expected) = args.expected_sha256.as_deref() {
             ensure!(
-                args.password_file.is_none(),
-                "backup archive is not encrypted"
+                archive::sha256_hex(&raw) == expected,
+                "backup archive SHA-256 does not match the expected value"
             );
-            raw
-        };
+        }
+        let zip = decode_backup_zip(raw, args.password_file.as_deref())?;
         let extracted = archive::unpack_and_validate(&zip).context("validate backup archive")?;
         ensure!(
             extracted
@@ -215,6 +244,29 @@ impl PreparedRestore {
 
 fn stage_name(stage: &TempDir) -> Result<&OsStr> {
     stage.path().file_name().context("name the recovery stage")
+}
+
+fn parse_sha256(input: &str) -> Result<String, String> {
+    if input.len() != 64 || !input.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("a SHA-256 must contain exactly 64 hexadecimal digits".into());
+    }
+    Ok(input.to_ascii_lowercase())
+}
+
+fn read_archive(path: &Path) -> Result<Vec<u8>> {
+    let mut file = open_regular(path).context("open backup archive")?;
+    read_bounded(&mut file, limits::MAX_LOCAL_DOWNLOAD_BYTES).context("read backup archive")
+}
+
+fn decode_backup_zip(raw: Vec<u8>, password_file: Option<&Path>) -> Result<Vec<u8>> {
+    if crypto::is_encrypted(&raw) {
+        let path = password_file.context("encrypted backup requires --password-file")?;
+        let password = read_password(path)?;
+        crypto::decrypt_with_default_budget(&raw, &password).context("decrypt backup archive")
+    } else {
+        ensure!(password_file.is_none(), "backup archive is not encrypted");
+        Ok(raw)
+    }
 }
 
 fn open_regular(path: &Path) -> Result<File> {

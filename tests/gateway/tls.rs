@@ -222,7 +222,9 @@ async fn directory_upstream_tls_identity_verifies_names_and_isolates_shared_targ
 #[tokio::test]
 async fn directory_oidc_uses_tls_issuer_and_rotates_live_signing_state() -> Result<()> {
     use anyhow::Context as _;
-    use fg_gateway::web::oidc::{keys::KeyPair, model::*, token::compute_pkce_s256};
+    use fg_gateway::web::oidc::{
+        jwt::verify_rs256, keys::KeyPair, model::*, token::compute_pkce_s256,
+    };
     use http_body_util::BodyExt as _;
     use hyper::header::{
         AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, LOCATION, ORIGIN, SET_COOKIE,
@@ -261,7 +263,7 @@ async fn directory_oidc_uses_tls_issuer_and_rotates_live_signing_state() -> Resu
                     "redirectUris":[REDIRECT]},
                     {"id":"local-confidential","secret":bcrypt::hash(SECRET, 4)?,
                         "redirectUris":[REDIRECT]},
-                    {"id":"local-other","secret":bcrypt::hash(OTHER_SECRET, 4)?,
+                    {"id":"local-other","secret":bcrypt::hash(OTHER_SECRET, 4)?,"rotateRefreshTokens":true,
                         "redirectUris":[REDIRECT]}]}
         },
         "listeners":[
@@ -510,6 +512,114 @@ async fn directory_oidc_uses_tls_issuer_and_rotates_live_signing_state() -> Resu
         .parse()?,
     );
     assert_eq!(send(&mut secure, prior_access).await?.status(), 200);
+
+    let auth_path = format!(
+        "{AUTHORIZE_PATH}?client_id=local-other&redirect_uri={ENCODED_REDIRECT}&response_type=code&scope=openid%20profile%20offline_access"
+    );
+    let mut authorization = request(Method::GET, &auth_path, &authority, full(""));
+    authorization.headers_mut().insert(COOKIE, session.parse()?);
+    let authorized = send(&mut secure, authorization).await?;
+    assert_eq!(authorized.status(), 302);
+    let code = authorized.headers()[LOCATION]
+        .to_str()?
+        .strip_prefix(REDIRECT)
+        .and_then(|query| query.strip_prefix("?code="))
+        .context("rotating client callback code")?;
+    let exchanged = send(
+        &mut secure,
+        post_form(
+            TOKEN_PATH,
+            format!("grant_type=authorization_code&client_id=local-other&client_secret={OTHER_SECRET}&redirect_uri={ENCODED_REDIRECT}&code={code}"),
+        ),
+    ).await?;
+    assert_eq!(exchanged.status(), 200);
+    let original: Value =
+        serde_json::from_slice(&exchanged.into_body().collect().await?.to_bytes())?;
+    let refresh = original["refresh_token"]
+        .as_str()
+        .context("original refresh token")?;
+    let request_refresh = |token, scopes| {
+        post_form(
+            TOKEN_PATH,
+            format!(
+                "grant_type=refresh_token&client_id=local-other&client_secret={OTHER_SECRET}&refresh_token={token}{scopes}"
+            ),
+        )
+    };
+    let cross_client = post_form(
+        TOKEN_PATH,
+        format!(
+            "grant_type=refresh_token&client_id=local-confidential&client_secret={SECRET}&refresh_token={refresh}"
+        ),
+    );
+    assert_eq!(send(&mut secure, cross_client).await?.status(), 400);
+    let mut second = http_client(
+        ca.connect(([127, 0, 0, 1], ports[1]).into(), HOST, b"http/1.1")
+            .await?,
+    )
+    .await?;
+    let (first, second) = tokio::try_join!(
+        send(&mut secure, request_refresh(refresh, "&scope=openid")),
+        send(&mut second, request_refresh(refresh, "&scope=openid")),
+    )?;
+    let (success, replay) = if first.status() == 200 {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(success.status(), 200);
+    assert_eq!(replay.status(), 400);
+    let replay_error: Value =
+        serde_json::from_slice(&replay.into_body().collect().await?.to_bytes())?;
+    assert_eq!(replay_error["error"], "invalid_grant");
+    let replaced: Value = serde_json::from_slice(&success.into_body().collect().await?.to_bytes())?;
+    let replacement = replaced["refresh_token"]
+        .as_str()
+        .context("replacement refresh token")?;
+    assert_ne!(replacement, refresh);
+    assert_eq!(replaced["scope"], "openid");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        .try_into()?;
+    let original_id = verify_rs256(
+        &signing,
+        original["id_token"].as_str().context("original ID token")?,
+        now,
+        true,
+    )?;
+    let replaced_id = verify_rs256(
+        &signing,
+        replaced["id_token"]
+            .as_str()
+            .context("replacement ID token")?,
+        now,
+        true,
+    )?;
+    assert_eq!(replaced_id.sub, original_id.sub);
+    assert_eq!(replaced_id.auth_time, original_id.auth_time);
+    assert_eq!(replaced_id.aud, "local-other");
+    assert_eq!(replaced_id.iss, issuer);
+    let refreshed = send(&mut secure, request_refresh(replacement, "")).await?;
+    assert_eq!(refreshed.status(), 200);
+    let refreshed: Value =
+        serde_json::from_slice(&refreshed.into_body().collect().await?.to_bytes())?;
+    assert_eq!(refreshed["scope"], "openid profile offline_access");
+    let latest = refreshed["refresh_token"]
+        .as_str()
+        .context("latest refresh token")?;
+    assert_ne!(latest, replacement);
+    let revoke_latest = post_form(
+        REVOKE_PATH,
+        format!("client_id=local-other&client_secret={OTHER_SECRET}&token={latest}"),
+    );
+    assert_eq!(send(&mut secure, revoke_latest).await?.status(), 200);
+    assert_eq!(
+        send(&mut secure, request_refresh(latest, ""))
+            .await?
+            .status(),
+        400
+    );
 
     config["listeners"][1]["sites"][0]["textBody"] = json!("updated site");
     write(gateway.dir.path(), &config)?;

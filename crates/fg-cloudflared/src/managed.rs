@@ -2,15 +2,17 @@ use std::{
     ffi::OsString,
     io::Write as _,
     net::IpAddr,
+    num::NonZeroU32,
     path::Path,
     sync::{Arc, Mutex},
+    time::SystemTime,
 };
 
 use anyhow::{Context as _, Result, ensure};
 use fg_config::ConfigStore;
 use fg_core::settings::Settings;
 use fg_proc::{
-    LogHandle, ManagedProcess, Owner, PinnedExecutable, ProcessStatus, Spec,
+    LogHandle, ManagedProcess, ObservedRestartError, Owner, PinnedExecutable, ProcessStatus, Spec,
     resolve::trusted_executable,
 };
 use tokio::sync::watch;
@@ -185,6 +187,8 @@ struct Observation {
 pub struct ConnectorStatus {
     #[serde(flatten)]
     pub process: ProcessStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
     pub edge_registered: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quick_url: Option<String>,
@@ -349,16 +353,36 @@ impl ManagedConnector {
     }
 
     pub fn status(&self) -> ConnectorStatus {
-        let process = self.process.status();
+        let (process, since) = self.process.observed_status();
         let observation = self.observation.lock().expect("cloudflared observation");
         let current = process.running && process.pid.is_some() && observation.pid == process.pid;
         ConnectorStatus {
             process,
+            since: since.and_then(|since| {
+                time::OffsetDateTime::from(since)
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .ok()
+            }),
             quick_url: current.then(|| observation.quick_url.clone()).flatten(),
             edge_registered: current && observation.edge_registered,
             program_pin_configured: self.program_snapshot.is_some(),
             running_program_verified: current && self.program_snapshot.is_some(),
         }
+    }
+
+    /// Restarts an observed connector using the verified program copy and startup settings.
+    ///
+    /// # Errors
+    /// Returns an error if the connector is unpinned or if the observed restart cannot proceed.
+    pub async fn restart_observed(
+        &self,
+        pid: NonZeroU32,
+        since: SystemTime,
+    ) -> Result<(), ObservedRestartError> {
+        if self.program_snapshot.is_none() {
+            return Err(ObservedRestartError::Stale);
+        }
+        self.process.restart_observed(pid, since).await
     }
 
     pub fn has_ingress(&self, key: &str) -> bool {

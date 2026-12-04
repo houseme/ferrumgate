@@ -354,6 +354,11 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         ("/api/docker/images", "get", "docker:read"),
         ("/api/docker/compose/projects", "get", "docker:read"),
         (
+            "/api/docker/compose/projects/{name}/services/{service}/containers/{id}/stats",
+            "get",
+            "docker:read",
+        ),
+        (
             "/api/docker/containers/{id}/processes",
             "get",
             "docker:read",
@@ -672,6 +677,21 @@ fn api_docs_exports_selected_tunnel_inventory_routes_without_loading_deployment(
             assert_eq!(operations["put"]["x-token-allowed"], false);
         } else {
             assert!(spec["paths"][activation].is_null());
+        }
+        let restart = "/api/cloudflared/restart";
+        assert_eq!(markdown.contains(restart), expected[1]);
+        if expected[1] {
+            let operation = &spec["paths"][restart]["post"];
+            assert_eq!(operation["x-required-scope"], "!denied");
+            assert_eq!(operation["x-token-allowed"], false);
+            assert_eq!(operation["x-upload-max-bytes"], 1024);
+            let schema = &operation["requestBody"]["content"]["application/json"]["schema"];
+            assert_eq!(schema["properties"]["expectedPid"]["minimum"], 1);
+            assert_eq!(schema["properties"]["expectedSince"]["format"], "date-time");
+            assert!(operation["responses"]["409"].is_object());
+            assert!(operation["responses"]["503"].is_object());
+        } else {
+            assert!(spec["paths"][restart].is_null());
         }
         let enabled = "/api/frp/clients/{key}/enabled";
         assert_eq!(markdown.contains(enabled), expected[0]);

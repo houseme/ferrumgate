@@ -39,7 +39,7 @@ pub(crate) async fn send(
     message: &Message,
     effective: &Effective,
     cancel: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<(), crate::channels::DeliveryError> {
     let mut body = json!({
         "msg_type": "text",
         "content": { "text": message.title_and_body() },
@@ -65,7 +65,7 @@ pub(crate) async fn send(
     .await?;
     require_2xx(status)?;
     if business_code(&text) != Some(0) {
-        return Err("飞书返回业务失败".to_owned());
+        return Err("飞书返回业务失败".to_owned().into());
     }
     Ok(())
 }

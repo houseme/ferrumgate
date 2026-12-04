@@ -21,6 +21,8 @@ Unix 管理实例可用 `--admin-ui-dir <构建目录>` 加载部署方提供的
 
 Linux 和 macOS 的 `mod-backup` 构建可把本地备份恢复到新的私有配置目录。选择由当前操作员控制的父目录，确保组及其他用户没有写权限。
 
+使用 `fgate restore-backup --archive ./saved.zip --inspect` 核对归档条目和原始文件的 SHA-256。加密归档还需要 `--password-file`。恢复时可附加 `--expected-sha256 <archiveSha256>`，使恢复以本次检查的归档字节为条件。
+
 ```bash
 fgate restore-backup --archive ./saved.zip --dir ./recovered --restore-credentials
 ```

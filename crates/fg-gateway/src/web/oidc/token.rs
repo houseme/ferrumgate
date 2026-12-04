@@ -4,7 +4,8 @@
 //! - Client authentication: `client_secret_basic`, `client_secret_post`, and `none` (public clients).
 //! - `grant_type=authorization_code`: single-use code, PKCE S256 verification,
 //!   1h RS256 ID Token + Access Token, optional 30d Refresh Token (confidential + `offline_access`).
-//! - `grant_type=refresh_token`: fixed 30d lifetime from issuance, non-rotating,
+//! - `grant_type=refresh_token`: fixed 30d lifetime from initial issuance,
+//!   with optional single-use replacement for confidential clients,
 //!   scope narrowing allowed, scope expansion rejected.
 //! - 64 KiB form body cap, RFC 6749 JSON errors, and CORS headers.
 
@@ -21,7 +22,7 @@ use crate::web::auth::shared::{AuthUser, cred_fingerprint};
 use super::jwt::{Claims, compute_at_hash, sign_rs256};
 use super::keys::KeyPair;
 use super::model::{ACCESS_TOKEN_TTL_SECS, ID_TOKEN_TTL_SECS, MAX_FORM_BYTES, OidcClient};
-use super::revocation::{NewRefreshToken, Revocation};
+use super::revocation::{NewRefreshToken, RefreshToken, Revocation};
 use super::{
     OidcRequest, OidcResponse, OidcState, cors_preflight_response, decode_form_component,
     json_response_with_cors, parse_form_params, unix_seconds,
@@ -29,6 +30,11 @@ use super::{
 
 const TOKEN_CORS_METHODS: &str = "POST, OPTIONS";
 const NO_STORE: &str = "no-store";
+
+enum RefreshReply<'a> {
+    Existing(&'a str),
+    Replace(&'a RefreshToken),
+}
 
 /// Handles `/__gately_oidc/token` (POST / OPTIONS).
 pub fn handle_token(
@@ -283,7 +289,7 @@ fn handle_authorization_code(
         &auth_code.scopes,
         auth_code.nonce.as_deref(),
         auth_code.auth_time,
-        refresh_token.as_deref(),
+        refresh_token.as_deref().map(RefreshReply::Existing),
         revocation,
         now_secs,
     );
@@ -328,7 +334,6 @@ fn handle_refresh_token(
         return oauth_error(400, "invalid_request", "missing refresh_token", false);
     }
 
-    // Non-rotating lookup with fixed 30-day expiry from issuance.
     let Some(record) = revocation.lookup_refresh_token(rt_value, now_secs) else {
         warn!(
             client_id = client.id,
@@ -402,7 +407,11 @@ fn handle_refresh_token(
         narrowed
     };
 
-    // Keep the SAME refresh token (non-rotating).
+    let refresh_reply = if client.rotate_refresh_tokens {
+        RefreshReply::Replace(&record)
+    } else {
+        RefreshReply::Existing(rt_value)
+    };
     issue_token_response(
         key_pair,
         issuer,
@@ -412,7 +421,7 @@ fn handle_refresh_token(
         &granted_scopes,
         None,
         record.auth_time,
-        Some(rt_value),
+        Some(refresh_reply),
         revocation,
         now_secs,
     )
@@ -428,7 +437,7 @@ fn issue_token_response(
     scopes: &[String],
     nonce: Option<&str>,
     auth_time: i64,
-    refresh_token: Option<&str>,
+    refresh_reply: Option<RefreshReply<'_>>,
     revocation: &Revocation,
     now_secs: i64,
 ) -> OidcResponse {
@@ -461,12 +470,13 @@ fn issue_token_response(
         iat: now_secs,
         exp: access_exp,
         auth_time: Some(auth_time),
-        jti: Some(jti),
+        jti: Some(jti.clone()),
         scope: Some(scope_str.clone()),
         ..Claims::default()
     };
 
     let Ok(access_token) = sign_rs256(key_pair, &access_claims) else {
+        revocation.discard_access_token(&jti);
         return oauth_error(500, "server_error", "failed to sign access token", false);
     };
 
@@ -486,7 +496,25 @@ fn issue_token_response(
     populate_user_claims(&mut id_claims, user, scopes);
 
     let Ok(id_token) = sign_rs256(key_pair, &id_claims) else {
+        revocation.discard_access_token(&jti);
         return oauth_error(500, "server_error", "failed to sign id token", false);
+    };
+
+    let refresh_token = match refresh_reply {
+        Some(RefreshReply::Existing(token)) => Some(token.to_owned()),
+        Some(RefreshReply::Replace(original)) => {
+            let Some(token) = revocation.rotate_refresh_token(original, now_secs) else {
+                revocation.discard_access_token(&jti);
+                return oauth_error(
+                    400,
+                    "invalid_grant",
+                    "invalid or expired refresh token",
+                    false,
+                );
+            };
+            Some(token)
+        }
+        None => None,
     };
 
     let mut body = json!({
@@ -499,7 +527,7 @@ fn issue_token_response(
     if let Some(rt) = refresh_token
         && let Some(obj) = body.as_object_mut()
     {
-        obj.insert("refresh_token".to_owned(), Value::String(rt.to_owned()));
+        obj.insert("refresh_token".to_owned(), Value::String(rt));
     }
 
     let mut resp = json_response_with_cors(200, &body, TOKEN_CORS_METHODS, NO_STORE);

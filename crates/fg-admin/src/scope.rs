@@ -213,6 +213,7 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
                 | "/api/cloudflared/settings/activation"
         ) | (&Method::GET, "/api/backup/secrets")
             | (&Method::POST, "/api/backup/retention-preview")
+            | (&Method::POST, "/api/cloudflared/restart")
             | (&Method::POST, "/api/system/public-ip" | "/api/fileusers")
     ) {
         return Access::SessionOnly;

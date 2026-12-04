@@ -13,7 +13,7 @@ pub(crate) async fn send(
     message: &Message,
     effective: &Effective,
     cancel: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<(), crate::channels::DeliveryError> {
     let server = if config.server.is_empty() {
         limits::BARK_SERVER_DEFAULT
     } else {
@@ -40,7 +40,7 @@ pub(crate) async fn send(
     require_2xx(status)?;
     let code = json_number(&text, "code");
     if code != Some(200) {
-        return Err(format!("Bark 返回业务码 {code:?}"));
+        return Err(format!("Bark 返回业务码 {code:?}").into());
     }
     Ok(())
 }

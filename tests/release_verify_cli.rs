@@ -3,6 +3,13 @@ use std::{fs, io::Cursor, path::Path, process::Command};
 use anyhow::Result;
 use fg_release_sig::{KeyId, SecretKey, sha256_reader};
 
+const RELEASE_ELF_GZIP: &str = concat!(
+    "1f8b08000000000000034b4b4f2c4965a02d300002735353300d04e8b48121121b226e666e6ac0a0",
+    "6040637781416971496211d04a7ad8350841bdab8f1b1323239ccfc4603780ae1905f40641ae8e2e",
+    "beae7ab92934b40394a9cd4c4c70e67f60018096ffcd8d0c8d47f33f3d405a66454969512ad740bb",
+    "63148c8251300a46017d0100fe15c7c8000c0000",
+);
+
 #[cfg(unix)]
 #[test]
 #[ignore = "requires the Linux, Windows and FreeBSD outputs of the Linux release packaging job"]
@@ -126,12 +133,7 @@ fn verify_packaged_release_layouts(targets: &[(&str, &str, &str, &str)]) -> Resu
 #[test]
 fn inspects_only_a_digest_verified_release_archive() -> Result<()> {
     // Gzipped USTAR fixtures containing README.md and a root executable header.
-    let elf = hex::decode(concat!(
-        "1f8b08000000000000034b4b4f2c4965a02d300002735353300d04e8b48121121b226e666e6ac0a0",
-        "6040637781416971496211d04a7ad8350841bdab8f1b1323239ccfc4603780ae1905f40641ae8e2e",
-        "beae7ab92934b40394a9cd4c4c70e67f60018096ffcd8d0c8d47f33f3d405a66454969512ad740bb",
-        "63148c8251300a46017d0100fe15c7c8000c0000",
-    ))?;
+    let elf = hex::decode(RELEASE_ELF_GZIP)?;
     let pe = hex::decode(concat!(
         "1f8b08000000000000034b4b4f2c49d54bad4865a01d300002735353300d04e8b421121b2a6e6e6a",
         "6cc0a060404337c1416971496211d04a7ad83508816f14f97a1ba8607f802b03434a1b238ad80706",
@@ -297,6 +299,133 @@ fn inspects_only_a_digest_verified_release_archive() -> Result<()> {
         .output()?;
     assert!(!directory.status.success());
     assert!(directory.stdout.is_empty());
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn prepares_only_a_fully_verified_binary_without_clobbering() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let scratch = tempfile::tempdir()?;
+    let name = "fgate_v1.0.0_linux_amd64.tar.gz";
+    let archive = scratch.path().join(name);
+    let checksums = scratch.path().join("checksums.txt");
+    let signature = scratch.path().join(fg_release_sig::SIGNATURE_FILE);
+    let public = scratch.path().join("trusted.pub");
+    let key = SecretKey::from_seed(KeyId([74; 8]), [26; 32]);
+    fs::write(&public, key.public_key().to_pub_file("test trust"))?;
+    let sign = |contents: &[u8]| -> Result<_> {
+        let digest = sha256_reader(contents)?;
+        let manifest = format!("{digest}  {name}\n");
+        fs::write(&archive, contents)?;
+        fs::write(&checksums, &manifest)?;
+        fs::write(
+            &signature,
+            key.sign(
+                manifest.as_bytes(),
+                "fixture signature",
+                "candidate fixture",
+            )?,
+        )?;
+        Ok(digest)
+    };
+    let command = |destination: &Path| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fgate"));
+        command
+            .current_dir(scratch.path())
+            .arg("verify-release")
+            .arg(&archive)
+            .arg("--checksums")
+            .arg(&checksums)
+            .arg("--signature")
+            .arg(&signature)
+            .arg("--public-key")
+            .arg(&public)
+            .arg("--prepare-binary")
+            .arg(destination)
+            .args(["--inspect-layout", "--json"]);
+        command
+    };
+    let prepare = |destination: &Path| {
+        command(destination)
+            .args(["--expect-target", "linux-amd64"])
+            .output()
+    };
+    let elf = hex::decode(RELEASE_ELF_GZIP)?;
+    let digest = sign(&elf)?;
+    let destination = Path::new("fgate.candidate");
+    let output_path = scratch.path().join(destination);
+
+    let missing_target = command(destination).output()?;
+    assert_eq!(missing_target.status.code(), Some(2), "{missing_target:?}");
+    let wrong_target = command(destination)
+        .args(["--expect-target", "freebsd-amd64"])
+        .output()?;
+    assert!(!wrong_target.status.success());
+    assert!(!output_path.exists());
+
+    let prepared = prepare(destination)?;
+    assert!(prepared.status.success(), "{prepared:?}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&prepared.stdout)?,
+        serde_json::json!({
+            "signingKeyId": KeyId([74; 8]).to_string(),
+            "artifacts": [{
+                "filename": name,
+                "sha256": digest,
+                "preparedBinary": "fgate.candidate",
+                "layout": {
+                    "binaryFormat": "elf",
+                    "binaryArchitecture": "amd64",
+                    "binaryBytes": 64,
+                    "memberCount": 2,
+                },
+            }],
+        })
+    );
+    let mut expected = [0; 64];
+    expected[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    expected[16..20].copy_from_slice(&[2, 0, 62, 0]);
+    assert_eq!(fs::read(&output_path)?, expected);
+    assert_eq!(
+        fs::metadata(&output_path)?.permissions().mode() & 0o777,
+        0o700
+    );
+
+    fs::write(&output_path, b"existing candidate")?;
+    let occupied = prepare(destination)?;
+    assert!(!occupied.status.success());
+    assert!(occupied.stdout.is_empty());
+    assert_eq!(fs::read(&output_path)?, b"existing candidate");
+    fs::remove_file(&output_path)?;
+    symlink("missing-target", &output_path)?;
+    assert!(!prepare(destination)?.status.success());
+    assert_eq!(fs::read_link(&output_path)?, Path::new("missing-target"));
+    fs::remove_file(&output_path)?;
+
+    let mut trailing_bytes = elf.clone();
+    trailing_bytes.push(0);
+    sign(&trailing_bytes)?;
+    let malformed = prepare(destination)?;
+    assert!(!malformed.status.success());
+    assert!(malformed.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&malformed.stderr).contains("trailing compressed release data")
+    );
+    assert!(!output_path.exists());
+
+    sign(&elf)?;
+    fs::write(&archive, &trailing_bytes)?;
+    let tampered = prepare(destination)?;
+    assert!(!tampered.status.success());
+    assert!(String::from_utf8_lossy(&tampered.stderr).contains("SHA-256 mismatch"));
+    assert!(!output_path.exists());
+    assert_eq!(
+        fs::read_dir(scratch.path())?.count(),
+        4,
+        "no staging residue"
+    );
     Ok(())
 }
 

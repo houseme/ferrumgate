@@ -1,4 +1,8 @@
-use std::sync::Arc;
+use std::{
+    num::NonZeroU32,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use anyhow::{Context as _, Result, ensure};
 use axum::{
@@ -11,7 +15,7 @@ use data_encoding::BASE64URL_NOPAD;
 use fg_admin::{ApiError, ApiJson, ApiRouter, RouteModels, SettingsState};
 use fg_cloudflared::{
     CONFIG_NAME, CloudflaredInventory, FetchFn, FileConfig, IngressCandidate, IngressObservation,
-    ManagedConnector, Rule, Service,
+    ManagedConnector, ObservedRestartError, Rule, Service,
 };
 use fg_config::ConfigStore;
 use hmac::{Mac, SimpleHmac};
@@ -64,6 +68,22 @@ struct ActivationInspection {
     #[serde(flatten)]
     state: ActivationState,
     revision: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestartObservation {
+    /// PID from the connector state in the status response.
+    expected_pid: NonZeroU32,
+    /// UTC start time from the same status response, including fractional seconds.
+    #[schemars(extend("format" = "date-time"))]
+    expected_since: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct RestartReceipt {
+    /// The supervisor has spawned the replacement connector.
+    ok: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -211,6 +231,8 @@ fn mount_inventory(
         inflight: Arc::new(Semaphore::new(4)),
     };
     let preflight = ingress.clone();
+    let restart = managed.clone();
+    let restart_workers = Arc::new(Semaphore::new(1));
     router
         .route(
             Method::GET,
@@ -234,6 +256,35 @@ fn mount_inventory(
                     status["connector"] = json!(state);
                 }
                 Json(status)
+            },
+        )
+        .modeled_upload_route(
+            Method::POST,
+            "/api/cloudflared/restart",
+            "Restart the observed Cloudflare connector from its verified program snapshot",
+            1024,
+            RouteModels::default()
+                .request::<RestartObservation>()
+                .response::<RestartReceipt>()
+                .error_response(StatusCode::BAD_REQUEST, "Invalid process observation")
+                .error_response(
+                    StatusCode::CONFLICT,
+                    "Observation is stale or no running verified connector exists",
+                )
+                .error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Restart JSON exceeds 1024 bytes",
+                )
+                .error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Supervisor could not finish the restart",
+                )
+                .error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Connector restart is busy, paused or draining",
+                ),
+            move |ApiJson(observation): ApiJson<RestartObservation>| {
+                restart_connector(restart, restart_workers, observation)
             },
         )
         .modeled_route(
@@ -282,6 +333,61 @@ fn mount_inventory(
                 Ok::<_, ApiError>(([(header::CACHE_CONTROL, "no-store")], Json(preview)))
             },
         )
+}
+
+async fn restart_connector(
+    connector: Option<Arc<ManagedConnector>>,
+    workers: Arc<Semaphore>,
+    observation: RestartObservation,
+) -> Result<Json<RestartReceipt>, ApiError> {
+    let since = time::OffsetDateTime::parse(
+        &observation.expected_since,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()
+    .filter(|timestamp| timestamp.offset().is_utc())
+    .and_then(|timestamp| {
+        let seconds = u64::try_from(timestamp.unix_timestamp()).ok()?;
+        SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, timestamp.nanosecond()))
+    })
+    .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid process start time"))?;
+    let connector = connector.ok_or_else(stale_connector)?;
+    let permit = workers
+        .try_acquire_owned()
+        .map_err(|_| connector_restart_unavailable())?;
+
+    // A disconnected management client must not cancel a stop already sent to the child.
+    tokio::spawn(async move {
+        let _permit = permit;
+        connector
+            .restart_observed(observation.expected_pid, since)
+            .await
+    })
+    .await
+    .unwrap_or(Err(ObservedRestartError::Failed))
+    .map_err(|error| match error {
+        ObservedRestartError::Stale => stale_connector(),
+        ObservedRestartError::Unavailable => connector_restart_unavailable(),
+        ObservedRestartError::Failed => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Cloudflare connector restart failed",
+        ),
+    })?;
+    Ok(Json(RestartReceipt { ok: true }))
+}
+
+fn stale_connector() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "Cloudflare connector changed or has no running verified program",
+    )
+}
+
+fn connector_restart_unavailable() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Cloudflare connector restart is busy, paused or draining",
+    )
 }
 
 fn mount_activation(router: ApiRouter, saved: Option<Arc<SavedActivation>>) -> ApiRouter {

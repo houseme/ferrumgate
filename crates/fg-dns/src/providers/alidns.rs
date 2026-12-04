@@ -7,7 +7,8 @@
 //! 随机 hex）、Timestamp（UTC `YYYY-MM-DDTHH:MM:SSZ`）、Action，末尾
 //! `Signature=`。
 //!
-//! - 动作：`DescribeSubDomainRecords`（SubDomain=FQDN/DomainName/Type/PageSize=100）、
+//! - 动作：`DescribeSubDomainRecords`（SubDomain=FQDN/DomainName/Type/PageSize=100），
+//!   最多读取 10 页。列表完整后才执行变更。
 //!   `AddDomainRecord`（`DomainName/RR/Type/Value[/TTL][/Line]`）、
 //!   `UpdateDomainRecord`（RecordId + 同上）、`UpdateDomainRecordRemark`、
 //!   `DeleteDomainRecord`（RecordId）。
@@ -17,20 +18,20 @@
 //! - 备注（REMARK）：格式受限（数字/中文/字母与 `_ -,.`，最多 50 字符），
 //!   其他字符换成 `_` 并合并连续 `_`；新增接口不接受备注，创建成功后用
 //!   返回的 RecordId 调 UpdateDomainRecordRemark。
-//! - TXT：AddDomainRecord（TTL 600）新增；DescribeSubDomainRecords 后按值
-//!   （去引号）DeleteDomainRecord。
+//! - TXT：AddDomainRecord（TTL 600）新增；清理匹配域、主机、TXT 类型、
+//!   默认线路及值（去引号）后按 RecordId 删除。
 //! - 删除（DEL）：DescribeSubDomainRecords 按类型与线路过滤后按值挑选，
 //!   DeleteDomainRecord 逐条。
 //! - 业务错误：响应体 {Code, Message}，SignatureDoesNotMatch 等认证类错误
 //!   归类 Auth，其余按 HTTP 状态或无效输入。
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use hyper::Method;
 
 use crate::{
-    Credentials, Meta, ProviderError, ProviderErrorKind, Record, RemoteRecord, UpsertAction, msg,
-    sign, simple,
+    Credentials, Meta, ProviderError, ProviderErrorKind, Record, RecordType, RemoteRecord,
+    UpsertAction, msg, sign, simple,
 };
 
 pub static META: Meta = Meta::new("alidns", "阿里云 DNS")
@@ -43,6 +44,8 @@ pub static META: Meta = Meta::new("alidns", "阿里云 DNS")
 
 /// 阿里云解析记录备注的最大字符数。
 const REMARK_MAX: usize = 50;
+const PAGE_SIZE: usize = 100;
+const MAX_PAGES: usize = 10;
 
 pub struct AliDns {
     id: String,
@@ -51,14 +54,11 @@ pub struct AliDns {
     endpoint: String,
 }
 
-/// 记录列表里的一条（含服务商线路写法）。
+/// 通过所属域、主机、类型和线路核对的服务商记录。
 struct AliRecord {
     id: String,
-    rr: String,
-    typ: String,
     value: String,
     ttl: u32,
-    line: String,
     remark: String,
 }
 
@@ -110,43 +110,113 @@ impl AliDns {
         simple::json(META.name, &reply.body)
     }
 
-    /// 解析 DescribeSubDomainRecords 的记录列表。
-    fn records_of(v: &serde_json::Value) -> Vec<AliRecord> {
-        v["DomainRecords"]["Record"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .map(|r| AliRecord {
-                        id: simple::value_str(&r["RecordId"]),
-                        rr: simple::value_str(&r["RR"]),
-                        typ: simple::value_str(&r["Type"]),
-                        value: simple::value_str(&r["Value"]),
-                        ttl: simple::value_str(&r["TTL"]).parse().unwrap_or(0),
-                        line: simple::value_str(&r["Line"]),
-                        remark: simple::value_str(&r["Remark"]),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// 未指定线路时只处理默认线路的记录（rec.Line 为空或等于 default）。
-    fn want_line(rec: &Record) -> &str {
-        if rec.line.is_empty() {
-            "default"
-        } else {
-            &rec.line
-        }
-    }
-
-    pub async fn upsert(&self, rec: &Record) -> Result<UpsertAction, ProviderError> {
-        let list_form = vec![
+    async fn list_records(&self, rec: &Record) -> Result<Vec<AliRecord>, ProviderError> {
+        let mut params = [
             ("SubDomain".to_owned(), rec.fqdn()),
             ("DomainName".to_owned(), rec.zone.clone()),
             ("Type".to_owned(), rec.typ.as_str().to_owned()),
-            ("PageSize".to_owned(), "100".to_owned()),
+            ("PageSize".to_owned(), PAGE_SIZE.to_string()),
+            ("PageNumber".to_owned(), String::new()),
         ];
-        let v = self.call("DescribeSubDomainRecords", &list_form).await?;
+        let mut matching = Vec::new();
+        let mut seen_ids = HashSet::new();
+        let mut first_total = None;
+        let line = if rec.line == "default" { "" } else { &rec.line };
+        for page in 1..=MAX_PAGES {
+            params[4].1 = page.to_string();
+            let reply = self.call("DescribeSubDomainRecords", &params).await?;
+            let parse_error = |detail| ProviderError::parse(META.name, detail);
+            let total = reply
+                .get("TotalCount")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .ok_or_else(|| parse_error("阿里云记录总数无效"))
+                })
+                .transpose()?;
+            if page == 1 {
+                first_total = total;
+            }
+            if total != first_total
+                || reply
+                    .get("PageNumber")
+                    .is_some_and(|number| number.as_u64() != Some(page as u64))
+            {
+                return Err(parse_error("阿里云记录列表分页已变化"));
+            }
+            if total.is_some_and(|count| count > (PAGE_SIZE * MAX_PAGES) as u64) {
+                return Err(parse_error("阿里云记录列表超过分页上限"));
+            }
+            let rows: &[serde_json::Value] = match &reply["DomainRecords"]["Record"] {
+                serde_json::Value::Array(rows) => rows,
+                serde_json::Value::Null if total == Some(0) => &[],
+                _ => return Err(parse_error("阿里云记录列表无效")),
+            };
+            if rows.len() > PAGE_SIZE {
+                return Err(parse_error("阿里云记录列表单页超过上限"));
+            }
+            for row in rows {
+                let id = match &row["RecordId"] {
+                    serde_json::Value::String(id) if !id.trim().is_empty() => id.clone(),
+                    serde_json::Value::Number(id) if id.is_u64() => id.to_string(),
+                    _ => return Err(parse_error("阿里云记录 ID 无效")),
+                };
+                if !seen_ids.insert(id.clone()) {
+                    return Err(parse_error("阿里云记录列表中包含重复 ID"));
+                }
+                let owner = row["RR"]
+                    .as_str()
+                    .ok_or_else(|| parse_error("阿里云记录缺少主机名"))?;
+                let typ = row["Type"]
+                    .as_str()
+                    .ok_or_else(|| parse_error("阿里云记录缺少类型"))?;
+                let zone_matches = match row.get("DomainName") {
+                    Some(zone) => zone
+                        .as_str()
+                        .ok_or_else(|| parse_error("阿里云记录所属域无效"))?
+                        .trim_end_matches('.')
+                        .eq_ignore_ascii_case(rec.zone.trim_end_matches('.')),
+                    // The request explicitly scopes older responses omitting DomainName.
+                    None => true,
+                };
+                let record_line = row
+                    .get("Line")
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .ok_or_else(|| parse_error("阿里云记录线路无效"))
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                if !zone_matches
+                    || !super::same_host(owner, rec.rr())
+                    || !typ.eq_ignore_ascii_case(rec.typ.as_str())
+                    || !crate::delete::line_match(record_line, line, "default")
+                {
+                    continue;
+                }
+                matching.push(AliRecord {
+                    id,
+                    value: simple::value_str(&row["Value"]),
+                    ttl: simple::value_str(&row["TTL"]).parse().unwrap_or(0),
+                    remark: simple::value_str(&row["Remark"]),
+                });
+            }
+            match total {
+                Some(count) if count == seen_ids.len() as u64 => return Ok(matching),
+                Some(count) if !rows.is_empty() && count > seen_ids.len() as u64 => {}
+                None if rows.len() < PAGE_SIZE => return Ok(matching),
+                _ => return Err(parse_error("阿里云记录列表不完整")),
+            }
+        }
+        Err(ProviderError::parse(
+            META.name,
+            "阿里云记录列表超过分页上限",
+        ))
+    }
+
+    pub async fn upsert(&self, rec: &Record) -> Result<UpsertAction, ProviderError> {
+        let records = self.list_records(rec).await?;
         let remark = ali_remark(&rec.remark);
         let mut params: Vec<(String, String)> = vec![
             ("RR".to_owned(), rec.rr().to_owned()),
@@ -159,11 +229,7 @@ impl AliDns {
         if !rec.line.is_empty() {
             params.push(("Line".to_owned(), rec.line.clone()));
         }
-        let want_line = Self::want_line(rec);
-        for cur in Self::records_of(&v) {
-            if cur.typ != rec.typ.as_str() || (!cur.line.is_empty() && cur.line != want_line) {
-                continue;
-            }
+        if let Some(cur) = records.first() {
             let value_same = cur.value == rec.value && (rec.ttl == 0 || cur.ttl == rec.ttl);
             let remark_same = rec.remark.is_empty() || cur.remark == remark;
             if value_same && remark_same {
@@ -217,7 +283,7 @@ impl AliDns {
             "AddDomainRecord",
             &[
                 ("DomainName".to_owned(), zone.to_owned()),
-                ("RR".to_owned(), sub.to_owned()),
+                ("RR".to_owned(), crate::record::owner_rr(sub).to_owned()),
                 ("Type".to_owned(), "TXT".to_owned()),
                 ("Value".to_owned(), value.to_owned()),
                 ("TTL".to_owned(), crate::txt::TXT_TTL.to_string()),
@@ -233,55 +299,51 @@ impl AliDns {
         sub: &str,
         value: &str,
     ) -> Result<(), ProviderError> {
-        let list_form = vec![
-            ("SubDomain".to_owned(), crate::record::owner_fqdn(zone, sub)),
-            ("DomainName".to_owned(), zone.to_owned()),
-            ("Type".to_owned(), "TXT".to_owned()),
-            ("PageSize".to_owned(), "100".to_owned()),
-        ];
-        let v = self.call("DescribeSubDomainRecords", &list_form).await?;
-        for cur in Self::records_of(&v) {
-            if crate::txt::unquote(&cur.value) == value {
-                self.call("DeleteDomainRecord", &[("RecordId".to_owned(), cur.id)])
-                    .await?;
-                return Ok(());
-            }
+        let record = Record {
+            zone: zone.to_owned(),
+            sub: sub.to_owned(),
+            typ: RecordType::TXT,
+            ..Record::default()
+        };
+        if let Some(cur) = self.list_records(&record).await?.into_iter().find(|cur| {
+            let stored = cur.value.as_str();
+            stored
+                .strip_prefix('"')
+                .and_then(|text| text.strip_suffix('"'))
+                .unwrap_or(stored)
+                == value
+        }) {
+            self.call("DeleteDomainRecord", &[("RecordId".to_owned(), cur.id)])
+                .await?;
         }
         Ok(())
     }
 
     pub async fn find_records(&self, rec: &Record) -> Result<Vec<RemoteRecord>, ProviderError> {
-        let list_form = vec![
-            ("SubDomain".to_owned(), rec.fqdn()),
-            ("DomainName".to_owned(), rec.zone.clone()),
-            ("Type".to_owned(), rec.typ.as_str().to_owned()),
-            ("PageSize".to_owned(), "100".to_owned()),
-        ];
-        let v = self.call("DescribeSubDomainRecords", &list_form).await?;
-        let want_line = Self::want_line(rec);
-        let mut out = Vec::new();
-        for cur in Self::records_of(&v) {
-            if cur.typ != rec.typ.as_str()
-                || cur.rr != rec.rr()
-                || (!cur.line.is_empty() && cur.line != want_line)
-            {
-                continue;
-            }
-            out.push(RemoteRecord {
+        Ok(self
+            .list_records(rec)
+            .await?
+            .into_iter()
+            .map(|cur| RemoteRecord {
                 id: cur.id,
                 scope: rec.zone.clone(),
                 values: vec![cur.value],
                 ttl: cur.ttl,
-            });
-        }
-        Ok(out)
+            })
+            .collect())
     }
 
     pub async fn remove_record(
         &self,
-        _rec: &Record,
+        rec: &Record,
         remote: &RemoteRecord,
     ) -> Result<(), ProviderError> {
+        if remote.scope != rec.zone || remote.id.trim().is_empty() {
+            return Err(ProviderError::invalid_input(
+                META.name,
+                "阿里云删除需要匹配所属域与记录 ID",
+            ));
+        }
         self.call(
             "DeleteDomainRecord",
             &[("RecordId".to_owned(), remote.id.clone())],

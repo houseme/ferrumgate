@@ -14,7 +14,7 @@ pub(crate) async fn send(
     message: &Message,
     effective: &Effective,
     cancel: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<(), crate::channels::DeliveryError> {
     let server = if config.server.is_empty() {
         limits::NTFY_SERVER_DEFAULT
     } else {

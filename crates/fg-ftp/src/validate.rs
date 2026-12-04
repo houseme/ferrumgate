@@ -3,7 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     path::Path,
 };
 
@@ -43,14 +43,7 @@ pub(crate) fn validate_managed_settings(
             !settings.tls_mode.requires_tls() || has_certificate_source,
             "FTPS requires the live gateway certificate provider"
         );
-        let listen = settings
-            .managed_listen_ip()
-            .filter(IpAddr::is_loopback)
-            .ok_or_else(|| anyhow::anyhow!("FTP control listener must bind to loopback"))?;
-        ensure!(
-            settings.public_host.is_none_or(|address| address == listen),
-            "FTP publicHost must match its loopback listener"
-        );
+        validate_managed_listener(settings)?;
         ensure!(
             !settings.shared_users || !users.is_broken(),
             "invalid shared users configuration for FTP"
@@ -83,6 +76,61 @@ pub(crate) fn validate_managed_settings(
                     .iter()
                     .any(|user| user.password == limits::SECRET_MASK)),
         "FTP configuration contains a masked password instead of a stored credential"
+    );
+    Ok(())
+}
+
+fn concrete_ipv4(address: IpAddr) -> bool {
+    matches!(address, IpAddr::V4(ip) if !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast())
+}
+
+/// Returns whether the literal can be used as a directory-mode FTP listener address.
+pub fn is_managed_listen_address(address: IpAddr) -> bool {
+    address.is_loopback() || concrete_ipv4(address)
+}
+
+/// Validates topology for a managed listener, including a staged, disabled listener.
+///
+/// # Errors
+/// Rejects unsupported addresses and non-loopback listeners without mandatory TLS
+/// or a dedicated bounded passive range.
+pub fn validate_managed_listener(settings: &Settings) -> anyhow::Result<()> {
+    let listen = settings.listen_ip.unwrap_or(Ipv4Addr::LOCALHOST.into());
+    ensure!(
+        is_managed_listen_address(listen),
+        "FTP listenIp must be loopback or a concrete IPv4 address"
+    );
+
+    if listen.is_loopback() {
+        ensure!(
+            settings.public_host.is_none_or(|address| address == listen),
+            "FTP publicHost must match its loopback listener"
+        );
+        return Ok(());
+    }
+
+    ensure!(
+        settings.tls_mode.requires_tls(),
+        "non-loopback FTP listeners require mandatory FTPS"
+    );
+    ensure!(
+        settings
+            .public_host
+            .is_none_or(|address| { concrete_ipv4(address) && !address.is_loopback() }),
+        "non-loopback FTP publicHost must be a concrete non-loopback IPv4 address"
+    );
+    let (start, end) = settings
+        .passive_range()
+        .ok_or_else(|| anyhow::anyhow!("non-loopback FTPS requires a fixed passive port range"))?;
+    let port_count = u32::from(end) - u32::from(start) + 1;
+    ensure!(
+        port_count <= limits::MAX_MANAGED_PASSIVE_PORTS,
+        "non-loopback FTPS passive range must contain at most {} ports",
+        limits::MAX_MANAGED_PASSIVE_PORTS
+    );
+    ensure!(
+        !(start..=end).contains(&settings.port),
+        "FTP control port must be outside the passive port range"
     );
     Ok(())
 }
@@ -364,6 +412,61 @@ pub fn validate_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_non_loopback_requires_mandatory_ftps_and_bounded_ipv4_passive_topology() {
+        let config = |raw| serde_json::from_str::<Settings>(raw).expect("fixture settings");
+        let managed = config(
+            r#"{"listenIp":"192.0.2.10","publicHost":"198.51.100.10","tlsMode":1,
+                 "passiveStart":50000,"passiveEnd":50511}"#,
+        );
+        assert!(validate_managed_listener(&managed).is_ok());
+        for rejected in [
+            Settings {
+                tls_mode: TlsMode::Optional,
+                ..managed.clone()
+            },
+            Settings {
+                listen_ip: Some(Ipv4Addr::UNSPECIFIED.into()),
+                ..managed.clone()
+            },
+            Settings {
+                passive_start: 0,
+                passive_end: 0,
+                ..managed.clone()
+            },
+            Settings {
+                passive_end: 50512,
+                ..managed.clone()
+            },
+            Settings {
+                port: 50000,
+                ..managed.clone()
+            },
+            Settings {
+                public_host: Some(Ipv4Addr::LOCALHOST.into()),
+                ..managed.clone()
+            },
+            Settings {
+                public_host: Some(Ipv4Addr::BROADCAST.into()),
+                ..managed.clone()
+            },
+            Settings {
+                public_host: Some("2001:db8::1".parse().unwrap()),
+                ..managed.clone()
+            },
+        ] {
+            assert!(
+                validate_managed_listener(&rejected).is_err(),
+                "{rejected:?}"
+            );
+        }
+        assert!(validate_managed_listener(&Settings::default()).is_ok());
+        assert!(
+            validate_managed_listener(&config(r#"{"listenIp":"::1","publicHost":"::1"}"#)).is_ok()
+        );
+        assert!(validate_managed_listener(&config(r#"{"publicHost":"192.0.2.10"}"#)).is_err());
+    }
 
     #[test]
     fn validate_passive_range() {

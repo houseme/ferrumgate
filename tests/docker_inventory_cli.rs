@@ -23,9 +23,10 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader, Lines},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     net::{TcpStream, UnixListener},
     process::{Child, ChildStderr, Command},
+    sync::Notify,
     time::timeout,
 };
 
@@ -236,6 +237,191 @@ async fn launch_docker(
     })
     .await??;
     Ok((child, lines, address))
+}
+
+#[tokio::test]
+async fn compose_stats_require_a_stable_replica_and_cancel_on_disconnect() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let socket = directory.path().join("engine.sock");
+    let listener = UnixListener::bind(&socket)?;
+    let mode = Arc::new(AtomicUsize::new(0));
+    let inspections = Arc::new(AtomicUsize::new(0));
+    let samples = Arc::new(AtomicUsize::new(0));
+    let pending_sample = Arc::new(Notify::new());
+    let engine = tokio::spawn({
+        let (mode, inspections, samples, pending_sample) = (
+            mode.clone(),
+            inspections.clone(),
+            samples.clone(),
+            pending_sample.clone(),
+        );
+        async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (mode, inspections, samples, pending_sample) = (
+                    mode.clone(),
+                    inspections.clone(),
+                    samples.clone(),
+                    pending_sample.clone(),
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service_fn(move |req| {
+                        let mode = mode.load(Ordering::Relaxed);
+                        let inspections = inspections.clone();
+                        let samples = samples.clone();
+                        let pending_sample = pending_sample.clone();
+                        async move {
+                            assert_eq!(req.method(), Method::GET);
+                            let body = if req.uri().path() == format!("/containers/{CONTAINER_ID}/json") {
+                                assert!(req.uri().query().is_none());
+                                let index = inspections.fetch_add(1, Ordering::Relaxed);
+                                json!({
+                                    "Id": CONTAINER_ID,
+                                    "State": {"Status": "running", "Running": true,
+                                        "StartedAt": if mode == 1 && index > 0 { NEXT_START } else { PREVIOUS_START }},
+                                    "RestartCount": 10,
+                                    "Config": {"Env": ["engine-private-env"], "Labels": {
+                                        "com.docker.compose.project": "alpha", "com.docker.compose.service": "web",
+                                        "secret": "engine-private-label"
+                                    }},
+                                })
+                            } else {
+                                assert_eq!(req.uri().path(), format!("/containers/{CONTAINER_ID}/stats"));
+                                assert_eq!(req.uri().query(), Some("stream=false"));
+                                samples.fetch_add(1, Ordering::Relaxed);
+                                if mode == 2 {
+                                    pending_sample.notify_one();
+                                    std::future::pending::<()>().await;
+                                }
+                                stats_fixture()
+                            };
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body.to_string()))))
+                        }
+                    }))
+                    .await;
+            }
+        }
+    });
+
+    let config = directory.path().join("config");
+    let store = ConfigStore::open(&config)?;
+    AccountManager::open(store.clone(), Some("Docker-admin-fixture$123"))?;
+    store.save(
+        "docker",
+        &json!({"host": format!("unix://{}", socket.display())}),
+    )?;
+    let tokens = TokenManager::open(store, ["docker".into(), "status".into()], Instant::now())?;
+    let token = |name: &str, scope: &str| -> Result<String> {
+        Ok(tokens
+            .create(
+                TokenInput {
+                    name: name.to_owned(),
+                    scopes: vec![scope.to_owned()],
+                    disabled: false,
+                    expires_at: None,
+                    group: None,
+                },
+                OffsetDateTime::now_utc(),
+            )?
+            .1)
+    };
+    let reader = token("compose-reader", "docker:read")?;
+    let unrelated = token("status-reader", "status:read")?;
+    drop(tokens);
+    let (mut child, _logs, address) = launch_docker(&config).await?;
+    let series_path = |project: &str, service: &str, id: &str| {
+        format!("/api/docker/compose/projects/{project}/services/{service}/containers/{id}/stats")
+    };
+    let path = series_path("alpha", "web", CONTAINER_ID);
+    for (token, status) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(unrelated.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(call(address, Method::GET, &path, token).await?.0, status);
+    }
+    assert_eq!(
+        call(
+            address,
+            Method::GET,
+            &series_path("alpha", "web", &CONTAINER_ID[..12]),
+            Some(&reader)
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(inspections.load(Ordering::Relaxed), 0);
+    for (project, service) in [("wrong", "web"), ("alpha", "wrong")] {
+        assert_eq!(
+            call(
+                address,
+                Method::GET,
+                &series_path(project, service, CONTAINER_ID),
+                Some(&reader)
+            )
+            .await?
+            .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(samples.load(Ordering::Relaxed), 0);
+    inspections.store(0, Ordering::Relaxed);
+    let (status, body) = call(address, Method::GET, &path, Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!String::from_utf8_lossy(&body).contains("private"));
+    assert!(!String::from_utf8_lossy(&body).contains("secret"));
+    let series: Value = serde_json::from_slice(&body)?;
+    assert_eq!(series["containerId"], CONTAINER_ID);
+    let readings = series["samples"].as_array().context("samples")?;
+    assert_eq!(readings.len(), 3);
+    assert_eq!(readings[0]["usage"]["memUsage"], 100);
+    assert_eq!(readings[2]["usage"]["cpuPercent"], 40.0);
+    for pair in readings.windows(2) {
+        assert!(
+            pair[1]["elapsedMs"].as_u64().unwrap() - pair[0]["elapsedMs"].as_u64().unwrap() >= 1000
+        );
+    }
+    assert_eq!(inspections.load(Ordering::Relaxed), 2);
+    assert_eq!(samples.load(Ordering::Relaxed), 3);
+
+    inspections.store(0, Ordering::Relaxed);
+    mode.store(1, Ordering::Relaxed);
+    assert_eq!(
+        call(address, Method::GET, &path, Some(&reader)).await?.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(inspections.load(Ordering::Relaxed), 2);
+    assert_eq!(samples.load(Ordering::Relaxed), 6);
+
+    mode.store(2, Ordering::Relaxed);
+    let mut client = TcpStream::connect(address).await?;
+    client
+        .write_all(
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {reader}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await?;
+    timeout(DEADLINE, pending_sample.notified()).await?;
+    drop(client);
+    mode.store(0, Ordering::Relaxed);
+    // The mock accepts each Engine connection serially. A new inspection
+    // cannot arrive unless the disconnected caller released the pending socket.
+    assert_eq!(
+        call(
+            address,
+            Method::GET,
+            &series_path("wrong", "web", CONTAINER_ID),
+            Some(&reader)
+        )
+        .await?
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(samples.load(Ordering::Relaxed), 7);
+    child.kill().await?;
+    engine.abort();
+    Ok(())
 }
 
 #[tokio::test]

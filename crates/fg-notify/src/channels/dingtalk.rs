@@ -38,7 +38,7 @@ pub(crate) async fn send(
     message: &Message,
     effective: &Effective,
     cancel: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<(), crate::channels::DeliveryError> {
     let mut url = format!("{ENDPOINT}?access_token={}", config.access_token);
     if !config.secret.is_empty() {
         let timestamp = std::time::SystemTime::now()
@@ -66,7 +66,7 @@ pub(crate) async fn send(
     .await?;
     require_2xx(status)?;
     if json_number(&text, "errcode") != Some(0) {
-        return Err("钉钉返回业务失败".to_owned());
+        return Err("钉钉返回业务失败".to_owned().into());
     }
     Ok(())
 }

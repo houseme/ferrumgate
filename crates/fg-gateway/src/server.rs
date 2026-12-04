@@ -9,7 +9,7 @@ use fg_core::{
 };
 use fg_net::banlist::BanTable;
 use tokio::{
-    net::{TcpListener, TcpSocket},
+    net::{TcpListener, TcpSocket, UdpSocket},
     sync::{Semaphore, oneshot, watch},
     task::JoinSet,
     time::timeout,
@@ -26,6 +26,7 @@ use crate::{
     proxy::Proxy,
     source_policy::SourcePolicy,
     tls::ServerTls,
+    udp_forward::UdpForward,
     web::Web,
 };
 
@@ -72,6 +73,12 @@ pub(crate) struct WebGeneration {
     pub plain_http: crate::web::model::PlainHttpMode,
     pub client_write_idle: Option<std::time::Duration>,
     pub extra_https_port: Option<u16>,
+}
+
+struct PreparedReload {
+    generation: Generation,
+    web: Vec<(usize, TcpListener, Option<TcpListener>)>,
+    udp_append: Option<(UdpForward, UdpSocket)>,
 }
 
 impl Generation {
@@ -571,6 +578,7 @@ async fn serve_gateway(
     let udp_rules = config.udp_forward.clone();
     #[cfg(unix)]
     let disabled_modules = config.disabled_modules.clone();
+    let portforward_enabled = enabled.contains(L4::ID);
 
     let mut guard = guard;
     guard.web_bans = guard
@@ -581,24 +589,23 @@ async fn serve_gateway(
     let (publications, generations) = watch::channel(state.load_full());
     let portforward_bans = guard.portforward_bans.take().filter(|_| directory_config);
     let portforward_bans_active = portforward_bans.is_some()
-        && enabled.contains(L4::ID)
+        && portforward_enabled
         && (!tcp_rules.is_empty() || !udp_rules.is_empty());
-    let portforward_udp_budget = if directory_config && enabled.contains(L4::ID) && ready.is_some()
-    {
+    let portforward_udp_budget = if directory_config && portforward_enabled && ready.is_some() {
         udp_rules
             .first()
             .and_then(|rule| rule.shared_sessions.clone())
     } else {
         None
     };
-    let mut l4 = if enabled.contains(L4::ID) {
+    let mut l4 = if portforward_enabled {
         Some(
             L4::prepare(
                 &tcp_rules,
                 &udp_rules,
                 settings.metrics_listen,
                 state.clone(),
-                portforward_bans,
+                portforward_bans.clone(),
                 guarded_portforward,
             )
             .await
@@ -797,7 +804,7 @@ async fn serve_gateway(
         })
         .collect();
     if let Some(l4) = l4 {
-        start(l4, drain_rx, &mut modules);
+        start(l4, drain_rx.clone(), &mut modules);
     }
     if let Some(ready) = ready {
         let directory_certificates = (directory_config && enabled.contains(Certificates::ID))
@@ -817,6 +824,10 @@ async fn serve_gateway(
         });
     }
 
+    #[cfg(unix)]
+    let mut udp_rules = udp_rules;
+    #[cfg(unix)]
+    let startup_udp_count = udp_rules.len();
     // A second topology change can wait for the previous retirement wave.
     // At most one generation of retired workers shares the live budget.
     let mut retired = Vec::<watch::Sender<bool>>::new();
@@ -884,7 +895,6 @@ async fn serve_gateway(
                                 .iter()
                                 .zip(&tcp_rules)
                                 .all(|(next, current)| next.same_startup(current, directory_config))
-                            && next.udp_forward.len() == udp_rules.len()
                             && next
                                 .udp_forward
                                 .iter()
@@ -893,6 +903,30 @@ async fn serve_gateway(
                             && next.acme == acme_config,
                         "server, forwarding, ACME, and module settings require restart"
                     );
+                    let udp_append = match next.udp_forward.len().checked_sub(udp_rules.len()) {
+                        Some(0) => None,
+                        Some(1)
+                            if directory_config
+                                && portforward_enabled
+                                && udp_rules.len() == startup_udp_count =>
+                        {
+                            let mut rule = next.udp_forward[udp_rules.len()].clone();
+                            anyhow::ensure!(
+                                rule.listen.ip().is_loopback() && rule.listen.port() != 0,
+                                "adding a non-loopback or dynamic UDP listener requires restart"
+                            );
+                            let budget = udp_rules
+                                .first()
+                                .and_then(|rule| rule.shared_sessions.clone())
+                                .context("adding the first UDP listener requires restart")?;
+                            rule.shared_sessions = Some(budget);
+                            let socket = UdpSocket::bind(rule.listen).await.with_context(|| {
+                                format!("bind candidate UDP listener {}", rule.listen)
+                            })?;
+                            Some((rule, socket))
+                        }
+                        _ => anyhow::bail!("changing the UDP listener topology requires restart"),
+                    };
                     let mut next = Generation::new(next, &guard);
                     let new_slots = next.retain_web_slots(&previous);
                     let mut bindings = Vec::with_capacity(new_slots.len());
@@ -916,18 +950,25 @@ async fn serve_gateway(
                         };
                         bindings.push((slot, listener, extra));
                     }
-                    Ok::<_, anyhow::Error>((next, bindings))
+                    Ok::<_, anyhow::Error>(PreparedReload {
+                        generation: next,
+                        web: bindings,
+                        udp_append,
+                    })
                 };
                 match candidate.await {
                     Ok(next) => return next,
                     Err(error) => tracing::warn!(%error, "configuration reload rejected"),
                 }
             }
-            std::future::pending::<(Generation, Vec<(usize, TcpListener, Option<TcpListener>)>)>()
-                .await
+            std::future::pending::<PreparedReload>().await
         };
 
-        let (next, bindings) = {
+        let PreparedReload {
+            generation,
+            web: bindings,
+            udp_append,
+        } = {
             tokio::pin!(reload);
             loop {
                 tokio::select! {
@@ -942,7 +983,7 @@ async fn serve_gateway(
                 }
             }
         };
-        let next = Arc::new(next);
+        let next = Arc::new(generation);
         next.certs.refresh_acme();
         state.store(next.clone());
         next.certs.refresh_acme();
@@ -962,6 +1003,21 @@ async fn serve_gateway(
             let index = next.web_slots[slot].expect("new slot has a listener");
             web_workers[slot] =
                 start_web(slot, next.web[index].lease, listener, extra, &mut modules);
+        }
+        if let Some((rule, socket)) = udp_append {
+            let index = next.udp_targets.len() - 1;
+            #[cfg(unix)]
+            udp_rules.push(rule.clone());
+            tracing::info!(listen = %rule.listen, "UDP forward ready");
+            modules.spawn(crate::l4::serve_udp(
+                rule,
+                socket,
+                drain_rx.clone(),
+                None,
+                state.clone(),
+                portforward_bans.clone(),
+                index,
+            ));
         }
         tracing::info!("configuration reloaded");
     };

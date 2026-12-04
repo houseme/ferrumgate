@@ -245,6 +245,7 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
     use sha2::{Digest as _, Sha256};
 
     const STATUS: &str = "/api/cloudflared/status";
+    const RESTART: &str = "/api/cloudflared/restart";
     const TUNNEL_TOKEN: &str = "eyJhIjoiZml4dHVyZS1hY2NvdW50IiwidCI6IjAxMjM0NTY3LTg5YWItY2RlZi0wMTIzLTQ1Njc4OWFiY2RlZiIsInMiOiJabUZyWlMxelpXTnlaWFF0Wm05eUxYUmxjM1J6TFc5dWJIaz0ifQ==";
 
     let directory = tempfile::tempdir()?;
@@ -316,6 +317,15 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
     assert!(blocked["connector"]["pid"].is_null());
     assert_eq!(blocked["connector"]["programPinConfigured"], true);
     assert_eq!(blocked["connector"]["runningProgramVerified"], false);
+    let (code, _) = request_with_credentials(
+        admin,
+        Method::POST,
+        RESTART,
+        Some((header::COOKIE, cookie.clone())),
+        Some(json!({"expectedPid": 1, "expectedSince": "2026-01-01T00:00:00Z"})),
+    )
+    .await?;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
     let private_dir = pinned_paths(store.dir())?;
     let [private_dir] = private_dir.as_slice() else {
         anyhow::bail!("expected only one private cloudflared program directory");
@@ -428,7 +438,7 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
     )
     .await?;
     assert_eq!(code, StatusCode::OK, "{body}");
-    let (pid, record) = timeout(DEADLINE, async {
+    let (mut pid, since, record) = timeout(DEADLINE, async {
         loop {
             let (_, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
             assert!(!status.to_string().contains(TUNNEL_TOKEN));
@@ -465,7 +475,11 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
                     assert_eq!(status["connector"]["runningProgramVerified"], true);
                     let observation: Value =
                         serde_json::from_slice(&std::fs::read(record.path())?)?;
-                    return Ok::<_, anyhow::Error>((pid, observation));
+                    let since = status["connector"]["since"]
+                        .as_str()
+                        .context("connector start time")?
+                        .to_owned();
+                    return Ok::<_, anyhow::Error>((pid, since, observation));
                 }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -494,7 +508,7 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
         assert_eq!(view["savedManageTunnel"], true);
         assert_eq!(view["loadedManageTunnel"], true);
         let (code, headers, state) =
-            set_activation(admin, Some((header::COOKIE, cookie)), &view, false).await?;
+            set_activation(admin, Some((header::COOKIE, cookie.clone())), &view, false).await?;
         assert_eq!(code, StatusCode::OK, "{state}");
         assert_eq!(headers["x-ferrumgate-activation"], "restart");
         assert_eq!(
@@ -503,6 +517,61 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
         );
         let (_, current) = request(admin, Method::GET, STATUS, Some(&read)).await?;
         assert_eq!(current["connector"]["pid"], pid);
+
+        let observed = json!({"expectedPid": pid, "expectedSince": since});
+        let restart = |credentials, observation| {
+            request_with_credentials(admin, Method::POST, RESTART, credentials, Some(observation))
+        };
+        for (credentials, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (
+                Some((header::AUTHORIZATION, format!("Bearer {write}"))),
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            assert_eq!(restart(credentials, observed.clone()).await?.0, expected);
+        }
+        let session = || Some((header::COOKIE, cookie.clone()));
+        assert_eq!(
+            restart(
+                session(),
+                json!({"expectedPid": pid, "expectedSince": "2026-01-01T00:00:00Z"}),
+            )
+            .await?
+            .0,
+            StatusCode::CONFLICT
+        );
+        let (_, current) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+        assert_eq!(current["connector"]["pid"], pid);
+        let loaded_record =
+            std::path::Path::new(record["args"][2].as_str().context("config path")?)
+                .with_extension("fixture.json");
+        std::fs::remove_file(&loaded_record)?;
+        let saved = store.load_raw("cloudflared")?;
+
+        let (code, receipt) = restart(session(), observed.clone()).await?;
+        assert_eq!(code, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt, json!({"ok": true}));
+        assert_eq!(restart(session(), observed).await?.0, StatusCode::CONFLICT);
+        let restarted = timeout(DEADLINE, async {
+            loop {
+                let (_, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+                if status["connector"]["edgeRegistered"] == true
+                    && let Some(new_pid) = status["connector"]["pid"].as_u64()
+                {
+                    assert_eq!(status["connector"]["runningProgramVerified"], true);
+                    assert_ne!(status["connector"]["since"], since);
+                    return Ok::<_, anyhow::Error>(new_pid);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+        assert_ne!(restarted, pid);
+        pid = restarted;
+        let replacement: Value = serde_json::from_slice(&std::fs::read(loaded_record)?)?;
+        assert_eq!(replacement, record);
+        assert_eq!(store.load_raw("cloudflared")?, saved);
     }
 
     assert!(

@@ -15,6 +15,7 @@ use fg_auth::{
 };
 use fg_backup::{ArchiveEntry, KdfParams, encrypt_with_params, pack_entries};
 use fg_config::ConfigStore;
+use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 const ACCOUNT_PASSWORD: &str = "Recovered!Account$2026";
@@ -39,6 +40,16 @@ fn restore(archive: &Path, target: &Path) -> Command {
         .arg(archive)
         .arg("--dir")
         .arg(target);
+    command
+}
+
+fn inspect(archive: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fgate"));
+    command
+        .arg("restore-backup")
+        .arg("--archive")
+        .arg(archive)
+        .arg("--inspect");
     command
 }
 
@@ -119,6 +130,14 @@ fn encrypted_restore_publishes_private_configuration_and_rotates_sessions() -> R
     fs::write(&password, "wrong-password\n")?;
     fs::set_permissions(&password, fs::Permissions::from_mode(0o600))?;
     let target = root.path().join("recovered");
+    expect_failure(inspect(&file).output()?, "requires --password-file")?;
+    expect_failure(
+        inspect(&file)
+            .arg("--password-file")
+            .arg(&password)
+            .output()?,
+        "wrong password or corrupted data",
+    )?;
     expect_failure(
         restore(&file, &target)
             .arg("--restore-credentials")
@@ -129,10 +148,57 @@ fn encrypted_restore_publishes_private_configuration_and_rotates_sessions() -> R
     )?;
     assert!(!target.exists());
     fs::write(&password, format!("{ZIP_PASSWORD}\r\n"))?;
+    let original_children = root.path().read_dir()?.count();
+    let inspected = inspect(&file)
+        .arg("--password-file")
+        .arg(&password)
+        .output()?;
+    assert!(
+        inspected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inspected.stderr)
+    );
+    let digest = fg_backup::archive::sha256_hex(&encrypted);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&inspected.stdout)?,
+        json!({
+            "archiveSha256": digest,
+            "encrypted": true,
+            "files": [
+                {"name": "account.json", "size": saved_account.len()},
+                {"name": "backup.json", "size": backup.len()},
+                {"name": "tokens.json", "size": tokens_json.len()},
+                {"name": "webservice.json", "size": web.len()},
+            ],
+        })
+    );
+    assert_eq!(root.path().read_dir()?.count(), original_children);
+    assert!(!target.exists());
+
+    let mut replaced = encrypted.clone();
+    *replaced
+        .last_mut()
+        .context("encrypted archive is nonempty")? ^= 1;
+    fs::write(&file, replaced)?;
+    expect_failure(
+        restore(&file, &target)
+            .arg("--restore-credentials")
+            .arg("--password-file")
+            .arg(&password)
+            .arg("--expected-sha256")
+            .arg(&digest)
+            .output()?,
+        "SHA-256 does not match",
+    )?;
+    assert!(!target.exists());
+    assert_no_stage(root.path())?;
+    fs::write(&file, &encrypted)?;
     let result = restore(&file, &target)
         .arg("--restore-credentials")
         .arg("--password-file")
         .arg(&password)
+        .arg("--expected-sha256")
+        .arg(digest.to_ascii_uppercase())
         .output()?;
     assert!(
         result.status.success(),
@@ -249,4 +315,43 @@ fn restore_rejects_unsafe_destinations_and_invalid_configuration() -> Result<()>
     assert_eq!(fs::read(target.join("account.json"))?, previous);
     assert_eq!(fs::read(&path)?, zip);
     assert_no_stage(root.path())
+}
+
+#[test]
+fn inspection_of_plain_archive_reports_metadata_and_requires_valid_json() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let path = workspace.path().join("backup.zip");
+    let settings = br#"{"keepCount":4}"#;
+    let zip = archive(&[entry("backup.json", settings)])?;
+    fs::write(&path, &zip)?;
+    let result = inspect(&path).output()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stdout)?,
+        json!({
+            "archiveSha256": fg_backup::archive::sha256_hex(&zip),
+            "encrypted": false,
+            "files": [{"name": "backup.json", "size": settings.len()}],
+        })
+    );
+    for argument in ["--dir", "--restore-credentials", "--expected-sha256"] {
+        let mut command = inspect(&path);
+        command.arg(argument);
+        if argument == "--dir" {
+            command.arg(workspace.path().join("unused"));
+        } else if argument == "--expected-sha256" {
+            command.arg(fg_backup::archive::sha256_hex(&zip));
+        }
+        expect_failure(command.output()?, "cannot be used with")?;
+    }
+    fs::write(&path, archive(&[entry("backup.json", b"invalid")])?)?;
+    let result = inspect(&path).output()?;
+    assert!(result.stdout.is_empty());
+    expect_failure(result, "is not valid JSON")?;
+    assert_eq!(workspace.path().read_dir()?.count(), 1);
+    Ok(())
 }

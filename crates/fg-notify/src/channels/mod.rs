@@ -1,7 +1,7 @@
 //! The 14 notification channel senders (WP-68 §3.3). Each module owns one
 //! channel kind's request construction; `send` dispatches on the channel
-//! kind. Transport errors are plain strings with any proxy password
-//! already redacted; the business-code checks required by the upstream
+//! kind. Transport errors carry a redacted message and any accepted
+//! retry deadline. The business-code checks required by the upstream
 //! (WeCom, DingTalk, Feishu, Bark — plus Telegram's `ok` field) live in
 //! their modules.
 //!
@@ -39,14 +39,37 @@ pub mod telegram;
 pub mod webhook;
 pub mod wecom;
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, SystemTime},
+};
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC};
+use reqwest::{
+    StatusCode,
+    header::{HeaderMap, RETRY_AFTER},
+};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::model::{Channel, ChannelKind, limits};
 use crate::proxy::Effective;
+
+/// The diagnostic is safe for history and logs. The deadline is scheduler data.
+#[derive(Debug)]
+pub(crate) struct DeliveryError {
+    pub(crate) message: String,
+    pub(crate) provider_not_before: Option<SystemTime>,
+}
+
+impl From<String> for DeliveryError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            provider_not_before: None,
+        }
+    }
+}
 
 /// URL encoding of variable values: everything but unreserved characters.
 const URL_VALUE_ENCODE: &AsciiSet = &NON_ALPHANUMERIC
@@ -205,7 +228,7 @@ pub(crate) async fn http_request(
     effective: &Effective,
     cancel: &CancellationToken,
     insecure: bool,
-) -> Result<(u16, String), String> {
+) -> Result<(u16, String), DeliveryError> {
     let client = crate::proxy::client(effective, limits::SEND_TIMEOUT, insecure)?;
     let method = method
         .parse::<reqwest::Method>()
@@ -224,21 +247,54 @@ pub(crate) async fn http_request(
     }
     let send = async {
         let mut response = request.send().await.map_err(http_transport_error)?;
-        let status = response.status().as_u16();
+        let status = response.status();
+        if let Some(deadline) = retry_deadline(status, response.headers(), SystemTime::now()) {
+            // Even a slow or oversized error body cannot hide a provider deadline.
+            return Err(DeliveryError {
+                message: format!("HTTP 返回 {}", status.as_u16()),
+                provider_not_before: Some(deadline),
+            });
+        }
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(http_transport_error)? {
             if chunk.len() > limits::HTTP_RESPONSE_MAX_BYTES - body.len() {
-                return Err("HTTP 响应体过大".to_owned());
+                return Err("HTTP 响应体过大".to_owned().into());
             }
             body.extend_from_slice(&chunk);
         }
-        Ok((status, String::from_utf8_lossy(&body).into_owned()))
+        Ok((status.as_u16(), String::from_utf8_lossy(&body).into_owned()))
     };
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => Err("投递在模块关闭时被终止".to_owned()),
+        _ = cancel.cancelled() => Err("投递在模块关闭时被终止".to_owned().into()),
         response = send => response,
     }
+}
+
+fn retry_deadline(status: StatusCode, headers: &HeaderMap, now: SystemTime) -> Option<SystemTime> {
+    if !matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        return None;
+    }
+    let mut values = headers.get_all(RETRY_AFTER).iter();
+    let value = values.next()?.to_str().ok()?.trim();
+    if values.next().is_some() || value.is_empty() || value.len() > 128 {
+        return None;
+    }
+    let delay = if value.bytes().all(|byte| byte.is_ascii_digit()) {
+        Duration::from_secs(value.parse().unwrap_or(u64::MAX))
+    } else {
+        httpdate::parse_http_date(value)
+            .ok()?
+            .duration_since(now)
+            .ok()?
+    };
+    if delay.is_zero() {
+        return None;
+    }
+    now.checked_add(delay.min(limits::PENDING_BACKOFF_MAX))
 }
 
 fn http_transport_error(error: reqwest::Error) -> String {
@@ -283,6 +339,17 @@ pub async fn send(
     effective: &Effective,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
+    send_with_retry_deadline(channel, message, effective, cancel)
+        .await
+        .map_err(|error| error.message)
+}
+
+pub(crate) async fn send_with_retry_deadline(
+    channel: &Channel,
+    message: &Message,
+    effective: &Effective,
+    cancel: &CancellationToken,
+) -> Result<(), DeliveryError> {
     match channel.kind {
         ChannelKind::Webhook => webhook::send(&channel.config, message, effective, cancel).await,
         ChannelKind::Telegram => telegram::send(&channel.config, message, effective, cancel).await,
@@ -299,7 +366,9 @@ pub async fn send(
         ChannelKind::WeCom => wecom::send(&channel.config, message, effective, cancel).await,
         ChannelKind::DingTalk => dingtalk::send(&channel.config, message, effective, cancel).await,
         ChannelKind::Feishu => feishu::send(&channel.config, message, effective, cancel).await,
-        ChannelKind::Email => email::send(&channel.config, message, effective, cancel).await,
+        ChannelKind::Email => email::send(&channel.config, message, effective, cancel)
+            .await
+            .map_err(Into::into),
     }
 }
 
@@ -321,6 +390,41 @@ pub(crate) fn default_webhook_body(message: &Message) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_accepts_bounded_seconds_and_http_dates_on_supported_errors() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let date = httpdate::fmt_http_date(now + Duration::from_secs(20));
+        let mut headers = HeaderMap::new();
+        for (value, expected) in [
+            ("45", Some(45)),
+            (date.as_str(), Some(20)),
+            ("9999999999999999999999", Some(900)),
+            ("0", None),
+            ("+10", None),
+            ("1, 2", None),
+            ("Sun, 06 Nov 1994 08:49:37 GMT", None),
+        ] {
+            headers.insert(RETRY_AFTER, value.parse().expect("header literal"));
+            for status in [
+                StatusCode::TOO_MANY_REQUESTS,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ] {
+                assert_eq!(
+                    retry_deadline(status, &headers, now),
+                    expected.map(|seconds| now + Duration::from_secs(seconds)),
+                    "{status}: {value}"
+                );
+            }
+            assert_eq!(retry_deadline(StatusCode::OK, &headers, now), None);
+        }
+        headers.insert(RETRY_AFTER, "5".parse().expect("first header"));
+        headers.append(RETRY_AFTER, "10".parse().expect("second header"));
+        assert_eq!(
+            retry_deadline(StatusCode::TOO_MANY_REQUESTS, &headers, now),
+            None
+        );
+    }
 
     #[test]
     fn render_substitutes_and_keeps_unresolved_literal() {

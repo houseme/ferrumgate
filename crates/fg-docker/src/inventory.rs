@@ -16,7 +16,7 @@ use serde_json::Value;
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use tokio::{
     sync::{Mutex, OwnedMutexGuard, Semaphore},
-    time::timeout,
+    time::{Instant, sleep, timeout},
 };
 
 use crate::{
@@ -34,6 +34,9 @@ use crate::{
 
 const MAX_ACTIVE_REQUESTS: usize = 4;
 const READ_DEADLINE: Duration = Duration::from_secs(3);
+const COMPOSE_STATS_DEADLINE: Duration = Duration::from_secs(12);
+const COMPOSE_STATS_INTERVAL: Duration = Duration::from_secs(1);
+const COMPOSE_STATS_SAMPLES: usize = 3;
 const STOP_GRACE_SECS: u64 = 5;
 const STOP_DEADLINE: Duration = Duration::from_secs(7);
 const MAX_RESTART_BODY_BYTES: u64 = 256;
@@ -161,6 +164,47 @@ struct ComposeLabels {
     project: Option<String>,
     #[serde(rename = "com.docker.compose.service")]
     service: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ComposeReplicaInspection {
+    id: String,
+    state: InspectionState,
+    restart_count: u64,
+    config: Option<ComposeReplicaConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ComposeReplicaConfig {
+    labels: Option<ComposeLabels>,
+}
+
+#[derive(PartialEq, Eq)]
+enum ComposeReplica {
+    Missing,
+    Inactive,
+    Running {
+        started_at: String,
+        restart_count: u64,
+    },
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct ComposeStatsSeries {
+    container_id: String,
+    #[schemars(length(min = COMPOSE_STATS_SAMPLES, max = COMPOSE_STATS_SAMPLES))]
+    samples: Vec<ComposeStatsSample>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct ComposeStatsSample {
+    /// Time since sampling began, measured on the gateway's monotonic clock.
+    elapsed_ms: u64,
+    usage: ContainerStats,
 }
 
 #[derive(Deserialize)]
@@ -512,6 +556,7 @@ impl Inventory {
         let processes = self.clone();
         let compose = self.clone();
         let compose_services = self.clone();
+        let compose_stats = self.clone();
         let images = self.clone();
         let image = self.clone();
         let image_history = self.clone();
@@ -565,6 +610,22 @@ impl Inventory {
                 "Read bounded service and container states for one local Compose project",
                 move |Path(name): Path<String>| async move {
                     compose_services.compose_services(&name).await.map(Json)
+                },
+            )
+            .modeled_route(
+                Method::GET,
+                "/api/docker/compose/projects/{name}/services/{service}/containers/{id}/stats",
+                "Sample a running Compose replica three times within 12 seconds",
+                RouteModels::default()
+                    .response::<ComposeStatsSeries>()
+                    .error_response(StatusCode::BAD_REQUEST, "Invalid Compose name, service or container ID")
+                    .error_response(StatusCode::NOT_FOUND, "Compose replica not found")
+                    .error_response(StatusCode::CONFLICT, "Compose replica is inactive or changed while sampling")
+                    .error_response(StatusCode::BAD_GATEWAY, "Docker inventory unavailable")
+                    .error_response(StatusCode::SERVICE_UNAVAILABLE, "Docker inventory is busy")
+                    .error_response(StatusCode::GATEWAY_TIMEOUT, "Docker inventory timed out"),
+                move |Path((name, service, id)): Path<(String, String, String)>| async move {
+                    compose_stats.compose_stats(&name, &service, &id).await.map(Json)
                 },
             )
             .route(
@@ -924,32 +985,135 @@ impl Inventory {
 
     async fn stats(&self, id: &str) -> Result<ContainerStats, ApiError> {
         let id = normalize_container_id(id)?;
+        self.read(self.read_stats(&id))
+            .await?
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Docker container not found"))
+    }
+
+    async fn read_stats(&self, id: &str) -> Result<Option<ContainerStats>, DockerError> {
         // The non-streaming response retains the previous CPU sample.
         let path = format!("/containers/{id}/stats?stream=false");
-        self.read(async {
-            let raw: Value = match self.client.inventory_json(&path, MAX_CONTAINER_BYTES).await {
-                Ok(raw) => raw,
-                Err(DockerError::Api { status: 404, .. }) => return Ok(None),
+        let raw: Value = match self.client.inventory_json(&path, MAX_CONTAINER_BYTES).await {
+            Ok(raw) => raw,
+            Err(DockerError::Api { status: 404, .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        // Older daemons may omit the identity. A supplied identity must match.
+        let mismatched_id = raw
+            .get("id")
+            .filter(|value| !value.is_null())
+            .is_some_and(|value| {
+                !value.as_str().is_some_and(|value| {
+                    value.len() == 64 && valid_container_id(value) && value.starts_with(id)
+                })
+            });
+        if !raw.is_object() || mismatched_id {
+            return Err(DockerError::Protocol(
+                "Invalid Docker statistics response".into(),
+            ));
+        }
+        Ok(Some(compute_container_stats(&raw)))
+    }
+
+    async fn compose_replica(
+        &self,
+        project: &str,
+        service: &str,
+        id: &str,
+    ) -> Result<ComposeReplica, DockerError> {
+        let path = format!("/containers/{id}/json");
+        let replica: ComposeReplicaInspection =
+            match self.client.inventory_json(&path, MAX_CONTAINER_BYTES).await {
+                Ok(replica) => replica,
+                Err(DockerError::Api { status: 404, .. }) => return Ok(ComposeReplica::Missing),
                 Err(error) => return Err(error),
             };
-            // Older daemons may omit the identity. A supplied identity must match.
-            let mismatched_id =
-                raw.get("id")
-                    .filter(|value| !value.is_null())
-                    .is_some_and(|value| {
-                        !value.as_str().is_some_and(|value| {
-                            value.len() == 64 && valid_container_id(value) && value.starts_with(&id)
-                        })
-                    });
-            if !raw.is_object() || mismatched_id {
-                return Err(DockerError::Protocol(
-                    "Invalid Docker statistics response".into(),
-                ));
+        if replica.id != id {
+            return Err(DockerError::Protocol(
+                "Invalid Docker container identity".into(),
+            ));
+        }
+        if !replica
+            .config
+            .and_then(|config| config.labels)
+            .is_some_and(|labels| {
+                labels.project.as_deref() == Some(project)
+                    && labels.service.as_deref() == Some(service)
+            })
+        {
+            return Ok(ComposeReplica::Missing);
+        }
+        if replica.state.is_running()
+            && let Some(started_at) = replica.state.started_at
+        {
+            Ok(ComposeReplica::Running {
+                started_at,
+                restart_count: replica.restart_count,
+            })
+        } else {
+            Ok(ComposeReplica::Inactive)
+        }
+    }
+
+    async fn compose_stats(
+        &self,
+        project: &str,
+        service: &str,
+        id: &str,
+    ) -> Result<ComposeStatsSeries, ApiError> {
+        validate_compose_project_name(project)
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid Compose project name"))?;
+        if !valid_compose_service_name(service) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Invalid Compose service name",
+            ));
+        }
+        let id = full_action_id(id)?;
+        let changed = || {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "Compose replica is inactive or changed while sampling",
+            )
+        };
+        // All reads, the interval and the final identity check share one permit
+        // and deadline. No task outlives the request if the client leaves.
+        self.engine_request(COMPOSE_STATS_DEADLINE, async {
+            let before = self.compose_replica(project, service, &id).await?;
+            match before {
+                ComposeReplica::Missing => {
+                    return Ok(Err(ApiError::new(
+                        StatusCode::NOT_FOUND,
+                        "Compose replica not found",
+                    )));
+                }
+                ComposeReplica::Inactive => return Ok(Err(changed())),
+                ComposeReplica::Running { .. } => {}
             }
-            Ok(Some(compute_container_stats(&raw)))
+            let mut samples = Vec::with_capacity(COMPOSE_STATS_SAMPLES);
+            let started = Instant::now();
+            for index in 0..COMPOSE_STATS_SAMPLES {
+                if index != 0 {
+                    sleep(COMPOSE_STATS_INTERVAL).await;
+                }
+                let Some(usage) = self.read_stats(&id).await? else {
+                    return Ok(Err(changed()));
+                };
+                let elapsed = started.elapsed();
+                samples.push(ComposeStatsSample {
+                    elapsed_ms: elapsed.as_secs() * 1_000 + u64::from(elapsed.subsec_millis()),
+                    usage,
+                });
+            }
+            if self.compose_replica(project, service, &id).await? != before {
+                return Ok(Err(changed()));
+            }
+            Ok(Ok(ComposeStatsSeries {
+                container_id: id,
+                samples,
+            }))
         })
         .await?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Docker container not found"))
     }
 
     async fn processes(&self, id: &str) -> Result<Vec<ContainerProcess>, ApiError> {

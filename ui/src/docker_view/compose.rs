@@ -3,10 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use leptos::prelude::*;
 use serde::{Deserialize, Deserializer};
 use wasm_bindgen_futures::spawn_local;
+use web_sys::AbortController;
 
 use super::{
-    ContainerRead, InventoryRead, Load, Stats, container_state_label, finish_inventory_read,
-    inventory_status, notice, read_image_digest, stats_view, valid_container_id,
+    ContainerRead, InventoryRead, Load, Stats, bytes_label, container_state_label,
+    finish_inventory_read, inventory_status, notice, read_image_digest, stats_view,
+    valid_container_id,
 };
 use crate::{
     api::{self, Error},
@@ -17,6 +19,7 @@ const PROJECTS_PATH: &str = "api/docker/compose/projects";
 const PROJECTS_NOT_FOUND: &str = "此实例未提供 Compose 项目清单接口。";
 const SERVICES_NOT_FOUND: &str = "Compose 项目不存在，或服务快照接口不可用。";
 const STATS_NOT_FOUND: &str = "容器或统计接口不存在。";
+const SERIES_NOT_FOUND: &str = "副本已离开当前 Compose 服务，或短时采样接口不可用。";
 // The Engine inventory endpoints accept at most this many input containers.
 const MAX_CONTAINERS: usize = 1_000;
 
@@ -160,23 +163,73 @@ struct ReplicaTarget {
 struct ReplicaStats {
     target: ReplicaTarget,
     snapshot: Load<Stats>,
+    series: Option<Load<StatsSeries>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StatsSeries {
+    container_id: String,
+    samples: [StatsSample; 3],
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StatsSample {
+    elapsed_ms: u64,
+    usage: Stats,
+}
+
+impl StatsSeries {
+    fn checked(self, id: &str) -> Result<Self, Error> {
+        let [first, second, third] = self.samples;
+        let spaced = second.elapsed_ms.saturating_sub(first.elapsed_ms) >= 1_000
+            && third.elapsed_ms.saturating_sub(second.elapsed_ms) >= 1_000;
+        if self.container_id != id || !spaced || third.elapsed_ms > 12_000 {
+            return Err(Error::BadResponse);
+        }
+        let checked = |sample: StatsSample| -> Result<StatsSample, Error> {
+            Ok(StatsSample {
+                usage: sample.usage.checked()?,
+                ..sample
+            })
+        };
+        Ok(Self {
+            samples: [checked(first)?, checked(second)?, checked(third)?],
+            ..self
+        })
+    }
 }
 
 impl Selection {
-    fn stats_path(&self, target: &ReplicaTarget) -> Option<String> {
+    fn replica(&self, target: &ReplicaTarget) -> Option<&Container> {
         let Load::Ready(services) = &self.snapshot else {
             return None;
         };
-        if self.name != target.project
-            || target.id.len() != 64
-            || !services.iter().any(|service| {
-                service.name == target.service
-                    && service.containers.iter().any(|row| row.id == target.id)
-            })
-        {
+        if self.name != target.project || target.id.len() != 64 || !valid_container_id(&target.id) {
             return None;
         }
+        services
+            .iter()
+            .find(|service| service.name == target.service)?
+            .containers
+            .iter()
+            .find(|row| row.id == target.id)
+    }
+
+    fn stats_path(&self, target: &ReplicaTarget) -> Option<String> {
+        self.replica(target)?;
         ContainerRead::Stats.path(&target.id)
+    }
+
+    fn series_path(&self, target: &ReplicaTarget) -> Option<String> {
+        (self.replica(target)?.state == "running" && valid_service_name(&target.service))
+            .then_some(())?;
+        let path = services_path(&target.project)?;
+        Some(format!(
+            "{path}/{}/containers/{}/stats",
+            target.service, target.id
+        ))
     }
 }
 
@@ -282,6 +335,14 @@ pub(super) fn ComposeInventory() -> impl IntoView {
     let selected = RwSignal::new(None::<Selection>);
     let replica = RwSignal::new(None::<ReplicaStats>);
     let busy = RwSignal::new(false);
+    let active = StoredValue::new_local(None::<AbortController>);
+    let cancel_series = move || {
+        if let Some(controller) = active.try_update_value(Option::take).flatten() {
+            controller.abort();
+            let _ = busy.try_set(false);
+        }
+    };
+    on_cleanup(cancel_series);
     let project_page = Pager::new("gately.pageSize.composeProjects");
     let service_page = Pager::new("gately.pageSize.composeServices");
     let can_select = Memo::new(move |_| read.get() == InventoryRead::Ready && !busy.get());
@@ -345,6 +406,7 @@ pub(super) fn ComposeInventory() -> impl IntoView {
             replica.set(Some(ReplicaStats {
                 target: target.clone(),
                 snapshot: Load::Pending,
+                series: None,
             }));
         });
         spawn_local(async move {
@@ -365,6 +427,67 @@ pub(super) fn ComposeInventory() -> impl IntoView {
                                     Ok(stats) => Load::Ready(stats),
                                     Err(error) => Load::Failed(notice(error, STATS_NOT_FOUND)),
                                 };
+                            }
+                        });
+                    }
+                }
+                let _ = busy.try_set(false);
+            });
+        });
+    });
+    let load_series = Callback::new(move |target: ReplicaTarget| {
+        if !can_select.get_untracked() {
+            return;
+        }
+        let Some(path) =
+            selected.with_untracked(|selection| selection.as_ref()?.series_path(&target))
+        else {
+            return;
+        };
+        let Ok(controller) = AbortController::new() else {
+            replica.update(|reading| {
+                if let Some(reading) = reading {
+                    reading.series = Some(Load::Failed("此浏览器无法启动可取消的采样。"));
+                }
+            });
+            return;
+        };
+        let signal = controller.signal();
+        active.set_value(Some(controller));
+        batch(|| {
+            busy.set(true);
+            replica.update(|reading| {
+                if let Some(reading) = reading {
+                    reading.series = Some(Load::Pending);
+                }
+            });
+        });
+        spawn_local(async move {
+            let result = api::get_with_signal::<StatsSeries>(&path, signal.clone())
+                .await
+                .and_then(|series| series.checked(&target.id));
+            if signal.aborted() || active.try_update_value(Option::take).flatten().is_none() {
+                return;
+            }
+            batch(|| {
+                match result {
+                    Err(error @ Error::Http(401 | 403)) => {
+                        let _ = selected.try_set(None);
+                        let _ = replica.try_set(None);
+                        finish_inventory_read(projects, read, Err(error), PROJECTS_NOT_FOUND);
+                    }
+                    result => {
+                        let _ = replica.try_update(|reading| {
+                            if let Some(reading) = reading
+                                && reading.target == target
+                            {
+                                reading.series = Some(match result {
+                                    Ok(series) => Load::Ready(series),
+                                    Err(Error::Http(409)) => {
+                                        Load::Failed("副本已停止或重启，请刷新服务清单。")
+                                    }
+                                    Err(error) => Load::Failed(notice(error, SERIES_NOT_FOUND)),
+                                });
                             }
                         });
                     }
@@ -420,6 +543,7 @@ pub(super) fn ComposeInventory() -> impl IntoView {
                                 on:click=move |_| select.run(name.clone())>"刷新服务"</button>
                             <button type="button" class="quiet"
                                 on:click=move |_| batch(|| {
+                                    cancel_series();
                                     selected.set(None);
                                     replica.set(None);
                                 })>"关闭服务清单"</button>
@@ -430,6 +554,10 @@ pub(super) fn ComposeInventory() -> impl IntoView {
             }))}
             {move || replica.with(|reading| reading.as_ref().map(|reading| {
                 let target = reading.target.clone();
+                let series_target = target.clone();
+                let can_sample = selected.with(|selection| {
+                    selection.as_ref().is_some_and(|item| item.series_path(&target).is_some())
+                });
                 let heading = format!("Compose 副本统计 · {} / {}", target.project, target.service);
                 let id = target.id.clone();
                 let content = match &reading.snapshot {
@@ -437,6 +565,11 @@ pub(super) fn ComposeInventory() -> impl IntoView {
                     Load::Failed(reason) => view! { <p role="status">{*reason}</p> }.into_any(),
                     Load::Ready(stats) => stats_view(stats).into_any(),
                 };
+                let series = reading.series.as_ref().map(|load| match load {
+                    Load::Pending => view! { <p role="status">"正在采样…"</p> }.into_any(),
+                    Load::Failed(reason) => view! { <p role="status">{*reason}</p> }.into_any(),
+                    Load::Ready(series) => series_view(series).into_any(),
+                });
                 view! {
                     <section class="perf-card-body" aria-labelledby="docker-compose-replica-heading">
                         <h3 id="docker-compose-replica-heading">{heading}</h3>
@@ -444,14 +577,43 @@ pub(super) fn ComposeInventory() -> impl IntoView {
                         <div class="list-toolbar">
                             <button type="button" class="quiet" disabled=move || !can_select.get()
                                 on:click=move |_| load_replica.run(target.clone())>"刷新副本统计"</button>
+                            {can_sample.then(|| view! {
+                                <button type="button" class="quiet" disabled=move || !can_select.get()
+                                    on:click=move |_| load_series.run(series_target.clone())>"采样 3 次"</button>
+                            })}
                             <button type="button" class="quiet"
-                                on:click=move |_| replica.set(None)>"关闭副本统计"</button>
+                                on:click=move |_| batch(|| {
+                                    cancel_series();
+                                    replica.set(None);
+                                })>"关闭副本统计"</button>
                         </div>
                         {content}
+                        {series}
                     </section>
                 }
             }))}
         </section>
+    }
+}
+
+fn series_view(series: &StatsSeries) -> impl IntoView + use<> {
+    let rows = series
+        .samples
+        .iter()
+        .map(|sample| {
+            let elapsed = format!("{} ms", sample.elapsed_ms);
+            let cpu = format!("{:.1}%", sample.usage.cpu_percent);
+            let memory = bytes_label(sample.usage.mem_usage);
+            let pids = sample.usage.pids;
+            view! { <tr><td>{elapsed}</td><td>{cpu}</td><td>{memory}</td><td>{pids}</td></tr> }
+        })
+        .collect_view();
+    view! {
+        <table>
+            <caption>"短时资源采样"</caption>
+            <thead><tr><th scope="col">"采样用时"</th><th scope="col">"CPU"</th><th scope="col">"内存"</th><th scope="col">"进程数"</th></tr></thead>
+            <tbody>{rows}</tbody>
+        </table>
     }
 }
 
@@ -696,6 +858,12 @@ mod tests {
             selection.stats_path(&target),
             Some(format!("api/docker/containers/{id}/stats"))
         );
+        assert_eq!(
+            selection.series_path(&target),
+            Some(format!(
+                "{PROJECTS_PATH}/alpha/services/web/containers/{id}/stats"
+            ))
+        );
         for target in [
             ReplicaTarget {
                 project: "other".into(),
@@ -715,9 +883,41 @@ mod tests {
             },
         ] {
             assert!(selection.stats_path(&target).is_none());
+            assert!(selection.series_path(&target).is_none());
         }
+        if let Load::Ready(rows) = &mut selection.snapshot {
+            rows[0].containers[0].state = "exited".into();
+        }
+        assert!(selection.stats_path(&target).is_some());
+        assert!(selection.series_path(&target).is_none());
         selection.snapshot = Load::Pending;
         assert!(selection.stats_path(&target).is_none());
+    }
+
+    #[test]
+    fn replica_series_requires_three_spaced_samples_for_the_observed_id() {
+        let id = "a".repeat(64);
+        let stats = json!({
+            "cpuPercent":12.0,"memUsage":100,"memLimit":200,"memPercent":50.0,
+            "netRxBytes":1,"netTxBytes":2,"blkReadBytes":3,"blkWriteBytes":4,"pids":1
+        });
+        let mut response = json!({"containerId": id, "samples": [
+            {"elapsedMs":10,"usage":stats}, {"elapsedMs":1015,"usage":stats}, {"elapsedMs":2020,"usage":stats}
+        ]});
+        let validate = |value| {
+            serde_json::from_value::<StatsSeries>(value)
+                .map_err(|_| Error::BadResponse)
+                .and_then(|series| series.checked(&id))
+        };
+        assert!(validate(response.clone()).is_ok());
+        let mut stale = response.clone();
+        stale["containerId"] = json!("b".repeat(64));
+        assert!(validate(stale).is_err());
+        let time = &mut response["samples"][2]["elapsedMs"];
+        *time = json!(1020);
+        assert!(validate(response.clone()).is_err());
+        response["samples"].as_array_mut().unwrap().pop();
+        assert!(validate(response).is_err());
     }
 
     #[test]

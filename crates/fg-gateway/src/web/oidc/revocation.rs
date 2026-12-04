@@ -54,7 +54,7 @@ pub struct NewAuthCode {
     pub auth_time: i64,
 }
 
-/// Stored refresh token (30-day fixed TTL from issuance, non-rotating).
+/// Stored refresh token (30-day fixed TTL from initial issuance).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefreshToken {
     pub token: String,
@@ -116,6 +116,18 @@ struct RevocationInner {
 }
 
 impl RevocationInner {
+    fn active_refresh_token(&self, token: &str, now: i64) -> Option<&RefreshToken> {
+        self.refresh_tokens.get(token).filter(|entry| {
+            entry.expires_at > now
+                && !self.is_revoked_by_seq(
+                    &entry.user_id,
+                    &entry.client_id,
+                    &entry.groups,
+                    entry.seq,
+                )
+        })
+    }
+
     fn sweep(&mut self, now: i64) {
         self.codes.retain(|_, entry| entry.expires_at > now);
         self.refresh_tokens
@@ -271,8 +283,7 @@ impl Revocation {
         Some(record)
     }
 
-    /// Issues a non-rotating refresh token with a fixed [`REFRESH_TOKEN_TTL_SECS`] (30-day)
-    /// lifetime from issuance.
+    /// Issues a refresh token with a fixed [`REFRESH_TOKEN_TTL_SECS`] lifetime from issuance.
     pub fn issue_refresh_token(
         &self,
         params: NewRefreshToken,
@@ -324,19 +335,32 @@ impl Revocation {
     /// Returns `None` if unknown, expired, or revoked.
     pub fn lookup_refresh_token(&self, token: &str, now_secs: i64) -> Option<RefreshToken> {
         let mut guard = self.lock();
-        let record = guard.refresh_tokens.get(token)?.clone();
-        if record.expires_at <= now_secs
-            || guard.is_revoked_by_seq(
-                &record.user_id,
-                &record.client_id,
-                &record.groups,
-                record.seq,
-            )
-        {
+        let active = guard.active_refresh_token(token, now_secs).cloned();
+        if active.is_none() {
             guard.refresh_tokens.remove(token);
+        }
+        active
+    }
+
+    /// Atomically replaces a validated token after a successful exchange. Its original
+    /// authorization grant and expiry carry over to the replacement.
+    pub(super) fn rotate_refresh_token(
+        &self,
+        original: &RefreshToken,
+        now_secs: i64,
+    ) -> Option<String> {
+        let mut guard = self.lock();
+        if guard.active_refresh_token(&original.token, now_secs) != Some(original) {
             return None;
         }
-        Some(record)
+        let replacement = random_token();
+        if guard.refresh_tokens.contains_key(&replacement) {
+            return None;
+        }
+        let mut record = guard.refresh_tokens.remove(&original.token)?;
+        record.token.clone_from(&replacement);
+        guard.refresh_tokens.insert(replacement.clone(), record);
+        Some(replacement)
     }
 
     /// Registers a newly issued access token (returns its generated `jti`).
@@ -378,6 +402,10 @@ impl Revocation {
     /// Looks up a tracked access token record by `jti`.
     pub fn access_token_record(&self, jti: &str) -> Option<AccessTokenRecord> {
         self.lock().access_tokens.get(jti).cloned()
+    }
+
+    pub(super) fn discard_access_token(&self, jti: &str) {
+        self.lock().access_tokens.remove(jti);
     }
 
     /// Revokes all authorization codes, refresh tokens, and access tokens for
@@ -590,6 +618,44 @@ mod tests {
         }
         assert!(register(100).is_none());
         assert!(register(101).is_some());
+    }
+
+    #[test]
+    fn refresh_replacement_keeps_initial_expiry_and_authorization() {
+        let rev = Revocation::new();
+        let original = rev
+            .issue_refresh_token(
+                NewRefreshToken {
+                    client_id: "app".to_owned(),
+                    user_id: "u1".to_owned(),
+                    username: "alice".to_owned(),
+                    cred_fingerprint: "fp1".to_owned(),
+                    groups: vec!["devs".to_owned()],
+                    scopes: vec!["openid".to_owned(), "offline_access".to_owned()],
+                    auth_time: 90,
+                },
+                100,
+            )
+            .unwrap();
+        let just_before_expiry = original.expires_at - 1;
+        let replacement = rev
+            .rotate_refresh_token(&original, just_before_expiry)
+            .unwrap();
+        assert_ne!(replacement, original.token);
+        assert!(
+            rev.rotate_refresh_token(&original, just_before_expiry)
+                .is_none()
+        );
+        let mut record = rev
+            .lookup_refresh_token(&replacement, just_before_expiry)
+            .unwrap();
+        assert_eq!(record.token, replacement);
+        record.token.clone_from(&original.token);
+        assert_eq!(record, original);
+        assert!(
+            rev.lookup_refresh_token(&replacement, original.expires_at)
+                .is_none()
+        );
     }
 
     #[test]

@@ -913,6 +913,12 @@ pub(crate) fn parse_natpmp_gateway(raw: &str) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, port))
 }
 
+/// Time between checks for a changed STUN endpoint while a lease is idle.
+const GATEWAY_MAPPING_RECHECK: Duration = Duration::from_secs(1);
+/// Bound retries when the gateway rejects a mapping or a renewal.
+const GATEWAY_MAPPING_RETRY_MIN: Duration = Duration::from_secs(1);
+const GATEWAY_MAPPING_RETRY_MAX: Duration = Duration::from_secs(30);
+
 /// Keeps the gateway port mapping aligned with the channel's public
 /// endpoint: (re)maps on endpoint changes, refreshes at half lease and
 /// deletes the mapping on exit (WP-42 §3.3 "停止规则时 DeletePortMapping").
@@ -939,7 +945,6 @@ async fn port_mapping_loop(
         if token.is_cancelled() {
             break;
         }
-        let now = Instant::now();
         let public = handle.view.lock().expect("view lock").public_addr;
         if built_for != public {
             mapping = GatewayMapping::Waiting;
@@ -952,17 +957,18 @@ async fn port_mapping_loop(
             next_attempt = Instant::now();
         }
         if let Some(public) = public
-            && now >= next_attempt
+            && Instant::now() >= next_attempt
             && !applied.as_ref().is_some_and(|result| result.permanent)
         {
             if token.is_cancelled() {
                 break;
             }
             runtime.inflight_ops.fetch_add(1, Ordering::SeqCst);
-            let result = upnp::setup_mapping(
+            let result = upnp::setup_or_renew_mapping(
                 &target,
                 Some(public),
                 use_upnp,
+                applied.as_ref().map(|lease| lease.external_port),
                 upnp::control_timeout(),
                 token,
             )
@@ -984,26 +990,51 @@ async fn port_mapping_loop(
                         renewal_failed: false,
                     };
                     publish_mapping(mapping);
-                    next_attempt =
-                        confirmed + Duration::from_secs((u64::from(result.lease_secs) / 2).max(1));
+                    next_attempt = confirmed + lifetime / 2;
                     applied = Some(result);
                 }
                 Err(upnp::UpnpError::Cancelled) => break,
                 Err(error) => {
                     tracing::warn!(module = "stun", rule = %rule.name, %error, "端口映射失败，稍后重试");
-                    match &mut mapping {
-                        GatewayMapping::Confirmed { renewal_failed, .. } => *renewal_failed = true,
-                        _ => mapping = GatewayMapping::Retrying,
-                    }
+                    let now = Instant::now();
+                    let retry = match &mut mapping {
+                        GatewayMapping::Confirmed {
+                            expiry,
+                            renewal_failed,
+                            ..
+                        } => {
+                            *renewal_failed = true;
+                            // Leave another chance to renew before expiry, with
+                            // a minimum delay to avoid pounding a failing gateway.
+                            expiry
+                                .and_then(|(deadline, _)| deadline.checked_duration_since(now))
+                                .map(|remaining| {
+                                    (remaining / 2)
+                                        .clamp(GATEWAY_MAPPING_RETRY_MIN, GATEWAY_MAPPING_RETRY_MAX)
+                                })
+                                .unwrap_or(GATEWAY_MAPPING_RETRY_MAX)
+                        }
+                        _ => {
+                            mapping = GatewayMapping::Retrying;
+                            GATEWAY_MAPPING_RETRY_MAX
+                        }
+                    };
                     publish_mapping(mapping);
-                    next_attempt = Instant::now() + Duration::from_secs(30);
+                    next_attempt = now + retry;
                 }
             }
         }
+        let recheck = Instant::now() + GATEWAY_MAPPING_RECHECK;
+        let wake_at =
+            if built_for.is_some() && !applied.as_ref().is_some_and(|lease| lease.permanent) {
+                recheck.min(next_attempt)
+            } else {
+                recheck
+            };
         tokio::select! {
             biased;
             _ = token.cancelled() => break,
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            _ = tokio::time::sleep_until(wake_at.into()) => {}
         }
     }
     publish_mapping(GatewayMapping::Stopped);

@@ -5299,6 +5299,19 @@ Guard 的显式规则可接收两类文件服务的 `fileauth.failed` 事件。�
 
 `fgate verify-release <工件> --checksums <清单> --signature <签名>` 以受信构建期公钥验证单个本地工件，亦可用 `--public-key` 显式提供独立公钥。CLI 与打包工具共用规范清单、Minisign 验证和流式 SHA-256。Unix 打开工件时拒绝链接及非普通文件，复核读取时文件代际。真正标签推送的原生制品构建与签名作业使用同一公钥设置。真实标签发布和跨平台制品运行仍待验收。
 
+### WP-94 准备已验签的升级二进制
+
+Linux 和 macOS 上可用 `--prepare-binary` 将发布包里的根可执行文件流式写入一个新文件。目标路径须位于已有且仅所有者可写的目录下。指定 `--inspect-layout` 和 `--expect-target` 后，命令先完成签名与摘要验证，再扫描同一份私有归档副本。完整归档和可执行文件目标校验通过后，以 `0700` 权限原子发布并拒绝覆盖。压缩档上限 128 MiB，布局与提取共用 272 MiB 解压量、1,024 成员及 15 秒解析限制。
+
+```sh
+fgate verify-release fgate_v1.0.0_linux_amd64.tar.gz \
+  --checksums checksums.txt --signature checksums.txt.minisig \
+  --inspect-layout --expect-target linux-amd64 \
+  --prepare-binary ./fgate.candidate --json
+```
+
+JSON 回执的 `preparedBinary` 指向按命令指定路径发布的候选文件，操作者可将其用于后续独立部署流程。
+
 ### 运行与运维验收
 
 arm64 macOS 使用 Rust stable 1.100.1。工作区格式、严格 Clippy、工作流静态检查和状态索引校验通过。通过 109 项网关测试，覆盖额外端口、固定拓扑重载、冲突隔离与批量预检。15 项管理目录、2 项证书部署目标与迁移、Docker 管理回环、4 项防护回环、2 项 STUN、2 项本地发布验签和 16 项真实回退流程通过。另通过 37 项确认状态定向测试。
@@ -6206,3 +6219,20 @@ macOS arm64、Rust stable 1.100.1 上，锁定离线工作区测试通过 3,407 
 - WP-95 Windows `fgate run` 可接入系统服务控制管理器。服务监听完成启动后报告运行，接收停止或关机控制时触发排空。命令行方式仍可在控制台启动网关。
 
 macOS arm64、Rust stable 1.100.1 上，锁定离线整仓初跑通过 3,416 项，39 项默认忽略。修正网卡清单回环夹具的令牌域和写入锁后，3 项 NetTools CLI 测试全部通过。另通过 WAF 持久集合保留定向回归。管理台 455 项宿主测试、Wasm 严格 Clippy、21 项 Pebble 回环、15 项管理 API 契约、全特性全目标严格 Clippy、严格 Rustdoc、离线依赖检查、格式及差异检查均通过。Windows GNU 完成最小 `fgate` 和服务 CLI 交叉检查，Windows GNU 和 MSVC 完成服务模块严格 Clippy。
+
+### 2026-12-05 第二十八轮并行模块实现与验收
+
+本轮以 `4ee90e2` 为基线，基线 GitHub CI 的 16 个作业通过。[基线 CI](https://github.com/houseme/ferrumgate/actions/runs/47397547059)
+
+- WP-34 在已有 UDP 会话池的 Unix 目录实例中，SIGHUP 可热追加一个固定非零回环 UDP 监听。先试绑再发布配置，新监听共用已配置的会话配额、来源策略和封禁表。退出排空回收新监听。
+- WP-41 AliDNS 写入前读取最多十页结果，校验区域、记录名称、类型及线路。TXT 清理也核对具体值。遇到重复 ID 或分页结果失稳时拒绝变更。
+- WP-42 STUN 在有限租约的实际半程续租。续租短时失败时，依据当前确认的剩余有效期重试。NAT-PMP 向同一网关续租时申请上次确认的端口。
+- WP-46 管理员会话可通过 `POST /api/cloudflared/restart` 提交 `expectedPid` 与 `expectedSince`。确认运行状态后，用已加载的配置和 SHA-256 校验的程序副本重启托管 Connector。
+- WP-56 对机密客户端设置 `settings.oidc.clients[].rotateRefreshTokens` 后，成功刷新时原子替换刷新令牌。替换使用原授权范围、主体、认证时刻及绝对有效期。同一令牌的并发交换最多一项成功。
+- WP-60 Docker Compose 按选中项目、服务和完整容器 ID 获取三次资源样本，样本至少间隔一秒，单次请求最多十二秒。采样前后核对容器运行代次，管理台离开页面时可取消读取。
+- WP-64 管理员可条件暂存固定非回环 IPv4 的 FTPS 拓扑。需要强制 TLS 和包含 1–512 个固定端口的被动池，控制端口必须在池外。PASV 可通告独立配置的 IPv4 地址，数据连接仍核对控制连接对端。
+- WP-68 支持识别 HTTP 429 和 503 的 `Retry-After` 秒数或日期，按渠道持续保存最多十五分钟的自动投递暂停时间。重启从已持久化队列和暂停时间恢复。
+- WP-70 `fgate restore-backup --inspect` 可读取明文及加密归档，输出原始归档 `archiveSha256`、条目名称及大小。可用 `--expected-sha256` 绑定后续恢复。恢复发布前另行校验账号、令牌和网关配置。
+- WP-94 Linux/macOS 下 `verify-release --inspect-layout --expect-target TARGET --prepare-binary PATH` 从同一份已验签归档流式准备根可执行文件，以 `0700` 权限原子发布到新路径。
+
+macOS arm64、Rust stable 1.100.1 上，锁定离线整仓通过 3,432 项，39 项默认忽略。管理台 457 项宿主测试、Wasm 严格 Clippy、21 项 Pebble 回环、15 项管理 API 契约、全特性全目标严格 Clippy、严格 Rustdoc、离线依赖检查、格式和差异检查均通过。外部供应商、网关和容器的协议验收使用本机替身。

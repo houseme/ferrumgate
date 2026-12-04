@@ -17,6 +17,9 @@
 //! a success lets the rest of the backlog run immediately. Messages older
 //! than the retention window — and backlog entries of channels that were
 //! removed or disabled — are dropped with a failure record.
+//! A provider's accepted HTTP retry deadline also gates new automatic
+//! deliveries for the channel. The queue persists that deadline independently
+//! of ordinary backoff, which an in-flight success can reset.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -165,6 +168,15 @@ pub struct ChannelBacklog {
     /// When the next attempt may run; `None` = immediately.
     #[serde(with = "time_json::optional")]
     pub next_attempt: Option<SystemTime>,
+    /// Earliest automatic attempt allowed by an HTTP provider response.
+    #[serde(with = "time_json::optional", skip_serializing_if = "Option::is_none")]
+    pub provider_not_before: Option<SystemTime>,
+}
+
+impl ChannelBacklog {
+    pub(crate) fn next_attempt_at(&self) -> Option<SystemTime> {
+        self.next_attempt.max(self.provider_not_before)
+    }
 }
 
 /// The persisted pending queue (`notify/pending.json`).
@@ -220,13 +232,45 @@ impl PendingQueue {
     /// (peek, not remove).
     pub fn take_due(&mut self, channel: &str, now: SystemTime) -> Option<PendingMessage> {
         let backlog = self.channels.get(channel)?;
-        if backlog.messages.is_empty() {
-            return None;
-        }
-        match backlog.next_attempt {
+        match backlog.next_attempt_at() {
             Some(next) if next > now => None,
             _ => backlog.messages.front().cloned(),
         }
+    }
+
+    pub(crate) fn provider_delays_channel(&self, channel: &str, now: SystemTime) -> bool {
+        self.channels
+            .get(channel)
+            .and_then(|backlog| backlog.provider_not_before)
+            .is_some_and(|deadline| deadline > now)
+    }
+
+    pub(crate) fn hold_for_provider(&mut self, channel: &str, deadline: SystemTime) -> bool {
+        let backlog = self.channels.entry(channel.to_owned()).or_default();
+        if backlog
+            .provider_not_before
+            .is_some_and(|previous| previous >= deadline)
+        {
+            return false;
+        }
+        backlog.provider_not_before = Some(deadline);
+        true
+    }
+
+    pub(crate) fn bound_provider_holds(&mut self, now: SystemTime) -> bool {
+        let mut changed = false;
+        let latest = now.checked_add(limits::PENDING_BACKOFF_MAX).unwrap_or(now);
+        for backlog in self.channels.values_mut() {
+            let Some(deadline) = backlog.provider_not_before else {
+                continue;
+            };
+            let bounded = (deadline > now).then_some(deadline.min(latest));
+            if bounded != Some(deadline) {
+                backlog.provider_not_before = bounded;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Removes and returns the earliest message (after a successful
@@ -284,15 +328,21 @@ impl PendingQueue {
         }
     }
 
-    /// Drops every backlog ("放弃全部").
+    /// Drops every queued message while retaining active provider deadlines.
     pub fn clear(&mut self) -> Vec<(String, PendingMessage)> {
-        let keys: Vec<String> = self.channels.keys().cloned().collect();
         let mut dropped = Vec::new();
-        for key in keys {
-            for message in self.drop_channel(&key) {
-                dropped.push((key.clone(), message));
-            }
+        for (key, backlog) in &mut self.channels {
+            dropped.extend(
+                backlog
+                    .messages
+                    .drain(..)
+                    .map(|message| (key.clone(), message)),
+            );
+            backlog.next_attempt = None;
+            backlog.wait_seconds = 0;
         }
+        self.channels
+            .retain(|_, backlog| backlog.provider_not_before.is_some());
         dropped
     }
 
@@ -315,8 +365,9 @@ impl PendingQueue {
             }
             backlog.messages = kept;
         }
-        self.channels
-            .retain(|_, backlog| !backlog.messages.is_empty());
+        self.channels.retain(|_, backlog| {
+            !backlog.messages.is_empty() || backlog.provider_not_before.is_some()
+        });
         dropped
     }
 

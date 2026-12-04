@@ -43,7 +43,7 @@ pub use install::{
     ArchiveKind, AutoChecker, Backup, ChecksumSource, HttpGetter, HttpResponse, InstallError,
     InstallTarget, Installed, Installer, Platform, ProgramSpec, ProxyUrl, ReleaseSource, Stage,
 };
-pub use managed::{ManagedProcess, ProcessStatus};
+pub use managed::{ManagedProcess, ObservedRestartError, ProcessStatus};
 pub use pinned::PinnedExecutable;
 pub use registry::{Owner, RunningProc};
 pub use resolve::{ResolvedFrom, resolve};

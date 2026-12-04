@@ -17,7 +17,7 @@ pub(crate) async fn send(
     message: &Message,
     effective: &Effective,
     cancel: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<(), crate::channels::DeliveryError> {
     let body = json!({
         "token": config.token,
         "title": escape_html(&message.title),

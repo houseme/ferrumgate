@@ -127,10 +127,21 @@ pub async fn setup_mapping(
     timeout: Duration,
     token: &CancellationToken,
 ) -> Result<MappingResult, UpnpError> {
+    setup_or_renew_mapping(target, public, use_upnp, None, timeout, token).await
+}
+
+pub(crate) async fn setup_or_renew_mapping(
+    target: &MappingTarget,
+    public: Option<SocketAddr>,
+    use_upnp: bool,
+    previous_port: Option<u16>,
+    timeout: Duration,
+    token: &CancellationToken,
+) -> Result<MappingResult, UpnpError> {
     if use_upnp {
         setup_upnp(target, public, timeout, token).await
     } else {
-        setup_natpmp(target, public, timeout, token).await
+        setup_natpmp(target, public, previous_port, timeout, token).await
     }
 }
 
@@ -286,6 +297,7 @@ async fn teardown_upnp(
 async fn setup_natpmp(
     target: &MappingTarget,
     public: Option<SocketAddr>,
+    previous_port: Option<u16>,
     timeout: Duration,
     token: &CancellationToken,
 ) -> Result<MappingResult, UpnpError> {
@@ -302,12 +314,12 @@ async fn setup_natpmp(
     .await?;
     let wan = natpmp::parse_public_address_response(&wan)?;
     let multi_nat = public.is_some_and(|public| public.ip() != wan.address);
-    // Behind a second NAT the public port belongs to the outer layer: let
-    // the gateway pick, otherwise request the observed public port.
-    let requested = match (multi_nat, public) {
-        (false, Some(public)) if public.port() != 0 => public.port(),
+    // Renew using the port granted by this gateway. For a fresh mapping
+    // behind a second NAT, the public port belongs to the outer layer.
+    let requested = previous_port.unwrap_or(match (multi_nat, public) {
+        (false, Some(public)) => public.port(),
         _ => 0,
-    };
+    });
     let request = natpmp::encode_map_request(
         target.protocol,
         target.channel_port,

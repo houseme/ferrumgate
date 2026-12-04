@@ -126,6 +126,173 @@ async fn send(
 }
 
 #[tokio::test]
+async fn directory_ftps_stages_non_loopback_ipv4_with_a_fixed_passive_pool() -> Result<()> {
+    const NAME: &str = "ftp-exposed.fixture.test";
+    const SETTINGS: &str = "/api/ftp/settings";
+    const PREVIEW: &str = "/api/ftp/settings/preview";
+    const ADVERTISED: &str = "192.0.2.10";
+    const PASSWORD: &str = "Fixture-IPv4-FTPS";
+    let Some(ip) = if_addrs::get_if_addrs()?
+        .into_iter()
+        .map(|interface| interface.ip())
+        .find(|ip| !ip.is_loopback() && fg_ftp::validate::is_managed_listen_address(*ip))
+    else {
+        eprintln!("host has no assigned non-loopback IPv4 address for the FTPS fixture");
+        return Ok(());
+    };
+    let temporary = tempfile::tempdir()?;
+    let directory = temporary.path().join("private");
+    let share = temporary.path().join("share");
+    std::fs::create_dir(&share)?;
+    std::fs::write(share.join("fixture.txt"), b"native FTPS")?;
+    let store = ConfigStore::open(&directory)?;
+    store.save("ftp", &json!({"users": [{"name":"fixture", "password":bcrypt::hash(PASSWORD, 4)?, "root":share}]}))?;
+    let certificate_key = KeyPair::generate()?;
+    let certificate = CertificateParams::new(vec![NAME.into()])?.self_signed(&certificate_key)?;
+    store.save(
+        "ssl",
+        &json!({"settings":{"enable":false}, "certs":[{
+            "key":"fixture", "remark":"fixture", "source":"upload", "enable":true,
+            "certPem":certificate.pem(), "keyPem":certificate_key.serialize_pem()
+        }]}),
+    )?;
+    let tokens = TokenManager::open(store.clone(), ["ftp".into()], Instant::now())?;
+    let (_, token) = tokens.create(
+        TokenInput {
+            name: "topology-fixture".into(),
+            scopes: vec!["ftp:write".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    drop(tokens);
+    let control_reserved = TcpListener::bind((ip, 0)).await?;
+    let control_addr = control_reserved.local_addr()?;
+    let passive_reserved = TcpListener::bind((ip, 0)).await?;
+    let passive_addr = passive_reserved.local_addr()?;
+    let update = json!({
+        "enable": true, "listenIp": ip, "expectedListenIp": "", "port": control_addr.port(),
+        "publicHost": ADVERTISED, "expectedPublicHost": "", "tlsMode": 1, "expectedTlsMode": 0,
+        "passiveStart": passive_addr.port(), "passiveEnd": passive_addr.port(),
+        "connectionTimeout": 2
+    });
+    let (mut server, admin, _stderr) = start(&directory).await?;
+    let before_preview = store.load_raw("ftp")?;
+    let (status, _, view) = http(admin, Method::POST, PREVIEW, Some(&token), Some(&update)).await?;
+    assert_eq!(status, StatusCode::OK, "{view:?}");
+    let preview: Value = serde_json::from_slice(&view)?;
+    assert_eq!(preview["listenIp"], ip.to_string());
+    assert_eq!(preview["publicHost"], ADVERTISED);
+    assert_eq!(store.load_raw("ftp")?, before_preview);
+
+    for (field, value, status) in [
+        ("tlsMode", json!(0), StatusCode::BAD_REQUEST),
+        ("expectedListenIp", json!("127.0.0.1"), StatusCode::CONFLICT),
+        (
+            "expectedPublicHost",
+            json!(ADVERTISED),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let mut candidate = update.clone();
+        candidate[field] = value;
+        assert_eq!(
+            http(admin, Method::POST, PREVIEW, Some(&token), Some(&candidate))
+                .await?
+                .0,
+            status,
+            "{field}"
+        );
+    }
+    for field in ["expectedListenIp", "expectedPublicHost"] {
+        let mut candidate = update.clone();
+        candidate
+            .as_object_mut()
+            .context("topology update")?
+            .remove(field);
+        assert_eq!(
+            http(admin, Method::POST, PREVIEW, Some(&token), Some(&candidate))
+                .await?
+                .0,
+            StatusCode::PRECONDITION_REQUIRED,
+            "{field}"
+        );
+    }
+    let (status, headers, staged) =
+        http(admin, Method::PUT, SETTINGS, Some(&token), Some(&update)).await?;
+    assert_eq!(status, StatusCode::OK, "{staged:?}");
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    let staged: Value = serde_json::from_slice(&staged)?;
+    assert_eq!(staged["status"]["running"], false);
+    server.kill().await?;
+    drop(control_reserved);
+    let (mut server, _, _stderr) = start(&directory).await?;
+    let raw = timeout(DEADLINE, async {
+        loop {
+            if let Ok(stream) = TcpStream::connect(control_addr).await {
+                return stream;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate.der().clone())?;
+    let client = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(client));
+    let mut plain = BufReader::new(raw);
+    reply(&mut plain, "220").await?;
+    send(&mut plain, "USER fixture\r\n", "530").await?;
+    send(&mut plain, "AUTH TLS\r\n", "234").await?;
+    let secure = timeout(
+        DEADLINE,
+        connector.connect(ServerName::try_from(NAME)?, plain.into_inner()),
+    )
+    .await??;
+    let mut control = BufReader::new(secure);
+    send(&mut control, "USER fixture\r\n", "331").await?;
+    send(&mut control, &format!("PASS {PASSWORD}\r\n"), "230").await?;
+    send(&mut control, "PASV\r\n", "534").await?;
+    send(&mut control, "PBSZ 0\r\n", "200").await?;
+    send(&mut control, "PROT P\r\n", "200").await?;
+    send(&mut control, "PORT 127,0,0,1,4,1\r\n", "502").await?;
+    drop(passive_reserved);
+    let pasv = send(&mut control, "PASV\r\n", "227").await?;
+    assert!(
+        pasv.contains(&format!(
+            "(192,0,2,10,{},{})",
+            passive_addr.port() >> 8,
+            passive_addr.port() & 0xff
+        )),
+        "{pasv}"
+    );
+    let data = timeout(DEADLINE, TcpStream::connect(passive_addr)).await??;
+    send(&mut control, "RETR fixture.txt\r\n", "150").await?;
+    let mut data = timeout(
+        DEADLINE,
+        connector.connect(ServerName::try_from(NAME)?, data),
+    )
+    .await??;
+    let mut bytes = Vec::new();
+    timeout(DEADLINE, data.read_to_end(&mut bytes)).await??;
+    assert_eq!(bytes, b"native FTPS");
+    reply(&mut control, "226").await?;
+    let epsv = send(&mut control, "EPSV\r\n", "229").await?;
+    assert!(
+        epsv.contains(&format!("|||{}|", passive_addr.port())),
+        "{epsv}"
+    );
+    send(&mut control, "QUIT\r\n", "221").await?;
+    server.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certificates() -> Result<()>
 {
     const NAME: &str = "ftp.fixture.test";

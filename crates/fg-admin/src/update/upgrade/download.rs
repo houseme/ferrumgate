@@ -4,7 +4,7 @@
 use std::{
     cmp::Ordering,
     collections::BTreeMap,
-    io::{self, BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Read, Write},
     sync::Arc,
 };
 
@@ -455,6 +455,35 @@ pub fn inspect_release_tar_gz(
     cancelled: impl Fn() -> bool,
 ) -> Result<ReleaseLayout> {
     let target = expected_release_executable(artifact)?;
+    scan_release_tar_gz(input, target, io::sink(), cancelled)
+}
+
+/// Stream the root executable of an official release archive into private staging.
+///
+/// Authenticate the input and its signed filename before staging.
+/// The output can contain partial or invalid bytes on error. Publish only after
+/// success, which verifies the full archive layout and target executable header.
+///
+/// # Errors
+/// Rejects unsupported targets, invalid or oversized archives, cancellation,
+/// and input or output failures.
+pub fn stage_release_tar_gz_binary(
+    input: impl Read,
+    artifact: &str,
+    output: impl Write,
+    cancelled: impl Fn() -> bool,
+) -> Result<ReleaseLayout> {
+    let target = expected_release_executable(artifact)?
+        .context("binary staging requires a published release target")?;
+    scan_release_tar_gz(input, Some(target), output, cancelled)
+}
+
+fn scan_release_tar_gz(
+    input: impl Read,
+    target: Option<ReleaseExecutable>,
+    mut output: impl Write,
+    cancelled: impl Fn() -> bool,
+) -> Result<ReleaseLayout> {
     let windows = target.is_some_and(|target| target.format == ExecutableFormat::Pe);
     let root_binary = if windows { "fgate.exe" } else { "fgate" };
     let mut compressed = BufReader::new(InspectionReader {
@@ -566,8 +595,12 @@ pub fn inspect_release_tar_gz(
                 !directory && mode & 0o111 != 0,
                 "invalid root executable member"
             );
+            let mut member = CopyingReader {
+                input: (&mut reader).take(size),
+                output: &mut output,
+            };
             let executable = if windows {
-                inspect_release_pe(&mut reader, size)?;
+                inspect_release_pe(&mut member, size)?;
                 ReleaseExecutable {
                     format: ExecutableFormat::Pe,
                     architecture: ExecutableArchitecture::Amd64,
@@ -578,10 +611,10 @@ pub fn inspect_release_tar_gz(
                     size >= prefix.len() as u64,
                     "invalid fgate executable header"
                 );
-                reader.read_exact(&mut prefix)?;
+                member.read_exact(&mut prefix)?;
                 let executable = release_executable_prefix(&prefix, size)
                     .context("invalid fgate executable header")?;
-                skip_exact(&mut reader, size - prefix.len() as u64)?;
+                skip_exact(&mut member, size - prefix.len() as u64)?;
                 executable
             };
             binary = Some((size, executable));
@@ -621,6 +654,19 @@ pub fn inspect_release_tar_gz(
         binary_bytes,
         executable,
     })
+}
+
+struct CopyingReader<R, W> {
+    input: R,
+    output: W,
+}
+
+impl<R: Read, W: Write> Read for CopyingReader<R, W> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.input.read(buffer)?;
+        self.output.write_all(&buffer[..read])?;
+        Ok(read)
+    }
 }
 
 fn inspect_release_pax(mut remaining: &[u8]) -> Result<()> {

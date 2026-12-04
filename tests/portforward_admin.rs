@@ -287,6 +287,173 @@ async fn reordered_dual_transport_rules_reload_on_their_original_listeners() -> 
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn directory_reload_appends_one_loopback_udp_listener_with_the_live_session_pool()
+-> Result<()> {
+    async fn reload(
+        child: &Child,
+        logs: &mut Lines<BufReader<ChildStderr>>,
+        expected: &str,
+    ) -> Result<()> {
+        assert!(
+            Command::new("kill")
+                .args(["-HUP", &child.id().context("fgate pid")?.to_string()])
+                .status()
+                .await?
+                .success()
+        );
+        timeout(DEADLINE, async {
+            while let Some(line) = logs.next_line().await? {
+                if line.contains("configuration reloaded")
+                    || line.contains("configuration reload rejected")
+                {
+                    anyhow::ensure!(line.contains(expected), "unexpected reload result: {line}");
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("fgate exited before forwarding reload")
+        })
+        .await?
+    }
+
+    async fn relay(
+        client: &UdpSocket,
+        frontend: SocketAddr,
+        backend: &UdpSocket,
+    ) -> Result<SocketAddr> {
+        let mut message = [0; 16];
+        client.send_to(b"request", frontend).await?;
+        let (count, peer) = timeout(DEADLINE, backend.recv_from(&mut message)).await??;
+        assert_eq!(&message[..count], b"request");
+        backend.send_to(b"reply", peer).await?;
+        let (count, from) = timeout(DEADLINE, client.recv_from(&mut message)).await??;
+        assert_eq!((&message[..count], from), (&b"reply"[..], frontend));
+        Ok(peer)
+    }
+
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash("Fixture-portforward-append$123", 4)?,
+            "sessionSecret": "fixture-session-secret-for-port-forwarding-append"
+        }),
+    )?;
+    let tokens = TokenManager::open(store.clone(), ["portforward".into()], Instant::now())?;
+    let (_, token) = tokens.create(
+        TokenInput {
+            name: "forwarding observer".into(),
+            scopes: vec!["portforward:read".into()],
+            group: None,
+            disabled: false,
+            expires_at: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    drop(tokens);
+
+    let initial_bind = UdpSocket::bind("127.0.0.1:0").await?;
+    let initial = initial_bind.local_addr()?;
+    let occupied = UdpSocket::bind("127.0.0.1:0").await?;
+    let appended = occupied.local_addr()?;
+    let unused = UdpSocket::bind("127.0.0.1:0").await?;
+    let origins = [
+        UdpSocket::bind("127.0.0.1:0").await?,
+        UdpSocket::bind("127.0.0.1:0").await?,
+    ];
+    let rule = |key: &str, listener: SocketAddr, target: SocketAddr| {
+        json!({
+            "key": key,
+            "enable": true,
+            "protocols": ["udp"],
+            "listen_address": "127.0.0.1",
+            "listen_ports": listener.port().to_string(),
+            "target_addresses": [target.to_string()],
+        })
+    };
+    let save = |rules| {
+        store.save(
+            "portforward",
+            &json!({
+                "settings": {"max_udp_sessions": 3}, "rules": rules
+            }),
+        )
+    };
+    save(vec![rule("initial", initial, origins[0].local_addr()?)])?;
+    drop(initial_bind);
+    let (mut child, mut logs, admin) = start_gateway(directory.path()).await?;
+    let first_client = UdpSocket::bind("127.0.0.1:0").await?;
+    let first_peer = relay(&first_client, initial, &origins[0]).await?;
+
+    let candidate = vec![
+        rule("appended", appended, origins[1].local_addr()?),
+        rule("initial", initial, origins[1].local_addr()?),
+    ];
+    save(candidate.clone())?;
+    reload(&child, &mut logs, "bind candidate UDP listener").await?;
+    let second_client = UdpSocket::bind("127.0.0.1:0").await?;
+    relay(&second_client, initial, &origins[0]).await?;
+
+    drop(occupied);
+    reload(&child, &mut logs, "configuration reloaded").await?;
+    assert_eq!(
+        relay(&first_client, initial, &origins[0]).await?,
+        first_peer
+    );
+    let third_client = UdpSocket::bind("127.0.0.1:0").await?;
+    let third_peer = relay(&third_client, appended, &origins[1]).await?;
+    let (status, _, headers) =
+        call_with_headers(admin, Method::GET, SETTINGS, Some(&token), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[UDP_STARTUP_LISTENERS], "1");
+    assert_eq!(headers[UDP_SESSION_USAGE], "3/3");
+    let extra_client = UdpSocket::bind("127.0.0.1:0").await?;
+    extra_client.send_to(b"excess", appended).await?;
+    let mut message = [0; 16];
+    assert!(
+        timeout(
+            Duration::from_millis(200),
+            origins[1].recv_from(&mut message)
+        )
+        .await
+        .is_err()
+    );
+
+    let mut additional = candidate;
+    let unused_address = unused.local_addr()?;
+    drop(unused);
+    additional.push(rule(
+        "second-append",
+        unused_address,
+        origins[1].local_addr()?,
+    ));
+    save(additional)?;
+    reload(
+        &child,
+        &mut logs,
+        "changing the UDP listener topology requires restart",
+    )
+    .await?;
+    assert_eq!(
+        relay(&third_client, appended, &origins[1]).await?,
+        third_peer
+    );
+
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().context("fgate pid")?.to_string()])
+            .status()
+            .await?
+            .success()
+    );
+    assert!(timeout(DEADLINE, child.wait()).await??.success());
+    let _released = UdpSocket::bind(appended).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_a_live_relay()
 -> Result<()> {

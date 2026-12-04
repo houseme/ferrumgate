@@ -12,7 +12,7 @@ pub(crate) async fn send(
     message: &Message,
     effective: &Effective,
     cancel: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<(), crate::channels::DeliveryError> {
     let url = format!("https://sctapi.ftqq.com/{}.send", config.send_key);
     let body = form_body(&[
         ("title", message.title.as_str()),

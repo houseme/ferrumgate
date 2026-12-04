@@ -1,4 +1,8 @@
-use std::{io, net::SocketAddr, sync::Arc};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
@@ -170,40 +174,24 @@ impl Module for L4 {
                 stats
             })
         };
-        let tcp_count = self.tcp.len();
         let state = self.state;
         let bans = self.bans;
-        let permits = move |generation: &Generation, slot: usize, ip| {
-            generation.forward_sources[slot].permits(ip)
-                && bans
-                    .as_ref()
-                    .is_none_or(|table| !table.is_banned(ip, table.now()))
-        };
         for (index, (rule, socket)) in self.udp.into_iter().enumerate() {
-            let slot = tcp_count + index;
-            let permits = permits.clone();
-            let state = state.clone();
-            let targets_for = {
-                let permits = permits.clone();
-                let state = state.clone();
-                move |ip| {
-                    let generation = state.load();
-                    permits(&generation, slot, ip).then(|| generation.udp_targets[index].clone())
-                }
-            };
             let listen = socket.local_addr()?;
             let stats = counters("udp", listen);
             tracing::info!(%listen, "UDP forward ready");
-            forwarding.spawn(rule.serve(
+            forwarding.spawn(serve_udp(
+                rule,
                 socket,
                 drain.clone(),
                 stats,
-                move |ip| permits(&state.load(), slot, ip),
-                targets_for,
+                state.clone(),
+                bans.clone(),
+                index,
             ));
         }
         for (index, (rule, listener)) in self.tcp.into_iter().enumerate() {
-            let permits = permits.clone();
+            let bans = bans.clone();
             let state = state.clone();
             let listen = listener.local_addr()?;
             let stats = counters("tcp", listen);
@@ -215,7 +203,8 @@ impl Module for L4 {
                 self.tcp_usage.clone(),
                 move |ip| {
                     let generation = state.load();
-                    permits(&generation, index, ip).then(|| generation.tcp_targets[index].clone())
+                    permits(&generation, index, ip, bans.as_deref())
+                        .then(|| generation.tcp_targets[index].clone())
                 },
             ));
         }
@@ -239,6 +228,45 @@ impl Module for L4 {
         while forwarding.join_next().await.is_some() {}
         Ok(())
     }
+}
+
+pub(crate) async fn serve_udp(
+    rule: UdpForward,
+    socket: UdpSocket,
+    drain: watch::Receiver<bool>,
+    stats: Option<Arc<ForwardStats>>,
+    state: Arc<ArcSwap<Generation>>,
+    bans: Option<Arc<BanTable>>,
+    index: usize,
+) {
+    let allowed = move |generation: &Generation, ip| {
+        permits(
+            generation,
+            generation.tcp_targets.len() + index,
+            ip,
+            bans.as_deref(),
+        )
+    };
+    rule.serve(
+        socket,
+        drain,
+        stats,
+        {
+            let state = state.clone();
+            let allowed = allowed.clone();
+            move |ip| allowed(&state.load(), ip)
+        },
+        move |ip| {
+            let generation = state.load();
+            allowed(&generation, ip).then(|| generation.udp_targets[index].clone())
+        },
+    )
+    .await;
+}
+
+fn permits(generation: &Generation, slot: usize, ip: IpAddr, bans: Option<&BanTable>) -> bool {
+    generation.forward_sources[slot].permits(ip)
+        && bans.is_none_or(|table| !table.is_banned(ip, table.now()))
 }
 
 pub mod portforward;

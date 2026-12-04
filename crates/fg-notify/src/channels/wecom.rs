@@ -18,7 +18,7 @@ pub(crate) async fn send(
     message: &Message,
     effective: &Effective,
     cancel: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<(), crate::channels::DeliveryError> {
     let url = format!("{ENDPOINT}?key={}", config.key);
     let body = json!({
         "msgtype": "text",
@@ -38,7 +38,7 @@ pub(crate) async fn send(
     .await?;
     require_2xx(status)?;
     if json_number(&text, "errcode") != Some(0) {
-        return Err("企业微信返回业务失败".to_owned());
+        return Err("企业微信返回业务失败".to_owned().into());
     }
     Ok(())
 }

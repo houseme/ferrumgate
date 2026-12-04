@@ -20,7 +20,7 @@ pub(crate) async fn send(
     message: &Message,
     effective: &Effective,
     cancel: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<(), crate::channels::DeliveryError> {
     let resolve = message.resolver();
     let url = render_url_values(&config.url, &resolve);
     let method = if config.method.trim().is_empty() {

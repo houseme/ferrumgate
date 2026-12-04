@@ -17,6 +17,7 @@ fg-i18n.workspace = true
 fg-logging.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
+httpdate.workspace = true
 percent-encoding.workspace = true
 reqwest.workspace = true
 rustls.workspace = true

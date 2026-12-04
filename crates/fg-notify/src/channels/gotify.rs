@@ -13,7 +13,7 @@ pub(crate) async fn send(
     message: &Message,
     effective: &Effective,
     cancel: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<(), crate::channels::DeliveryError> {
     let server = config.server.trim_end_matches('/');
     let url = format!("{server}/message?token={}", config.token);
     let body = json!({

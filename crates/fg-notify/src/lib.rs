@@ -40,7 +40,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use crate::model::limits;
+use crate::{channels::DeliveryError, model::limits};
 
 use anyhow::{Context, Result};
 use fg_config::{ConfigStore, Loaded};
@@ -102,10 +102,11 @@ impl Dispatcher {
     /// loaded from `pending_path` (a broken file starts empty with a
     /// warning, the config UI can always clear it).
     fn new(config: Arc<RwLock<FileConfig>>, pending_path: PathBuf, deps: Deps) -> Arc<Self> {
-        let pending = PendingQueue::load(&pending_path).unwrap_or_else(|_| {
+        let mut pending = PendingQueue::load(&pending_path).unwrap_or_else(|_| {
             tracing::warn!(path = %pending_path.display(), "pending queue ignored");
             PendingQueue::default()
         });
+        let pending_dirty = pending.bound_provider_holds(SystemTime::now());
         let backlog = pending.total();
         if backlog > 0 {
             tracing::info!(count = backlog, "restored the notify pending queue");
@@ -115,7 +116,7 @@ impl Dispatcher {
             state: Mutex::new(DispatchState {
                 dedup: match_rules::Dedup::default(),
                 pending,
-                pending_dirty: false,
+                pending_dirty,
                 history: History::default(),
             }),
             pending_path,
@@ -168,11 +169,13 @@ impl Dispatcher {
         channel: &Channel,
         message: &Message,
         effective: &proxy::Effective,
-    ) -> Result<(), String> {
+    ) -> Result<(), DeliveryError> {
         if self.outbound_restricted() {
-            return Err("notification outbound delivery restricted".to_owned());
+            return Err("notification outbound delivery restricted"
+                .to_owned()
+                .into());
         }
-        channels::send(channel, message, effective, &self.root).await
+        channels::send_with_retry_deadline(channel, message, effective, &self.root).await
     }
 
     /// Subscribes to the event bus; the handler renders and spawns the
@@ -344,21 +347,27 @@ impl Dispatcher {
         } else {
             policy.attempts()
         };
-        let mut attempt = 1u32;
-        let last_error: String;
-        loop {
+        let mut attempt = 0u32;
+        let last_error = loop {
             if !channel_enabled(&*self.config.read().await, &channel.key) {
-                let completed = attempt - 1;
                 self.record(
                     &mut self.lock(),
                     &channel.key,
                     event_name,
-                    Outcome::Dropped(completed),
-                    completed,
+                    Outcome::Dropped(attempt),
+                    attempt,
                     Some("渠道已删除或停用".to_owned()),
                 );
                 return;
             }
+            if self
+                .lock()
+                .pending
+                .provider_delays_channel(&channel.key, SystemTime::now())
+            {
+                break "通知渠道处于 HTTP 退避期".to_owned().into();
+            }
+            attempt += 1;
             match self.send_channel(&channel, &message, &effective).await {
                 Ok(()) => {
                     let had_backlog = {
@@ -386,26 +395,31 @@ impl Dispatcher {
                     }
                     return;
                 }
-                Err(error) => {
+                Err(mut error) => {
+                    if let Some(deadline) = error.provider_not_before.as_mut() {
+                        if attempt < attempts
+                            && let Some(delay) = policy.delay(attempt)
+                        {
+                            *deadline = (*deadline).max(SystemTime::now() + delay);
+                        }
+                        break error;
+                    }
                     if attempt >= attempts {
-                        last_error = error;
-                        break;
+                        break error;
                     }
                     let delay = policy.delay(attempt).unwrap_or(Duration::from_secs(60));
-                    attempt += 1;
                     tokio::select! {
                         biased;
                         _ = self.root.cancelled() => {
                             // Shutting down: queue instead of losing the message
                             // when pending is enabled.
-                            last_error = error;
-                            break;
+                            break error;
                         }
                         _ = tokio::time::sleep(delay) => {}
                     }
                 }
             }
-        }
+        };
         // Retries exhausted (or shut down mid-retry): pending or dropped.
         let config = self.config.read().await;
         let mut state = self.lock();
@@ -420,6 +434,9 @@ impl Dispatcher {
             );
             return;
         }
+        let hold_changed = last_error
+            .provider_not_before
+            .is_some_and(|deadline| state.pending.hold_for_provider(&channel.key, deadline));
         if !pending_on {
             self.record(
                 &mut state,
@@ -427,8 +444,11 @@ impl Dispatcher {
                 event_name,
                 Outcome::Dropped(attempt),
                 attempt,
-                Some(last_error),
+                Some(last_error.message),
             );
+            if hold_changed {
+                self.persist_pending(&mut state);
+            }
             return;
         }
         let dropped = state.pending.push(
@@ -445,8 +465,8 @@ impl Dispatcher {
                 &mut state,
                 &channel.key,
                 event_name,
-                Outcome::Dropped(attempts),
-                attempts,
+                Outcome::Dropped(attempt),
+                attempt,
                 Some("渠道积压已满，丢弃最早的一条".to_owned()),
             );
         }
@@ -456,9 +476,15 @@ impl Dispatcher {
             event_name,
             Outcome::Pending,
             attempt,
-            Some(last_error),
+            Some(last_error.message),
         );
         self.persist_pending(&mut state);
+        if state
+            .pending
+            .provider_delays_channel(&channel.key, SystemTime::now())
+        {
+            self.kick.notify_one();
+        }
     }
 
     /// The periodic backfill pass: drops expired/removed-channel backlog
@@ -479,14 +505,15 @@ impl Dispatcher {
         // messages, with failure records.
         let keys = {
             let mut state = self.lock();
-            let mut changed = state.pending_dirty;
+            let mut changed = state.pending.bound_provider_holds(now) || state.pending_dirty;
             let live: std::collections::BTreeSet<&str> = config
                 .channels
                 .iter()
                 .filter(|channel| channel.enable)
                 .map(|channel| channel.key.as_str())
                 .collect();
-            for key in state.pending.channel_keys() {
+            let pending_channels: Vec<_> = state.pending.channels.keys().cloned().collect();
+            for key in pending_channels {
                 if !live.contains(key.as_str()) {
                     let reason = "渠道已删除或停用".to_owned();
                     for message in state.pending.drop_channel(&key) {
@@ -557,7 +584,7 @@ impl Dispatcher {
                         if state.pending_dirty {
                             return None;
                         }
-                        let message = state.pending.take_due(&key, now)?;
+                        let message = state.pending.take_due(&key, SystemTime::now())?;
                         let effective = self.effective_proxy(&live.settings, channel);
                         Some((channel.clone(), effective, message))
                     })
@@ -584,6 +611,9 @@ impl Dispatcher {
                         self.record(&mut state, &key, &event_name, Outcome::Sent, 1, None);
                     }
                     Err(error) => {
+                        if let Some(deadline) = error.provider_not_before {
+                            state.pending.hold_for_provider(&key, deadline);
+                        }
                         state.pending.on_failure(&key, SystemTime::now());
                         self.record(
                             &mut state,
@@ -591,7 +621,7 @@ impl Dispatcher {
                             &event_name,
                             Outcome::Pending,
                             1,
-                            Some(error),
+                            Some(error.message),
                         );
                     }
                 }
@@ -608,17 +638,36 @@ impl Dispatcher {
         }
     }
 
-    /// The backfill loop: driven by a 30-second timer and the kick signal
-    /// (a live success on a backlogged channel).
+    /// The backfill loop: runs at provider deadlines, on kicks, and every 30 seconds.
     async fn run_backfill(self: Arc<Self>, cancel: CancellationToken) {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            let now = SystemTime::now();
+            let provider_due = self
+                .lock()
+                .pending
+                .channels
+                .values()
+                .filter(|backlog| {
+                    !backlog.messages.is_empty() && backlog.provider_not_before.is_some()
+                })
+                .filter_map(|backlog| backlog.next_attempt_at()?.duration_since(now).ok())
+                .filter(|delay| !delay.is_zero())
+                .min();
+            let wait_for_provider = async {
+                if let Some(delay) = provider_due {
+                    tokio::time::sleep(delay).await;
+                } else {
+                    std::future::pending().await
+                }
+            };
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
                 _ = self.kick.notified() => {}
                 _ = interval.tick() => {}
+                _ = wait_for_provider => {}
             }
             self.backfill_pass().await;
         }
@@ -651,7 +700,7 @@ impl Dispatcher {
                     "key": key,
                     "count": backlog.messages.len(),
                     "waitSeconds": backlog.wait_seconds,
-                    "nextAttempt": backlog.next_attempt.map(rfc3339),
+                    "nextAttempt": backlog.next_attempt_at().map(rfc3339),
                     "messages": backlog.messages.iter().map(|message| {
                         serde_json::json!({
                             "enqueuedAt": rfc3339(message.enqueued_at),
@@ -689,9 +738,9 @@ impl Dispatcher {
                     "key": channel.key,
                     "name": channel.name,
                     "count": count,
-                    "nextAttempt": backlog.next_attempt.map(rfc3339),
+                    "nextAttempt": backlog.next_attempt_at().map(rfc3339),
                 });
-                if let Some(next) = backlog.next_attempt {
+                if let Some(next) = backlog.next_attempt_at() {
                     let remaining = next.duration_since(observed_at).unwrap_or_default();
                     let seconds = remaining
                         .as_secs()
@@ -761,7 +810,9 @@ impl Dispatcher {
         }
         let mut state = self.lock();
         let mut count = 0;
+        let mut changed = false;
         for key in keys {
+            changed |= state.pending.channels.contains_key(key);
             for message in state.pending.drop_channel(key) {
                 count += 1;
                 self.record(
@@ -774,7 +825,7 @@ impl Dispatcher {
                 );
             }
         }
-        if count > 0 {
+        if changed {
             self.persist_pending(&mut state);
         }
         count
@@ -800,7 +851,10 @@ impl Dispatcher {
             server: settings.server_name.clone(),
             vars: BTreeMap::new(),
         };
-        let result = self.send_channel(channel, &message, &effective).await;
+        let result = self
+            .send_channel(channel, &message, &effective)
+            .await
+            .map_err(|error| error.message);
         let mut state = self.lock();
         match &result {
             Ok(()) => self.record(

@@ -13,6 +13,7 @@ use fake::{
 use fg_dns::{
     ProviderErrorKind, RecordType, UpsertAction, delete::delete_records, providers::alidns::AliDns,
 };
+use serde_json::{Value, json};
 
 /// 重新计算查询串签名并比对（去掉 Signature 参数后按同一算法重算）。
 fn verify_ali_query(req: &fake::RecordedRequest, secret: &str) {
@@ -260,7 +261,7 @@ async fn alidns_txt_add_delete() {
                 let list: Vec<serde_json::Value> = recs
                     .iter()
                     .map(|(id, v)| {
-                        serde_json::json!({"RecordId": id, "Value": format!("\"{v}\""), "Type": "TXT"})
+                        serde_json::json!({"RecordId": id, "RR": "_acme-challenge", "Value": format!("\"{v}\""), "Type": "TXT"})
                     })
                     .collect();
                 FakeResponse::json(
@@ -342,4 +343,238 @@ async fn alidns_delete_targets() {
     let n = delete_records(&p, &r).await.expect("delete telecom line");
     assert_eq!(n, 1);
     assert_eq!(*deleted.lock().expect("deleted"), vec!["r2".to_owned()]);
+}
+
+fn listed(id: &str, zone: &str, rr: &str, typ: &str, line: &str, value: &str) -> Value {
+    json!({"RecordId": id, "DomainName":zone, "RR":rr, "Type":typ, "Line":line, "Value":value})
+}
+
+fn paged(rows: Vec<Value>, total: usize, page_number: usize) -> FakeResponse {
+    FakeResponse::json(
+        200,
+        json!({"TotalCount":total,"PageNumber":page_number,"DomainRecords":{"Record":rows}})
+            .to_string(),
+    )
+}
+
+#[tokio::test]
+async fn alidns_ddns_mutates_only_the_exact_record_on_the_next_page() {
+    let first = (0..100)
+        .map(|idx| {
+            listed(
+                &format!("peer-{idx}"),
+                "other.example",
+                "www",
+                "A",
+                "default",
+                "192.0.2.1",
+            )
+        })
+        .collect::<Vec<_>>();
+    let srv = FakeServer::start(move |req| {
+        let params = req.query_pairs();
+        let get = |k: &str| {
+            params
+                .iter()
+                .find(|(key, _)| key == k)
+                .map_or("", |(_, value)| value.as_str())
+        };
+        match get("Action") {
+            "DescribeSubDomainRecords" => {
+                assert_eq!(get("DomainName"), "example.test");
+                assert_eq!(get("SubDomain"), "www.example.test");
+                assert_eq!(get("PageSize"), "100");
+                match get("PageNumber") {
+                    "1" => paged(first.clone(), 101, 1),
+                    "2" => paged(
+                        vec![listed(
+                            "wanted",
+                            "EXAMPLE.TEST.",
+                            "WWW",
+                            "a",
+                            "default",
+                            "192.0.2.1",
+                        )],
+                        101,
+                        2,
+                    ),
+                    page => panic!("unexpected AliDNS page {page}"),
+                }
+            }
+            "UpdateDomainRecord" | "DeleteDomainRecord" => {
+                assert_eq!(get("RecordId"), "wanted");
+                FakeResponse::json(200, r#"{"RecordId":"wanted"}"#)
+            }
+            action => panic!("unexpected AliDNS action {action}"),
+        }
+    })
+    .await;
+    let p = AliDns::with_endpoint(creds("ak", "sk"), http(), &srv.url()).expect("provider");
+    let updated = rec("example.test", "www", RecordType::A, "192.0.2.2");
+    assert_eq!(
+        p.upsert(&updated).await.expect("exact update"),
+        UpsertAction::Updated
+    );
+    let deleted = rec("example.test", "www", RecordType::A, "192.0.2.1");
+    assert_eq!(
+        delete_records(&p, &deleted).await.expect("exact deletion"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn alidns_txt_cleanup_confines_zone_owner_type_line_and_value_across_pages() {
+    let mut first = vec![
+        listed(
+            "foreign-zone",
+            "other.example",
+            "_acme-challenge",
+            "TXT",
+            "default",
+            "proof",
+        ),
+        listed(
+            "foreign-owner",
+            "example.test",
+            "_other",
+            "TXT",
+            "default",
+            "proof",
+        ),
+        listed(
+            "foreign-type",
+            "example.test",
+            "_acme-challenge",
+            "CNAME",
+            "default",
+            "proof",
+        ),
+        listed(
+            "foreign-line",
+            "example.test",
+            "_acme-challenge",
+            "TXT",
+            "telecom",
+            "proof",
+        ),
+        listed(
+            "other-value",
+            "example.test",
+            "_acme-challenge",
+            "TXT",
+            "default",
+            r#"""proof"""#,
+        ),
+    ];
+    first.extend((5..100).map(|idx| {
+        listed(
+            &format!("peer-{idx}"),
+            "example.test",
+            "_acme-challenge",
+            "TXT",
+            "default",
+            "proof-other",
+        )
+    }));
+    let deleted = Mutex::new(false);
+    let srv = FakeServer::start(move |req| {
+        let params = req.query_pairs();
+        let get = |k: &str| {
+            params
+                .iter()
+                .find(|(key, _)| key == k)
+                .map_or("", |(_, value)| value.as_str())
+        };
+        match get("Action") {
+            "DescribeSubDomainRecords" => {
+                assert_eq!(get("DomainName"), "example.test");
+                assert_eq!(get("SubDomain"), "_acme-challenge.example.test");
+                let deleted = *deleted.lock().expect("deletion state");
+                match get("PageNumber") {
+                    "1" => paged(first.clone(), if deleted { 100 } else { 101 }, 1),
+                    "2" if !deleted => paged(
+                        vec![listed(
+                            "owned",
+                            "example.test",
+                            "_ACME-CHALLENGE",
+                            "TXT",
+                            "default",
+                            r#""proof""#,
+                        )],
+                        101,
+                        2,
+                    ),
+                    page => panic!("unexpected AliDNS page {page}"),
+                }
+            }
+            "DeleteDomainRecord" => {
+                assert_eq!(get("RecordId"), "owned");
+                let mut deleted = deleted.lock().expect("deletion state");
+                assert!(!*deleted, "cleanup must be idempotent");
+                *deleted = true;
+                FakeResponse::json(200, r#"{"RecordId":"owned"}"#)
+            }
+            action => panic!("unexpected AliDNS action {action}"),
+        }
+    })
+    .await;
+    let p = AliDns::with_endpoint(creds("ak", "sk"), http(), &srv.url()).expect("provider");
+    p.delete_txt("example.test", "_acme-challenge", "proof")
+        .await
+        .expect("cleanup");
+    p.delete_txt("example.test", "_acme-challenge", "proof")
+        .await
+        .expect("repeat cleanup");
+}
+
+#[tokio::test]
+async fn alidns_refuses_mutation_after_an_inconsistent_paginated_listing() {
+    let srv = FakeServer::start(move |req| {
+        let params = req.query_pairs();
+        let get = |k: &str| {
+            params
+                .iter()
+                .find(|(key, _)| key == k)
+                .map_or("", |(_, value)| value.as_str())
+        };
+        assert_eq!(get("Action"), "DescribeSubDomainRecords");
+        match get("PageNumber") {
+            "1" => paged(
+                (0..100)
+                    .map(|idx| {
+                        listed(
+                            &format!("record-{idx}"),
+                            "example.test",
+                            "www",
+                            "A",
+                            "default",
+                            "192.0.2.1",
+                        )
+                    })
+                    .collect(),
+                101,
+                1,
+            ),
+            "2" => paged(
+                vec![listed(
+                    "record-0",
+                    "example.test",
+                    "www",
+                    "A",
+                    "default",
+                    "192.0.2.1",
+                )],
+                101,
+                2,
+            ),
+            page => panic!("unexpected AliDNS page {page}"),
+        }
+    })
+    .await;
+    let p = AliDns::with_endpoint(creds("ak", "sk"), http(), &srv.url()).expect("provider");
+    let r = rec("example.test", "www", RecordType::A, "192.0.2.2");
+    assert_eq!(
+        p.upsert(&r).await.expect_err("unstable listing").kind,
+        ProviderErrorKind::Parse
+    );
 }

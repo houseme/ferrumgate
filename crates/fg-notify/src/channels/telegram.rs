@@ -14,7 +14,7 @@ pub(crate) async fn send(
     message: &Message,
     effective: &Effective,
     cancel: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<(), crate::channels::DeliveryError> {
     let url = format!("https://api.telegram.org/bot{}/sendMessage", config.token);
     let body = json!({
         "chat_id": config.chat_id,
@@ -34,7 +34,7 @@ pub(crate) async fn send(
     .await?;
     require_2xx(status)?;
     if !crate::channels::json_ok(&text) {
-        return Err("Telegram 返回失败".to_owned());
+        return Err("Telegram 返回失败".to_owned().into());
     }
     Ok(())
 }

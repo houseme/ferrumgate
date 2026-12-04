@@ -62,6 +62,159 @@ fn module_with(store: &ArcConfigStore, events: &EventBus, channel: Channel, rule
 type ArcConfigStore = std::sync::Arc<ConfigStore>;
 
 #[tokio::test]
+async fn webhook_retry_after_survives_restart_and_preserves_delivery_order() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = ConfigStore::open(dir.path()).expect("store");
+    let pending_path = store
+        .data_dir("notify")
+        .expect("notify dir")
+        .join("pending.json");
+    let first = AtomicBool::new(true);
+    let server = common::FakeHttp::start_with(move |_| {
+        if first.swap(false, Ordering::SeqCst) {
+            // The known error headers must survive an incomplete body.
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3\r\nContent-Length: 100\r\nConnection: close\r\n\r\n".to_vec()
+        } else {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        }
+    }).await;
+    let events = EventBus::default();
+    let channel = webhook_channel("ch1", &server.base);
+    let mut rule = auth_rule("rule1", &["ch1"]);
+    rule.template = "{marker}".into();
+    let event = |marker: &str| {
+        let mut event = Event::new(Kind::AuthFailed, "auth");
+        event.fields.push(("marker", marker.into()));
+        event
+    };
+    let config = FileConfig {
+        settings: fg_notify::Settings {
+            retries: Some(0),
+            ..Default::default()
+        },
+        channels: vec![channel],
+        rules: vec![rule],
+    };
+    store.save("notify", &config).expect("save notify.json");
+    let module = Module::new(store.clone(), events.clone(), Deps::default()).expect("module");
+    let dispatcher = module.dispatcher();
+    let (drain, handle) = running(module).await;
+    events.publish(event("first-delivery"));
+    common::wait_until(|| dispatcher.pending_total() == 1).await;
+
+    let checkpoint = PendingQueue::load(&pending_path).expect("persisted rate-limit checkpoint");
+    let head = checkpoint.channels["ch1"]
+        .messages
+        .front()
+        .expect("first queued item");
+    let now = SystemTime::now();
+    assert!(checkpoint.clone().take_due("ch1", now).is_none());
+    assert!(head.enqueued_at + Duration::from_secs(3) > now);
+    assert_eq!(
+        dispatcher
+            .history()
+            .last()
+            .expect("queued delivery")
+            .error
+            .as_deref(),
+        Some("HTTP 返回 429"),
+    );
+    drain.send(true).expect("drain original");
+    handle.await.expect("join original").expect("drained");
+
+    let module = Module::new(store.clone(), events.clone(), Deps::default()).expect("restart");
+    let dispatcher = module.dispatcher();
+    let (drain, handle) = running(module).await;
+    events.publish(event("second-delivery"));
+    common::wait_until(|| dispatcher.pending_total() == 2).await;
+    assert_eq!(
+        server.captured().len(),
+        1,
+        "no request before the recovered deadline"
+    );
+
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while dispatcher.pending_total() != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("automatic backfill resumes after the deadline");
+    let requests = server.captured();
+    assert_eq!(requests.len(), 3, "two queued messages sent once each");
+    assert!(requests[1].contains("first-delivery"));
+    assert!(requests[2].contains("second-delivery"));
+    assert!(
+        PendingQueue::load(&pending_path)
+            .expect("checkpoint after recovery")
+            .is_empty()
+    );
+    drain.send(true).expect("drain restarted module");
+    handle
+        .await
+        .expect("join restarted module")
+        .expect("drained");
+    server.stop();
+}
+
+#[tokio::test]
+async fn webhook_backfill_persists_provider_hold_beyond_ordinary_backoff() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = ConfigStore::open(dir.path()).expect("store");
+    let pending_path = store
+        .data_dir("notify")
+        .expect("notify dir")
+        .join("pending.json");
+    let server = common::FakeHttp::start_with(|_| {
+        b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 120\r\nContent-Length: 3\r\nConnection: close\r\n\r\nerr".to_vec()
+    })
+    .await;
+    let mut seeded = PendingQueue::default();
+    let started = SystemTime::now();
+    seeded.push(
+        "ch1",
+        PendingMessage {
+            enqueued_at: started,
+            event: "auth.failed".into(),
+            title: "initial backlog item".into(),
+            ..Default::default()
+        },
+    );
+    seeded.save(&pending_path).expect("seed pending queue");
+    let events = EventBus::default();
+    let module = module_with(
+        &store,
+        &events,
+        webhook_channel("ch1", &server.base),
+        auth_rule("rule1", &["ch1"]),
+    );
+    let dispatcher = module.dispatcher();
+    let (drain, handle) = running(module).await;
+    common::wait_until(|| !dispatcher.history().is_empty()).await;
+    let mut checkpoint = PendingQueue::load(&pending_path).expect("read checkpoint");
+    let backlog = &checkpoint.channels["ch1"];
+    let ordinary = backlog.next_attempt.expect("ordinary backoff");
+    let deadline = backlog.provider_not_before.expect("provider deadline");
+    assert!(deadline >= started + Duration::from_secs(120));
+    assert!(
+        deadline > ordinary,
+        "provider deadline must extend ordinary backoff"
+    );
+    assert!(checkpoint.take_due("ch1", ordinary).is_none());
+
+    events.publish(Event::new(Kind::AuthFailed, "auth"));
+    common::wait_until(|| dispatcher.pending_total() == 2).await;
+    assert_eq!(
+        server.captured().len(),
+        1,
+        "live deliveries honor the backfill hold"
+    );
+    drain.send(true).expect("drain");
+    handle.await.expect("join").expect("drained");
+    server.stop();
+}
+
+#[tokio::test]
 async fn pending_queue_persists_and_resumes() {
     // A queued message survives a "restart" (save → new queue from disk)
     // and is backfilled in order once the channel accepts again.

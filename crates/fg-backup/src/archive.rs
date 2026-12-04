@@ -71,6 +71,15 @@ pub struct ExtractedArchive {
     pub manifest: Option<ArchiveManifest>,
 }
 
+/// Metadata for an accepted top-level JSON file in a backup archive.
+#[derive(Debug, Serialize)]
+pub struct ArchiveFileMetadata {
+    /// Validated configuration filename.
+    pub name: String,
+    /// Length of the uncompressed JSON document in bytes.
+    pub size: usize,
+}
+
 /// Errors returned while packing or safely unpacking a backup archive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArchiveError {
@@ -392,6 +401,23 @@ pub fn unpack_and_validate(zip_bytes: &[u8]) -> Result<ExtractedArchive, Archive
     })?;
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(ExtractedArchive { entries, manifest })
+}
+
+/// Lists validated configuration entries without retaining decompressed documents.
+///
+/// # Errors
+/// Returns the same archive validation errors as [`unpack_and_validate`].
+pub fn inspect_and_validate(zip_bytes: &[u8]) -> Result<Vec<ArchiveFileMetadata>, ArchiveError> {
+    let mut files = Vec::new();
+    visit_validated_entries(zip_bytes, |entry| {
+        files.push(ArchiveFileMetadata {
+            name: entry.name,
+            size: entry.data.len(),
+        });
+        Ok::<_, ArchiveError>(())
+    })?;
+    files.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    Ok(files)
 }
 
 pub(crate) fn visit_validated_entries<E: From<ArchiveError>>(

@@ -24,6 +24,8 @@ pub mod limits {
     pub const MAX_COMMAND_LINE_BYTES: usize = 4096;
     /// Default and maximum concurrent control connections per listener.
     pub const MAX_CONNECTIONS: usize = 512;
+    /// Maximum number of ports in a new managed passive range.
+    pub const MAX_MANAGED_PASSIVE_PORTS: u32 = 512;
     /// Maximum concurrent blocking password checks and login root opens.
     pub const MAX_AUTH_CONCURRENCY: usize = 16;
     /// Streaming chunk size for RETR / STOR / APPE file transfers.

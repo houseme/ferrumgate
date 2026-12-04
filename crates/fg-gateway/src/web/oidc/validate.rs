@@ -52,6 +52,7 @@ pub enum ValidationError {
     DuplicateClientId(String),
     InvalidClientSecret { client_id: String, reason: String },
     PublicClientHasSecret(String),
+    PublicClientRefreshRotation(String),
     EmptyRedirectUris(String),
     InvalidRedirectUri { client_id: String, uri: String },
     InvalidAllowEntry { client_id: String, entry: String },
@@ -74,6 +75,9 @@ impl fmt::Display for ValidationError {
             }
             Self::PublicClientHasSecret(id) => {
                 write!(f, "公共 OIDC 客户端不能配置密钥：{id}")
+            }
+            Self::PublicClientRefreshRotation(id) => {
+                write!(f, "公共 OIDC 客户端不能启用刷新令牌轮换：{id}")
             }
             Self::EmptyRedirectUris(id) => {
                 write!(f, "OIDC 客户端 {id} 至少需要一个回调地址")
@@ -275,6 +279,9 @@ pub fn prepare_settings_with_cost(
         if !seen_ids.insert(id.clone()) {
             return Err(ValidationError::DuplicateClientId(id));
         }
+        if raw_client.public && raw_client.rotate_refresh_tokens {
+            return Err(ValidationError::PublicClientRefreshRotation(id));
+        }
 
         let name = raw_client.name.trim().to_owned();
         let remark = raw_client.remark.trim().to_owned();
@@ -326,6 +333,7 @@ pub fn prepare_settings_with_cost(
             name,
             secret,
             public: raw_client.public,
+            rotate_refresh_tokens: raw_client.rotate_refresh_tokens,
             redirect_uris,
             allow,
             remark,
@@ -548,12 +556,21 @@ mod tests {
                 name: "App 1".to_owned(),
                 secret: "short-secret-15".to_owned(),
                 public: false,
+                rotate_refresh_tokens: false,
                 redirect_uris: vec!["https://app.example.com/callback".to_owned()],
                 allow: vec![],
                 remark: String::new(),
             }],
             signing_key: String::new(),
         };
+        let mut public = base.clone();
+        public.clients[0].public = true;
+        public.clients[0].secret.clear();
+        public.clients[0].rotate_refresh_tokens = true;
+        assert!(matches!(
+            prepare_settings_with_cost(&public, None, 4),
+            Err(ValidationError::PublicClientRefreshRotation(id)) if id == "app1"
+        ));
         assert!(matches!(
             prepare_settings_with_cost(&base, None, 4),
             Err(ValidationError::InvalidClientSecret { .. })

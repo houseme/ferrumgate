@@ -47,7 +47,7 @@ pub const CODE_TTL_SECS: u64 = 120;
 pub const ACCESS_TOKEN_TTL_SECS: u64 = 3600;
 /// ID token lifetime (1 hour).
 pub const ID_TOKEN_TTL_SECS: u64 = 3600;
-/// Refresh token fixed lifetime from issuance (30 days, non-rotating).
+/// Refresh token fixed lifetime from initial issuance (30 days).
 pub const REFRESH_TOKEN_TTL_SECS: u64 = 30 * 24 * 3600;
 /// Re-authentication marker lifetime (30 minutes).
 pub const REAUTH_TTL_SECS: u64 = 30 * 60;
@@ -91,6 +91,9 @@ pub struct OidcClient {
     pub secret: String,
     /// Public client (no secret, PKCE S256 mandatory, no refresh tokens).
     pub public: bool,
+    /// Replace the refresh token after each successful confidential-client exchange.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rotate_refresh_tokens: bool,
     /// Exact verbatim callback URLs allowed for `redirect_uri`.
     pub redirect_uris: Vec<String>,
     /// Allowed shared users (`<username>` or `group:<groupname>`); empty = all shared users.
@@ -131,6 +134,7 @@ impl OidcClient {
             name: self.name.clone(),
             secret,
             public: self.public,
+            rotate_refresh_tokens: self.rotate_refresh_tokens,
             redirect_uris: self.redirect_uris.clone(),
             allow: self.allow.clone(),
             remark: self.remark.clone(),

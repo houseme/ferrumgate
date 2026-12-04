@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Args;
 use fg_admin::update::{
     MAX_CHECKSUMS_BODY, MAX_SIGNATURE_BODY, MAX_UPGRADE_ARCHIVE,
-    upgrade::download::{ReleaseLayout, inspect_release_tar_gz},
+    upgrade::download::{ReleaseLayout, inspect_release_tar_gz, stage_release_tar_gz_binary},
 };
 use fg_release_sig::ChecksumEntry;
 use serde::Serialize;
@@ -39,6 +39,15 @@ pub(super) struct VerifyReleaseArgs {
         ]
     )]
     expect_target: Option<String>,
+    /// Publish a verified root executable to a new private local file.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[arg(
+        long,
+        requires_all = ["expect_target", "inspect_layout"],
+        conflicts_with = "directory",
+        value_name = "PATH"
+    )]
+    prepare_binary: Option<PathBuf>,
     /// Emit one JSON document after all selected artifacts are verified.
     #[arg(long)]
     json: bool,
@@ -66,6 +75,8 @@ struct VerifiedArtifact<'a> {
     sha256: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     layout: Option<ReleaseLayout>,
+    #[serde(rename = "preparedBinary", skip_serializing_if = "Option::is_none")]
+    prepared_binary: Option<&'a str>,
 }
 
 pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
@@ -114,14 +125,41 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
                 "signed archive {name:?} does not match expected release target {target}"
             );
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let prepared_binary = args
+            .prepare_binary
+            .as_deref()
+            .map(|path| path.to_str().context("prepared binary path must be UTF-8"))
+            .transpose()?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let prepared_binary: Option<&str> = None;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let mut candidate = args
+            .prepare_binary
+            .as_deref()
+            .map(BinaryCandidate::new)
+            .transpose()?;
         let layout = read_regular(path, |file, metadata| {
             let size = metadata.len();
             if args.inspect_layout {
-                return inspect_verified_layout(file, size, entry).map(Some);
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let destination = candidate.as_mut().map(|candidate| &mut candidate.file);
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                let destination = None;
+                return inspect_verified_layout(file, size, entry, destination).map(Some);
             }
             verify_digest(file, size, entry)?;
             Ok(None)
         })?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(candidate) = candidate {
+            candidate.publish(
+                layout
+                    .as_ref()
+                    .context("missing release layout")?
+                    .binary_bytes,
+            )?;
+        }
         let digest = &entry.sha256;
         if args.json {
             print_report(
@@ -130,6 +168,7 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
                     filename: name,
                     sha256: digest,
                     layout,
+                    prepared_binary,
                 }],
             )?;
         } else {
@@ -139,6 +178,9 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
             println!("Verified {name:?} (minisign key {key_id}, SHA-256 {digest})");
             if let Some(layout) = layout {
                 println!("Layout {layout}");
+            }
+            if let Some(prepared_binary) = prepared_binary {
+                println!("Prepared executable {prepared_binary:?}");
             }
         }
     } else {
@@ -157,6 +199,7 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
                     filename: &entry.filename,
                     sha256: &entry.sha256,
                     layout: None,
+                    prepared_binary: None,
                 })
                 .collect();
             print_report(&key_id, &artifacts)?;
@@ -183,6 +226,7 @@ fn inspect_verified_layout(
     file: &mut File,
     size: u64,
     entry: &ChecksumEntry,
+    destination: Option<&mut File>,
 ) -> Result<ReleaseLayout> {
     ensure!(
         entry.filename.ends_with(".tar.gz"),
@@ -205,10 +249,117 @@ fn inspect_verified_layout(
     snapshot.rewind()?;
 
     let started = Instant::now();
-    inspect_release_tar_gz(snapshot, &entry.filename, || {
-        started.elapsed() >= LAYOUT_TIMEOUT
-    })
+    let cancelled = || started.elapsed() >= LAYOUT_TIMEOUT;
+    match destination {
+        Some(destination) => {
+            stage_release_tar_gz_binary(snapshot, &entry.filename, destination, cancelled)
+        }
+        None => inspect_release_tar_gz(snapshot, &entry.filename, cancelled),
+    }
     .context("inspect release archive layout")
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct BinaryCandidate {
+    parent: File,
+    directory: File,
+    file: File,
+    destination: PathBuf,
+    stage: tempfile::TempDir,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl BinaryCandidate {
+    fn new(destination: &Path) -> Result<Self> {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt as _};
+
+        use rustix::fs::{Mode, OFlags, fstat, open, openat};
+
+        let filename = destination
+            .file_name()
+            .context("name the prepared binary")?;
+        let parent_path = destination
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()
+            .context("resolve the prepared binary parent")?;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let parent = File::from(open(&parent_path, flags, Mode::empty())?);
+        ensure!(
+            fstat(&parent)?.st_mode & 0o022 == 0,
+            "prepared binary parent must be writable only by its owner"
+        );
+        let stage = tempfile::Builder::new()
+            .prefix(".ferrumgate-binary-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in(&parent_path)
+            .context("create a private binary staging directory")?;
+        let stage_name = stage.path().file_name().context("name the binary stage")?;
+        let directory = File::from(openat(&parent, stage_name, flags, Mode::empty())?);
+        let file = File::from(openat(
+            &directory,
+            "candidate",
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        Ok(Self {
+            parent,
+            directory,
+            file,
+            destination: parent_path.join(filename),
+            stage,
+        })
+    }
+
+    fn publish(self, size: u64) -> Result<()> {
+        use rustix::fs::{
+            AtFlags, Mode, RenameFlags, fchmod, fstat, fsync, lstat, renameat_with, statat,
+        };
+
+        ensure!(
+            self.file.metadata()?.len() == size,
+            "prepared binary differs from the inspected length"
+        );
+        fchmod(&self.file, Mode::RUSR | Mode::WUSR | Mode::XUSR)?;
+        self.file.sync_all().context("sync the prepared binary")?;
+        let anchored = fstat(&self.parent)?;
+        let parent_path = self
+            .destination
+            .parent()
+            .context("locate the binary parent")?;
+        let named = lstat(parent_path)?;
+        ensure!(
+            (named.st_dev, named.st_ino) == (anchored.st_dev, anchored.st_ino),
+            "prepared binary parent moved"
+        );
+        let written = fstat(&self.file)?;
+        let staged = statat(&self.directory, "candidate", AtFlags::SYMLINK_NOFOLLOW)?;
+        ensure!(
+            (staged.st_dev, staged.st_ino) == (written.st_dev, written.st_ino),
+            "prepared binary staging file changed"
+        );
+        let filename = self
+            .destination
+            .file_name()
+            .context("name the prepared binary")?;
+        renameat_with(
+            &self.directory,
+            "candidate",
+            &self.parent,
+            filename,
+            RenameFlags::NOREPLACE,
+        )
+        .context("publish prepared binary without overwriting")?;
+        drop(self.stage);
+        fsync(&self.parent).with_context(|| {
+            format!(
+                "prepared binary {} was published but parent synchronization failed",
+                self.destination.display()
+            )
+        })?;
+        Ok(())
+    }
 }
 
 fn verify_digest(file: &mut File, size: u64, entry: &ChecksumEntry) -> Result<()> {
