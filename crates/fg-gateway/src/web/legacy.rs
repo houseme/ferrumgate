@@ -263,12 +263,12 @@ async fn serve_http(
     ingress: Http1Ingress<'_>,
     mut drain: watch::Receiver<bool>,
 ) {
-    let write_policy = state
+    let write_idle = state
         .load()
         .web_listener(endpoint.0, endpoint.1)
-        .and_then(|listener| listener.client_write_idle)
-        .map(|limit| (limit, Arc::new(AtomicBool::new(false))));
-    let stream = IdleWrite::new(stream, write_policy.clone());
+        .and_then(|listener| listener.client_write_idle);
+    let upgraded = write_idle.map(|_| Arc::new(AtomicBool::new(false)));
+    let stream = IdleWrite::new(stream, write_idle, upgraded.clone());
     let tunnel = OnceLock::new();
     let result = {
         let service = service_fn(|mut request: hyper::Request<hyper::body::Incoming>| async {
@@ -328,7 +328,7 @@ async fn serve_http(
         return;
     }
     if let Some((tunnel, _permit)) = tunnel.into_inner() {
-        if let Some((_, upgraded)) = write_policy {
+        if let Some(upgraded) = upgraded {
             upgraded.store(true, Ordering::Relaxed);
         }
         // Keep the tunnel inside the accepted connection's task and deadline.
@@ -349,6 +349,11 @@ async fn serve_h2(
     tls_identity: ConnectionIdentity,
     mut drain: watch::Receiver<bool>,
 ) {
+    let write_idle = state
+        .load()
+        .web_listener(endpoint.0, endpoint.1)
+        .and_then(|listener| listener.client_write_idle);
+    let stream = IdleWrite::new(stream, write_idle, None);
     let service = service_fn(|request| {
         let current = state.load_full();
         let index = current.web_listener_index(endpoint.0, endpoint.1);

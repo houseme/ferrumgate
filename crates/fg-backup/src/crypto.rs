@@ -203,10 +203,10 @@ pub fn decrypt(data: &[u8], password: &str) -> Result<Vec<u8>, CryptoError> {
     decrypt_with_budget(data, password, None)
 }
 
-/// Preflight accepts the default scrypt work and memory costs or lower.
+/// Decrypts an archive using the default scrypt work and memory costs or lower.
 /// Legacy envelopes always use the default parameters.
 #[cfg(unix)]
-pub(crate) fn decrypt_for_preflight(data: &[u8], password: &str) -> Result<Vec<u8>, CryptoError> {
+pub fn decrypt_with_default_budget(data: &[u8], password: &str) -> Result<Vec<u8>, CryptoError> {
     const MAX_WORK: u64 =
         (1_u64 << DEFAULT_SCRYPT_LOG_N) * DEFAULT_SCRYPT_R as u64 * DEFAULT_SCRYPT_P as u64;
     decrypt_with_budget(data, password, Some(MAX_WORK))

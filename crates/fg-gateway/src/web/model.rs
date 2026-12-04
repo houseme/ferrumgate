@@ -114,7 +114,7 @@ pub struct Listener {
     /// Access port for interface links (0 = the listener port).
     pub access_port: u16,
     pub auto_firewall: bool,
-    /// HTTP/1 transport write idle limit in seconds. Zero leaves it disabled.
+    /// HTTP/1 and HTTP/2 transport write idle limit in seconds. Zero disables it.
     #[serde(skip_serializing_if = "skip_zero")]
     pub client_idle_write_secs: u32,
     pub sites: Vec<Site>,
@@ -135,7 +135,7 @@ pub struct ListenerBind {
 }
 
 impl Listener {
-    pub(crate) fn http1_write_idle(&self) -> Result<Option<Duration>, &'static str> {
+    pub(crate) fn transport_write_idle(&self) -> Result<Option<Duration>, &'static str> {
         let seconds = self.client_idle_write_secs;
         if seconds > 3_600 {
             return Err("clientIdleWriteSecs must be in 0..=3600");

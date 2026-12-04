@@ -243,12 +243,16 @@ struct ContainerDetails {
     resources: ResourceLimits,
     #[serde(default)]
     stop_available: bool,
+    #[serde(default)]
+    restart_available: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ContainerDetailState {
     status: String,
+    #[serde(default, deserialize_with = "api::read_utc_timestamp")]
+    started_at: Option<String>,
     oom_killed: bool,
     exit_code: i64,
     health: Option<ContainerHealth>,
@@ -763,13 +767,13 @@ pub fn DockerView(administrator: bool) -> impl IntoView {
     let read = RwSignal::new(InventoryRead::Idle);
     let selected = RwSignal::new(None::<Selection>);
     let selection_busy = RwSignal::new(false);
-    let stop_notice = RwSignal::new(None);
-    let stop = stop::Editor {
+    let action_notice = RwSignal::new(None);
+    let lifecycle = stop::Editor {
         containers,
         read,
         selected,
         busy: selection_busy,
-        notice: stop_notice,
+        notice: action_notice,
     };
     let can_read_selection =
         Memo::new(move |_| read.get() == InventoryRead::Ready && !selection_busy.get());
@@ -842,7 +846,7 @@ pub fn DockerView(administrator: bool) -> impl IntoView {
                 </div>
                 <div role="status">
                     {move || inventory_status(read.get(), containers.with(Option::is_some), "正在读取容器…")}
-                    {move || stop_notice.get().map(|message| view! { <p class="configuration-message">{message}</p> })}
+                    {move || action_notice.get().map(|message| view! { <p class="configuration-message">{message}</p> })}
                 </div>
                 {move || matching.with(|filtered| containers.with(|rows| rows.as_ref().map(|rows|
                     container_table(rows, filtered.as_deref().unwrap_or_default(), requested_page, select, can_read_selection),
@@ -854,11 +858,11 @@ pub fn DockerView(administrator: bool) -> impl IntoView {
                     let resource = target.kind.label();
                     let heading = format!("容器{resource} · {}", target.name);
                     let refresh_label = format!("刷新{resource}");
-                    let stop_action = match &selection.snapshot {
+                    let actions = match &selection.snapshot {
                         Load::Ready(ContainerSnapshot::Details(details))
-                            if administrator && stop::available(details, &target.id) =>
+                            if administrator =>
                         {
-                            Some(stop.view(target.clone(), can_read_selection))
+                            Some(lifecycle.view(target.clone(), details, can_read_selection))
                         }
                         _ => None,
                     };
@@ -882,7 +886,7 @@ pub fn DockerView(administrator: bool) -> impl IntoView {
                                 <button type="button" class="quiet" on:click=move |_| selected.set(None)>"关闭"</button>
                             </div>
                             <div class="perf-card-body">{snapshot}</div>
-                            {stop_action}
+                            {actions}
                         </section>
                     }
                 })
@@ -1821,6 +1825,7 @@ fn details_view(details: &ContainerDetails, summary: Option<&Container>) -> impl
     let ports = same_container.and_then(|row| row.ports.as_ref());
     let state = container_state_label(&details.state.status);
     let restarts = details.restart_count;
+    let started = details.state.started_at.clone();
     let exit_code = matches!(details.state.status.as_str(), "exited" | "dead")
         .then_some(details.state.exit_code);
     let oom = if details.state.oom_killed {
@@ -1865,6 +1870,10 @@ fn details_view(details: &ContainerDetails, summary: Option<&Container>) -> impl
             <div><dt>{image_label}</dt><dd style="overflow-wrap:anywhere">{image}</dd></div>
             <div><dt>{created_label}</dt><dd style="overflow-wrap:anywhere">{created}</dd></div>
             <div><dt>"状态"</dt><dd>{state}</dd></div>
+            {started.map(|datetime| {
+                let text = datetime.clone();
+                view! { <div><dt>"最近启动（UTC）"</dt><dd><time datetime=datetime>{text}</time></dd></div> }
+            })}
             <div><dt>"健康检查"</dt><dd>{health}</dd></div>
             {failures.map(|count| view! { <div><dt>"健康检查连续失败次数"</dt><dd>{count}</dd></div> })}
             <div><dt>"重启次数"</dt><dd>{restarts}</dd></div>

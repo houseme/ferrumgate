@@ -211,12 +211,12 @@ jobs:
             --version "$RELEASE_VERSION" \
             --out dist/artifacts
       # Fixture trust checks the actual archives without accessing release signing credentials.
-      - name: Verify packaged Linux and Windows archive layouts with fixture trust
+      - name: Verify packaged Linux, Windows and FreeBSD archive layouts with fixture trust
         env:
           FGATE_TEST_RELEASE_DIST: ${{ github.workspace }}/dist
         run: >-
           cargo test --locked --no-default-features --test release_verify_cli
-          packaged_linux_and_windows_releases_support_signed_layout_inspection -- --ignored --exact
+          packaged_linux_runner_releases_support_signed_layout_inspection -- --ignored --exact
       - name: Upload unsigned release artifacts
         id: upload-archives
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

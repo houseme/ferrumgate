@@ -218,7 +218,7 @@ pub fn validate(config: &FileConfig) -> Vec<Problem> {
                 reason: reason.to_owned(),
             });
         }
-        if let Err(reason) = listener.http1_write_idle() {
+        if let Err(reason) = listener.transport_write_idle() {
             problems.push(Problem {
                 field: field("clientIdleWriteSecs"),
                 reason: reason.to_owned(),

@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[cfg(all(feature = "mod-backup", any(target_os = "linux", target_os = "macos")))]
+mod backup_restore;
 mod bootstrap;
 #[cfg(feature = "mod-cron")]
 mod cron;
@@ -104,6 +106,9 @@ enum Command {
     },
     /// Verify a local release artifact against a signed checksum manifest.
     VerifyRelease(release_verify::VerifyReleaseArgs),
+    /// Recover a backup into a new private configuration directory.
+    #[cfg(all(feature = "mod-backup", any(target_os = "linux", target_os = "macos")))]
+    RestoreBackup(backup_restore::RestoreBackupArgs),
     /// Run the gateway and management API from a configuration directory.
     Run(RunOptions),
     /// Manage the system service.
@@ -338,6 +343,8 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::VerifyRelease(args) => release_verify::run(args),
+        #[cfg(all(feature = "mod-backup", any(target_os = "linux", target_os = "macos")))]
+        Command::RestoreBackup(args) => backup_restore::run(args).await,
         Command::Migrate {
             config,
             dir,

@@ -78,20 +78,76 @@ async fn command_env_carries_prefixed_uppercase() {
 #[tokio::test]
 async fn command_timeout_kills() {
     let program = sh_quote(&fixture());
-    let begun = std::time::Instant::now();
-    let outcome = exec::command::run(
-        &format!("{program} sleep 30"),
-        "slow",
-        Duration::from_millis(400),
-        &never_cancelled(),
-    )
-    .await;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fixture");
+    let address = listener.local_addr().expect("fixture address");
+    let run = tokio::spawn(async move {
+        exec::command::run(
+            // The shell exits while its child still owns the output pipes.
+            &format!("{program} hold {address} &"),
+            "slow",
+            Duration::from_secs(3),
+            &never_cancelled(),
+        )
+        .await
+    });
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("descendant connected before deadline")
+        .expect("accept fixture descendant");
+    let outcome = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("the command runner observed its timeout")
+        .expect("command runner joined");
     assert!(!outcome.success);
     assert!(outcome.output.contains("命令超时"), "{}", outcome.output);
-    assert!(
-        begun.elapsed() < Duration::from_secs(10),
-        "the child was killed, not waited out: {:?}",
-        begun.elapsed()
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), stream.read(&mut [0]))
+            .await
+            .expect("descendant released its socket")
+            .expect("read fixture socket"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn command_cancellation_kills_the_running_process_group() {
+    let program = sh_quote(&fixture());
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fixture");
+    let address = listener.local_addr().expect("fixture address");
+    let cancel = CancellationToken::new();
+    let run = tokio::spawn({
+        let cancel = cancel.clone();
+        async move {
+            exec::command::run(
+                &format!("{program} hold {address}; exit $?"),
+                "cancellable",
+                Duration::from_secs(30),
+                &cancel,
+            )
+            .await
+        }
+    });
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("descendant connected before deadline")
+        .expect("accept fixture descendant");
+    cancel.cancel();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("the command runner observed cancellation")
+        .expect("command runner joined");
+    assert!(!outcome.success);
+    assert!(outcome.output.contains("模块关闭"), "{}", outcome.output);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), stream.read(&mut [0]))
+            .await
+            .expect("descendant released its socket")
+            .expect("read fixture socket"),
+        0
     );
 }
 

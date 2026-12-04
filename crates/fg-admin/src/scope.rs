@@ -253,8 +253,10 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
             .strip_prefix("security/")
             .and_then(|item| item.split_once('/'))
             .is_some_and(|(action, id)| {
-                matches!(action, "container-start" | "container-stop")
-                    && !id.is_empty()
+                matches!(
+                    action,
+                    "container-start" | "container-stop" | "container-restart"
+                ) && !id.is_empty()
                     && !id.contains('/')
             })
     {
@@ -389,6 +391,7 @@ mod tests {
         for path in [
             "/api/docker/security/container-start/{id}",
             "/api/docker/security/container-stop/{id}",
+            "/api/docker/security/container-restart/{id}",
         ] {
             let access = required(&Method::POST, path);
             assert_eq!(access, Access::SessionOnly);

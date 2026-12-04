@@ -57,6 +57,9 @@ pub struct Settings {
     /// Full local Engine container IDs whose stop action is available to administrators.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stop_allowed_container_ids: Vec<String>,
+    /// Full local Engine container IDs whose restart action is available to administrators.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub restart_allowed_container_ids: Vec<String>,
 }
 
 impl Default for Settings {
@@ -69,6 +72,7 @@ impl Default for Settings {
             auto_check_hours: 0,
             start_allowed_container_ids: Vec::new(),
             stop_allowed_container_ids: Vec::new(),
+            restart_allowed_container_ids: Vec::new(),
         }
     }
 }

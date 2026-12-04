@@ -79,6 +79,7 @@ pub struct Deps {
 struct DispatchState {
     dedup: match_rules::Dedup,
     pending: PendingQueue,
+    pending_dirty: bool,
     history: History,
 }
 
@@ -114,6 +115,7 @@ impl Dispatcher {
             state: Mutex::new(DispatchState {
                 dedup: match_rules::Dedup::default(),
                 pending,
+                pending_dirty: false,
                 history: History::default(),
             }),
             pending_path,
@@ -308,11 +310,17 @@ impl Dispatcher {
         });
     }
 
-    /// Writes the pending queue file (atomic, 0600).
-    fn persist_pending(&self, state: &DispatchState) {
-        if let Err(error) = state.pending.save(&self.pending_path) {
-            tracing::warn!(%error, "persisting the notify pending queue failed");
-        }
+    /// Writes the pending queue and remembers a failed checkpoint so no later
+    /// backfill starts until the current in-memory queue is recoverable.
+    fn persist_pending(&self, state: &mut DispatchState) -> bool {
+        state.pending_dirty = match state.pending.save(&self.pending_path) {
+            Ok(()) => false,
+            Err(error) => {
+                tracing::warn!(%error, "persisting the notify pending queue failed");
+                true
+            }
+        };
+        !state.pending_dirty
     }
 
     /// One live delivery: the retry timeline (10s/30s/60s/…), then the
@@ -353,10 +361,16 @@ impl Dispatcher {
             }
             match self.send_channel(&channel, &message, &effective).await {
                 Ok(()) => {
-                    let had_backlog = self.lock().pending.has_backlog(&channel.key);
-                    {
+                    let had_backlog = {
                         let mut state = self.lock();
-                        state.pending.reset_wait(&channel.key);
+                        let backlog = state.pending.channels.get(&channel.key);
+                        let had_backlog = backlog.is_some_and(|queue| !queue.messages.is_empty());
+                        if backlog.is_some_and(|queue| {
+                            queue.next_attempt.is_some() || queue.wait_seconds != 0
+                        }) {
+                            state.pending.reset_wait(&channel.key);
+                            self.persist_pending(&mut state);
+                        }
                         self.record(
                             &mut state,
                             &channel.key,
@@ -365,9 +379,10 @@ impl Dispatcher {
                             attempt,
                             None,
                         );
-                    }
+                        had_backlog
+                    };
                     if had_backlog {
-                        self.kick.notify_waiters();
+                        self.kick.notify_one();
                     }
                     return;
                 }
@@ -443,7 +458,7 @@ impl Dispatcher {
             attempt,
             Some(last_error),
         );
-        self.persist_pending(&state);
+        self.persist_pending(&mut state);
     }
 
     /// The periodic backfill pass: drops expired/removed-channel backlog
@@ -464,7 +479,7 @@ impl Dispatcher {
         // messages, with failure records.
         let keys = {
             let mut state = self.lock();
-            let mut changed = false;
+            let mut changed = state.pending_dirty;
             let live: std::collections::BTreeSet<&str> = config
                 .channels
                 .iter()
@@ -513,8 +528,8 @@ impl Dispatcher {
                     changed = true;
                 }
             }
-            if changed {
-                self.persist_pending(&state);
+            if changed && !self.persist_pending(&mut state) {
+                return;
             }
             state.pending.channel_keys()
         };
@@ -522,7 +537,6 @@ impl Dispatcher {
         // Phase 2 (unlocked sends): per channel, earliest first, stop on
         // the first failure (the next attempt waits doubled).
         for key in keys {
-            let mut changed = false;
             loop {
                 if self.root.is_cancelled() || self.outbound_restricted() {
                     break;
@@ -539,7 +553,11 @@ impl Dispatcher {
                         .iter()
                         .find(|channel| channel.key == key && channel.enable);
                     found.and_then(|channel| {
-                        let message = self.lock().pending.take_due(&key, now)?;
+                        let mut state = self.lock();
+                        if state.pending_dirty {
+                            return None;
+                        }
+                        let message = state.pending.take_due(&key, now)?;
                         let effective = self.effective_proxy(&live.settings, channel);
                         Some((channel.clone(), effective, message))
                     })
@@ -559,7 +577,7 @@ impl Dispatcher {
                 if head != Some(&message) {
                     break;
                 }
-                changed = true;
+                let sent = result.is_ok();
                 match result {
                     Ok(()) => {
                         state.pending.pop(&key);
@@ -575,13 +593,17 @@ impl Dispatcher {
                             1,
                             Some(error),
                         );
-                        break;
                     }
                 }
-            }
-            if changed {
-                let state = self.lock();
-                self.persist_pending(&state);
+                // Once a provider has acknowledged a send, persist its removal
+                // before attempting another item. A crash while a provider
+                // outcome is unknown can still replay that single message.
+                if !self.persist_pending(&mut state) {
+                    return;
+                }
+                if !sent {
+                    break;
+                }
             }
         }
     }
@@ -718,7 +740,7 @@ impl Dispatcher {
             );
         }
         if count > 0 {
-            self.persist_pending(&state);
+            self.persist_pending(&mut state);
         }
         count
     }
@@ -753,7 +775,7 @@ impl Dispatcher {
             }
         }
         if count > 0 {
-            self.persist_pending(&state);
+            self.persist_pending(&mut state);
         }
         count
     }
@@ -1308,7 +1330,7 @@ impl Module {
         let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             // Config changed: the next backfill pass re-checks channels and
             // retention.
-            on_change_dispatcher.kick.notify_waiters();
+            on_change_dispatcher.kick.notify_one();
         });
         let state = Arc::new(RoutesState {
             config: Arc::clone(&config),

@@ -6,9 +6,17 @@
 //! - `env`                       print taskName / FERRUMGATE_TASKNAME values
 //! - `sleep <seconds>`           sleep, then print `done`
 //! - `emit <bytes>`              print that many `x` characters
+//! - `emit-stderr`               print short stdout and stream UTF-8 stderr
+//! - `hold <address>`            keep a loopback socket open until peer EOF
 //! - `exit <code>`               exit with the code
 
-use std::{env, process, thread, time::Duration};
+use std::{
+    env,
+    io::{Read, Write},
+    net::TcpStream,
+    process, thread,
+    time::Duration,
+};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -41,6 +49,25 @@ fn main() {
             out.truncate(bytes);
             println!("{out}");
         }
+        Some("emit-stderr") => {
+            print!("stdout");
+            std::io::stdout().flush().expect("flush fixture stdout");
+            let chunk = "🦀".repeat(1024);
+            let mut stderr = std::io::stderr().lock();
+            for _ in 0..2048 {
+                stderr
+                    .write_all(chunk.as_bytes())
+                    .expect("write fixture stderr");
+            }
+        }
+        Some("hold") => {
+            let address = args.get(1).expect("loopback fixture address");
+            let mut stream = TcpStream::connect(address).expect("connect loopback fixture");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("set loopback fixture deadline");
+            let _ = stream.read(&mut [0]);
+        }
         Some("exit") => {
             let code: i32 = args
                 .get(1)
@@ -49,7 +76,9 @@ fn main() {
             process::exit(code);
         }
         _ => {
-            eprintln!("usage: fixture env|sleep <s>|emit <n>|exit <code>");
+            eprintln!(
+                "usage: fixture env|sleep <s>|emit <n>|emit-stderr|hold <address>|exit <code>"
+            );
             process::exit(2);
         }
     }

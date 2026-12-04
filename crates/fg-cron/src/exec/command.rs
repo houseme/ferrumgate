@@ -6,12 +6,21 @@
 //! The command string is user configuration and executed verbatim; access
 //! to this module's write scope is the authorization boundary (WP-62 §8).
 
+use std::io;
 use std::process::Stdio;
 use std::time::Duration;
 
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Child;
 use tokio_util::sync::CancellationToken;
 
+use crate::model::limits;
+
 use super::{Outcome, truncate_output};
+
+// This many bytes is enough to determine the retained character prefix even
+// when every character takes four bytes or the input contains invalid UTF-8.
+const OUTPUT_PREFIX_BYTES: usize = limits::OUTPUT_MAX_CHARS * 4;
 
 /// Environment injected into every command run: the literal `taskName`
 /// plus its uppercase form with the FerrumGate prefix (upstream used
@@ -21,9 +30,8 @@ pub fn env_pairs(task_name: &str) -> [(&'static str, &str); 2] {
 }
 
 /// Runs `command` via `sh -c` with the task environment, aborting after
-/// `timeout` or when `cancel` fires. The future owns the child handle,
-/// which is spawned with `kill_on_drop`: dropping the losing select branch
-/// (timeout or cancellation) kills the process.
+/// `timeout` or when `cancel` fires. Both pipes are drained concurrently with
+/// bounded capture. Dropping the run kills the child and, on Unix, its group.
 pub async fn run(
     command: &str,
     task_name: &str,
@@ -37,8 +45,8 @@ pub async fn run(
     if cancel.is_cancelled() {
         return canceled();
     }
-    let child = match spawn(command, task_name).await {
-        Ok(child) => child,
+    let mut process = match spawn(command, task_name).await {
+        Ok(child) => CommandChild(child),
         Err(error) => {
             return Outcome {
                 success: false,
@@ -46,14 +54,21 @@ pub async fn run(
             };
         }
     };
-    let waited = tokio::time::timeout(timeout, child.wait_with_output());
+    let stdout = process.0.stdout.take().expect("piped command stdout");
+    let stderr = process.0.stderr.take().expect("piped command stderr");
+    let waited = tokio::time::timeout(timeout, async {
+        let (stdout, stderr) = tokio::try_join!(drain_output(stdout), drain_output(stderr))?;
+        // Keep the PID reserved while a descendant still holds either pipe.
+        let status = process.0.wait().await?;
+        Ok::<_, io::Error>((status, stdout, stderr))
+    });
     tokio::select! {
         biased;
         _ = cancel.cancelled() => canceled(),
         result = waited => match result {
-            Ok(Ok(output)) => Outcome {
-                success: output.status.success(),
-                output: truncate_output(&merged_output(&output.stdout, &output.stderr)),
+            Ok(Ok((status, stdout, stderr))) => Outcome {
+                success: status.success(),
+                output: truncate_output(&merged_output(&stdout, &stderr)),
             },
             Ok(Err(error)) => Outcome {
                 success: false,
@@ -64,6 +79,36 @@ pub async fn run(
                 output: format!("命令超时（超过 {} 秒），已终止", timeout.as_secs().max(1)),
             },
         },
+    }
+}
+
+async fn drain_output(mut pipe: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+    let mut prefix = Vec::new();
+    (&mut pipe)
+        .take(OUTPUT_PREFIX_BYTES as u64)
+        .read_to_end(&mut prefix)
+        .await?;
+    tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
+    Ok(prefix)
+}
+
+struct CommandChild(Child);
+
+#[cfg(unix)]
+impl Drop for CommandChild {
+    fn drop(&mut self) {
+        use rustix::process::{Pid, Signal, kill_process_group};
+
+        // Child::id returns None after wait has reaped it. Signal the group
+        // only while the direct child still reserves the process-group ID.
+        if let Some(pid) = self
+            .0
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(Pid::from_raw)
+        {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
     }
 }
 
@@ -82,7 +127,7 @@ fn merged_output(stdout: &[u8], stderr: &[u8]) -> String {
 #[cfg(unix)]
 async fn spawn(command: &str, task_name: &str) -> std::io::Result<tokio::process::Child> {
     let mut cmd = tokio::process::Command::new("sh");
-    cmd.arg("-c").arg(command);
+    cmd.arg("-c").arg(command).process_group(0);
     apply_env(&mut cmd, task_name);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -118,7 +163,19 @@ fn apply_env(cmd: &mut tokio::process::Command, task_name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::limits;
+
+    #[tokio::test]
+    async fn command_capture_retains_only_the_byte_prefix() {
+        let output = "😀".repeat(limits::OUTPUT_MAX_CHARS + 50_000);
+        let mut pipe = output.as_bytes();
+        let prefix = drain_output(&mut pipe).await.unwrap();
+        assert_eq!(prefix.len(), OUTPUT_PREFIX_BYTES);
+        assert!(pipe.is_empty());
+        assert_eq!(
+            truncate_output(&String::from_utf8_lossy(&prefix)),
+            "😀".repeat(limits::OUTPUT_MAX_CHARS)
+        );
+    }
 
     #[test]
     fn command_output_truncated_4000() {

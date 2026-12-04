@@ -37,6 +37,7 @@
 //! | PUT | `/api/ddns/tasks/{key}/records/{record}/enable` | `{"enable":bool,"expected"?: saved record metadata}` | `{"ok":true}` — stage activation for the next restart, or `409` on metadata drift |
 //! | PUT | `/api/ddns/tasks/{key}/records/{record}/enable-conditional` | `{"enable":bool,"expected": saved record metadata}` | `{"ok":true}` — stage activation only if the saved record matches |
 //! | PUT | `/api/ddns/tasks/{key}/records/{record}/ttl` | `{"expected": saved record metadata, "ttl": integer}` | `{"ok":true}` — stage just the TTL, or `409` on metadata drift |
+//! | PUT | `/api/ddns/tasks/{key}/records/{record}/group` | `{"expected": saved record metadata, "group": string}` | `{"ok":true}` — stage just the group, or `409` on metadata drift |
 //! | POST | `/api/ddns/tasks/{key}/sync` | — | `{"ok":true,"changed":N,"results":[…]}` or `{"ok":true,"skipped":true}` while a round runs, or `500 {"error":…}` |
 //! | GET | `/api/ddns/tasks/{key}/secrets` | — | `{"credentials.id":…, "credentials.secret":…, "credentials.extra.<k>":…}` |
 //! | GET | `/api/ddns/settings` | — | normalized `Settings` |
@@ -185,6 +186,8 @@ pub(crate) fn mount_admin(
     let record_edit_worker = worker.clone();
     let record_ttl_store = store.clone();
     let record_ttl_worker = worker.clone();
+    let record_group_store = store.clone();
+    let record_group_worker = worker.clone();
     let record_store = store.clone();
     let record_worker = worker.clone();
     let conditional_record_store = store.clone();
@@ -456,6 +459,29 @@ pub(crate) fn mount_admin(
                 .await
             },
         )
+        .modeled_upload_route(
+            Method::PUT,
+            "/api/ddns/tasks/{key}/records/{record}/group",
+            "Stage only the group of an unchanged saved DDNS record for the next restart",
+            4096,
+            RouteModels::default()
+                .request::<ManagedRecordGroupEdit>()
+                .error_response(
+                    StatusCode::CONFLICT,
+                    "The observed record metadata or saved DDNS configuration has changed",
+                ),
+            move |Path((key, record)): Path<(String, String)>,
+                  ApiJson(edit): ApiJson<ManagedRecordGroupEdit>| async move {
+                if !valid_key(&key) || !valid_key(&record) {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+                }
+                with_managed_config(record_group_store, record_group_worker, move |store, raw, config| {
+                    let changed = stage_record_group(store, raw, config, &key, &record, edit)?;
+                    Ok((json!({"ok": true}), changed))
+                })
+                .await
+            },
+        )
         .route(
             Method::GET,
             "/api/ddns/settings",
@@ -721,6 +747,16 @@ struct ManagedRecordTtlEdit {
     expected: ManagedRecord,
     /// TTL in seconds. Zero retains the provider default.
     ttl: u32,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ManagedRecordGroupEdit {
+    /// The record metadata returned by the saved records endpoint.
+    expected: ManagedRecord,
+    /// The group name. An empty string clears it.
+    #[schemars(length(max = 64))]
+    group: String,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -1345,17 +1381,14 @@ fn stage_record_enable(
         record.enable = true;
         validate_staged_task(config.settings, task)?;
     }
-    update_managed_document(store, raw, |document| {
-        let entry = document
-            .get_mut("tasks")
-            .and_then(|tasks| tasks.get_mut(task_index))
-            .and_then(|task| task.get_mut("records"))
-            .and_then(|records| records.get_mut(record_index))
-            .and_then(Value::as_object_mut)
-            .ok_or_else(config_error)?;
-        entry.insert("enable".to_owned(), Value::from(enable));
-        Ok(())
-    })
+    update_managed_record_field(
+        store,
+        raw,
+        task_index,
+        record_index,
+        "enable",
+        enable.into(),
+    )
 }
 
 fn stage_record_ttl(
@@ -1373,6 +1406,42 @@ fn stage_record_ttl(
     if record.ttl == edit.ttl {
         return Ok(false);
     }
+    update_managed_record_field(store, raw, task_index, record_index, "ttl", edit.ttl.into())
+}
+
+fn stage_record_group(
+    store: &ConfigStore,
+    raw: &[u8],
+    config: FileConfig,
+    task_key: &str,
+    record_key: &str,
+    edit: ManagedRecordGroupEdit,
+) -> Result<bool, ApiError> {
+    if !valid_task_group(&edit.group) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid DDNS record group name",
+        ));
+    }
+    let group = edit.group.trim();
+    let (task_index, task) = unique_managed_task(config.tasks, task_key)?;
+    let record_index = unique_managed_record_index(&task.records, record_key)?;
+    let record = &task.records[record_index];
+    check_saved_record_metadata(record, &edit.expected)?;
+    if record.group.trim() == group {
+        return Ok(false);
+    }
+    update_managed_record_field(store, raw, task_index, record_index, "group", group.into())
+}
+
+fn update_managed_record_field(
+    store: &ConfigStore,
+    raw: &[u8],
+    task_index: usize,
+    record_index: usize,
+    field: &str,
+    value: Value,
+) -> Result<bool, ApiError> {
     update_managed_document(store, raw, |document| {
         let entry = document
             .get_mut("tasks")
@@ -1381,7 +1450,7 @@ fn stage_record_ttl(
             .and_then(|records| records.get_mut(record_index))
             .and_then(Value::as_object_mut)
             .ok_or_else(config_error)?;
-        entry.insert("ttl".to_owned(), Value::from(edit.ttl));
+        entry.insert(field.to_owned(), value);
         Ok(())
     })
 }

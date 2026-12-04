@@ -1,5 +1,6 @@
 use std::{
     net::SocketAddr,
+    path::Path,
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -13,9 +14,9 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
     net::{TcpListener, TcpStream, UdpSocket},
-    process::Command,
+    process::{Child, ChildStderr, Command},
     time::timeout,
 };
 
@@ -103,6 +104,189 @@ async fn exchange(
     .await?
 }
 
+async fn start_gateway(dir: &Path) -> Result<(Child, Lines<BufReader<ChildStderr>>, SocketAddr)> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["run", "--config-dir"])
+        .arg(dir)
+        .args(["--admin-listen", "127.0.0.1:0"])
+        .env_remove("FERRUMGATE_APPLY_DIR")
+        .env_remove("FERRUMGATE_LOG_LEVEL")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut lines = BufReader::new(child.stderr.take().context("fgate stderr")?).lines();
+    let address = timeout(DEADLINE, async {
+        while let Some(line) = lines.next_line().await? {
+            if line.contains("management ready")
+                && let Some(address) = line
+                    .split_whitespace()
+                    .find_map(|word| word.strip_prefix("listen="))
+            {
+                return Ok::<SocketAddr, anyhow::Error>(address.parse()?);
+            }
+        }
+        anyhow::bail!("management listener did not start")
+    })
+    .await??;
+    Ok((child, lines, address))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reordered_dual_transport_rules_reload_on_their_original_listeners() -> Result<()> {
+    async fn tcp_relay(
+        frontend: SocketAddr,
+        backend: &TcpListener,
+    ) -> Result<(TcpStream, TcpStream)> {
+        let mut client = timeout(DEADLINE, TcpStream::connect(frontend)).await??;
+        client.write_all(b"start").await?;
+        let (mut origin, _) = timeout(DEADLINE, backend.accept()).await??;
+        let mut message = [0; 5];
+        timeout(DEADLINE, origin.read_exact(&mut message)).await??;
+        assert_eq!(&message, b"start");
+        Ok((client, origin))
+    }
+
+    async fn udp_relay(client: &UdpSocket, backend: &UdpSocket) -> Result<SocketAddr> {
+        let mut message = [0; 6];
+        client.send(b"start").await?;
+        let (count, peer) = timeout(DEADLINE, backend.recv_from(&mut message)).await??;
+        assert_eq!(&message[..count], b"start");
+        backend.send_to(b"reply", peer).await?;
+        let count = timeout(DEADLINE, client.recv(&mut message)).await??;
+        assert_eq!(&message[..count], b"reply");
+        Ok(peer)
+    }
+
+    async fn udp_client(frontend: SocketAddr) -> Result<UdpSocket> {
+        let client = UdpSocket::bind("127.0.0.1:0").await?;
+        client.connect(frontend).await?;
+        Ok(client)
+    }
+
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash("Fixture-portforward-reorder$123", 4)?,
+            "sessionSecret": "fixture-session-secret-for-port-forwarding-reorder"
+        }),
+    )?;
+    let tokens = TokenManager::open(store.clone(), ["portforward".into()], Instant::now())?;
+    let (_, token) = tokens.create(
+        TokenInput {
+            name: "forwarding fixture".into(),
+            scopes: vec!["portforward:read".into(), "portforward:write".into()],
+            group: None,
+            disabled: false,
+            expires_at: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    drop(tokens);
+
+    let mut origins = Vec::new();
+    for _ in 0..3 {
+        let tcp = TcpListener::bind("127.0.0.1:0").await?;
+        let udp = UdpSocket::bind(tcp.local_addr()?).await?;
+        origins.push((tcp, udp));
+    }
+    let mut reservations = Vec::new();
+    let mut frontends = Vec::new();
+    let mut rules = Vec::new();
+    for (key, (origin, _)) in ["first", "second"].into_iter().zip(&origins) {
+        let tcp = TcpListener::bind("127.0.0.1:0").await?;
+        let frontend = tcp.local_addr()?;
+        let udp = UdpSocket::bind(frontend).await?;
+        reservations.push((tcp, udp));
+        frontends.push(frontend);
+        rules.push(json!({
+            "key": key,
+            "name": key,
+            "enable": true,
+            "protocols": ["tcp", "udp"],
+            "listen_address": "127.0.0.1",
+            "listen_ports": frontend.port().to_string(),
+            "target_addresses": [origin.local_addr()?.to_string()],
+        }));
+    }
+    store.save("portforward", &json!({"rules": rules}))?;
+    drop(reservations);
+    let (mut child, mut logs, admin) = start_gateway(directory.path()).await?;
+    let (mut tcp, mut origin) = tcp_relay(frontends[0], &origins[0].0).await?;
+    let udp = udp_client(frontends[0]).await?;
+    let original_peer = udp_relay(&udp, &origins[0].1).await?;
+
+    assert_eq!(
+        call_with_activation(
+            admin,
+            Method::PUT,
+            "/api/portforward/rules-order",
+            Some(&token),
+            Some(json!({"keys": ["second", "first"]})),
+        )
+        .await?,
+        (StatusCode::OK, json!({"ok": true}), None)
+    );
+    let (status, rules) = call(admin, Method::GET, RULES, Some(&token), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rules[0]["key"], "second");
+    let mut first = rules[1].clone();
+    first["target_addresses"] = json!([origins[2].0.local_addr()?.to_string()]);
+    assert_eq!(
+        call_with_activation(
+            admin,
+            Method::PUT,
+            "/api/portforward/rules/first",
+            Some(&token),
+            Some(first.clone()),
+        )
+        .await?,
+        (StatusCode::OK, first, Some("reload-or-restart".to_owned()))
+    );
+    assert!(
+        Command::new("kill")
+            .args(["-HUP", &child.id().context("fgate pid")?.to_string()])
+            .status()
+            .await?
+            .success()
+    );
+    timeout(DEADLINE, async {
+        while let Some(line) = logs.next_line().await? {
+            if line.contains("configuration reloaded") {
+                return Ok(());
+            }
+            if line.contains("configuration reload rejected") {
+                anyhow::bail!("forwarding reload rejected after rule reorder: {line}");
+            }
+        }
+        anyhow::bail!("fgate exited before forwarding reload")
+    })
+    .await??;
+
+    tcp.write_all(b"stayed").await?;
+    let mut message = [0; 6];
+    timeout(DEADLINE, origin.read_exact(&mut message)).await??;
+    assert_eq!(&message, b"stayed");
+    assert_eq!(udp_relay(&udp, &origins[0].1).await?, original_peer);
+    for (frontend, backend) in [(frontends[0], &origins[2]), (frontends[1], &origins[1])] {
+        let _relay = tcp_relay(frontend, &backend.0).await?;
+        udp_relay(&udp_client(frontend).await?, &backend.1).await?;
+    }
+    let (status, _, headers) =
+        call_with_headers(admin, Method::GET, SETTINGS, Some(&token), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[TCP_STARTUP_LISTENERS], "2");
+    assert_eq!(headers[UDP_STARTUP_LISTENERS], "2");
+    assert_eq!(headers[UDP_SESSION_USAGE], "3/1024");
+
+    child.kill().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_a_live_relay()
 -> Result<()> {
@@ -163,30 +347,7 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
     drop(reserved);
     drop(reserved_udp);
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
-        .args(["run", "--config-dir"])
-        .arg(directory.path())
-        .args(["--admin-listen", "127.0.0.1:0"])
-        .env_remove("FERRUMGATE_APPLY_DIR")
-        .env_remove("FERRUMGATE_LOG_LEVEL")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut lines = BufReader::new(child.stderr.take().context("fgate stderr")?).lines();
-    let admin = timeout(DEADLINE, async {
-        while let Some(line) = lines.next_line().await? {
-            if line.contains("management ready")
-                && let Some(address) = line
-                    .split_whitespace()
-                    .find_map(|word| word.strip_prefix("listen="))
-            {
-                return Ok::<SocketAddr, anyhow::Error>(address.parse()?);
-            }
-        }
-        anyhow::bail!("management listener did not start")
-    })
-    .await??;
+    let (mut child, mut lines, admin) = start_gateway(directory.path()).await?;
 
     assert_eq!(
         call(admin, Method::GET, RULES, None, None).await?.0,

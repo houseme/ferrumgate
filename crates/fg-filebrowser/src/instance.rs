@@ -7,8 +7,10 @@
 
 use std::{
     collections::HashMap,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::SystemTime,
 };
 
 use tokio::sync::Mutex as AsyncMutex;
@@ -55,13 +57,7 @@ impl ObservedExit {
             (None, Some(signal @ 1..)) => ExitTermination::Signal(signal),
             _ => return None,
         };
-        let timestamp = exit.at.duration_since(std::time::UNIX_EPOCH).ok()?;
-        let at = time::OffsetDateTime::from_unix_timestamp_nanos(
-            i128::try_from(timestamp.as_nanos()).ok()?,
-        )
-        .ok()?
-        .format(&time::format_description::well_known::Rfc3339)
-        .ok()?;
+        let at = rfc3339(exit.at)?;
         Some(Self { at, termination })
     }
 }
@@ -94,6 +90,12 @@ pub(crate) struct VerifiedProgram {
     source: PathBuf,
     executable: PathBuf,
     _directory: tempfile::TempDir,
+}
+
+pub(crate) enum RestartError {
+    Busy,
+    Stale,
+    Failed,
 }
 
 impl InstanceRuntime {
@@ -324,6 +326,28 @@ impl InstanceRuntime {
         self.start(instance).await
     }
 
+    pub(crate) async fn restart_observed(
+        &self,
+        key: &str,
+        pid: NonZeroU32,
+        since: SystemTime,
+    ) -> Result<(), RestartError> {
+        let _op = self.op_lock.try_lock().map_err(|_| RestartError::Busy)?;
+        let process = self
+            .supervisors
+            .lock()
+            .expect("supervisors lock")
+            .get(key)
+            .filter(|supervisor| supervisor.program.is_some())
+            .map(|supervisor| Arc::clone(&supervisor.process))
+            .ok_or(RestartError::Stale)?;
+        match process.restart_if_current(pid, since).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(RestartError::Stale),
+            Err(_) => Err(RestartError::Failed),
+        }
+    }
+
     /// Card view of one instance (running state from fg-proc).
     pub fn status(&self, instance: &Instance) -> InstanceStatus {
         let mut status = InstanceStatus {
@@ -345,7 +369,7 @@ impl InstanceRuntime {
             status.restarts = state.restarts;
             status.last_exit = state.last_exit.and_then(ObservedExit::from_supervisor);
             status.failed = state.failed;
-            status.since = state.since.map(rfc3339)
+            status.since = state.since.and_then(rfc3339);
         }
         if status.failed.is_none() && instance.enable {
             status.failed = self
@@ -490,15 +514,10 @@ pub(crate) fn trusted_program(path: Option<&Path>, config_dir: &Path) -> Result<
     Ok(path)
 }
 
-fn rfc3339(time: std::time::SystemTime) -> String {
-    let seconds = time
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    match time::OffsetDateTime::from_unix_timestamp(seconds) {
-        Ok(time) => time
-            .format(&time::format_description::well_known::Rfc3339)
-            .unwrap_or_default(),
-        Err(_) => String::new(),
-    }
+fn rfc3339(time: SystemTime) -> Option<String> {
+    let timestamp = time.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::try_from(timestamp.as_nanos()).ok()?)
+        .ok()?
+        .format(&time::format_description::well_known::Rfc3339)
+        .ok()
 }

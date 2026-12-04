@@ -27,6 +27,9 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 tokio-util.workspace = true
 tracing.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
 [dev-dependencies]
 http-body-util.workspace = true
 hyper.workspace = true

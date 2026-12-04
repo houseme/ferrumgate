@@ -7,7 +7,7 @@ mod common;
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, SystemTime},
@@ -130,6 +130,101 @@ async fn pending_queue_persists_and_resumes() {
         );
         assert!(request.starts_with("POST /notify"), "{request}");
     }
+    server.stop();
+}
+
+#[tokio::test]
+async fn backfill_checkpoints_each_ack_and_resumes_after_write_failure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = ConfigStore::open(dir.path()).expect("store");
+    let pending_path = store
+        .data_dir("notify")
+        .expect("notify dir")
+        .join("pending.json");
+    let observations = Arc::new(Mutex::new(Vec::new()));
+    let observed = observations.clone();
+    let provider_queue = pending_path.clone();
+    let server = common::FakeHttp::start_with(move |request| {
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        if !request.contains("queued-title-") {
+            // A live delivery succeeds and kicks the normal backfill loop.
+            return ok.to_vec();
+        }
+        let mut observed = observed.lock().expect("provider observations");
+        let queue = PendingQueue::load(&provider_queue).expect("queue before send");
+        let backlog = &queue.channels["ch1"].messages;
+        observed.push((
+            backlog.len(),
+            backlog.front().expect("queue head").title.clone(),
+        ));
+        if observed.len() == 2 {
+            // The receiver confirms the second delivery while the target path
+            // starts rejecting atomic file replacement.
+            std::fs::rename(&provider_queue, provider_queue.with_extension("previous"))
+                .expect("preserve preceding checkpoint");
+            std::fs::create_dir(&provider_queue).expect("block the next checkpoint");
+        }
+        ok.to_vec()
+    })
+    .await;
+    let events = EventBus::default();
+    let mut queue = PendingQueue::default();
+    for index in 0..3 {
+        queue.push(
+            "ch1",
+            PendingMessage {
+                enqueued_at: SystemTime::now(),
+                event: "auth.failed".into(),
+                title: format!("queued-title-{index}"),
+                body: format!("body {index}"),
+            },
+        );
+    }
+    queue.save(&pending_path).expect("seed backlog");
+    let module = module_with(
+        &store,
+        &events,
+        webhook_channel("ch1", &server.base),
+        auth_rule("rule1", &["ch1"]),
+    );
+    let dispatcher = module.dispatcher();
+    let (drain_tx, handle) = running(module).await;
+    common::wait_until(|| dispatcher.pending_total() == 1).await;
+    assert_eq!(
+        *observations.lock().expect("provider observations"),
+        [
+            (3, "queued-title-0".to_owned()),
+            (2, "queued-title-1".to_owned()),
+        ],
+        "each acknowledged head is checkpointed before the next attempt",
+    );
+    assert_eq!(
+        server.captured().len(),
+        2,
+        "failed save stops the next send"
+    );
+    assert_eq!(
+        PendingQueue::load(&pending_path.with_extension("previous"))
+            .expect("last recoverable checkpoint")
+            .backlog("ch1"),
+        2,
+    );
+    std::fs::remove_dir(&pending_path).expect("allow checkpoint again");
+    events.publish(Event::new(Kind::AuthFailed, "auth"));
+    common::wait_until(|| dispatcher.pending_total() == 0).await;
+    {
+        let observed = observations.lock().expect("provider observations");
+        assert_eq!(observed.len(), 3, "no acknowledged message was sent again");
+        assert_eq!(observed[2], (1, "queued-title-2".to_owned()));
+    }
+    assert!(
+        PendingQueue::load(&pending_path)
+            .expect("final checkpoint")
+            .is_empty()
+    );
+    drain_tx.send(true).expect("drain");
+    handle.await.expect("join").expect("drained");
+    assert_eq!(server.captured().len(), 4);
     server.stop();
 }
 

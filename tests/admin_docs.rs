@@ -332,6 +332,11 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
             "put",
             "ddns:write",
         ),
+        (
+            "/api/ddns/tasks/{key}/records/{record}/group",
+            "put",
+            "ddns:write",
+        ),
         ("/api/docker/images", "get", "docker:read"),
         ("/api/docker/compose/projects", "get", "docker:read"),
         (
@@ -377,7 +382,16 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         assert!(markdown.contains(path));
         assert_eq!(operation["x-token-allowed"], false, "{path}");
         assert_eq!(operation["x-required-scope"], "!denied", "{path}");
-        assert_eq!(operation["x-upload-max-bytes"], 1024, "{path}");
+        assert_eq!(operation["x-upload-max-bytes"], 8192, "{path}");
+        let schema = &operation["requestBody"]["content"]["application/json"]["schema"];
+        let ancestors = &schema["properties"]["ancestors"];
+        assert_eq!(ancestors["items"]["type"], "string", "{path}");
+        let max_depth = if path.ends_with("webdav-list-child") {
+            7
+        } else {
+            8
+        };
+        assert_eq!(ancestors["maxItems"], max_depth, "{path}");
     }
     let file_stat = &spec["paths"]["/api/storage/mounts/{key}/webdav-file-stat"]["post"]["requestBody"]
         ["content"]["application/json"]["schema"];
@@ -428,11 +442,18 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
     for path in [
         "/api/docker/security/container-start/{id}",
         "/api/docker/security/container-stop/{id}",
+        "/api/docker/security/container-restart/{id}",
     ] {
         assert_eq!(spec["paths"][path]["post"]["x-required-scope"], "!denied");
         assert_eq!(spec["paths"][path]["post"]["x-token-allowed"], false);
+        assert!(spec["paths"][path]["post"]["responses"]["409"].is_object());
         assert!(markdown.contains(path));
     }
+    let restart = &spec["paths"]["/api/docker/security/container-restart/{id}"]["post"];
+    assert_eq!(
+        restart["requestBody"]["content"]["application/json"]["schema"]["required"],
+        serde_json::json!(["startedAt"])
+    );
     let native_storage_supported = cfg!(any(
         target_os = "linux",
         target_os = "android",
@@ -939,6 +960,12 @@ fn api_docs_exports_selected_filebrowser_and_notify_routes() -> Result<()> {
                 "put",
                 "filebrowser:write",
             ),
+            (
+                "filebrowser",
+                "/api/filebrowser/instances/{key}/restart",
+                "post",
+                "filebrowser:write",
+            ),
             ("notify", "/api/notify/history", "get", "notify:read"),
             ("notify", "/api/notify/settings", "put", "notify:write"),
         ] {
@@ -955,6 +982,16 @@ fn api_docs_exports_selected_filebrowser_and_notify_routes() -> Result<()> {
                 );
             } else {
                 assert!(spec["paths"][path].is_null(), "unexpected {path}");
+            }
+        }
+        if module == "filebrowser" {
+            let restart = &spec["paths"]["/api/filebrowser/instances/{key}/restart"]["post"];
+            assert_eq!(restart["x-upload-max-bytes"], 1024);
+            let schema = &restart["requestBody"]["content"]["application/json"]["schema"];
+            assert_eq!(schema["properties"]["expectedPid"]["minimum"], 1);
+            assert_eq!(schema["properties"]["expectedSince"]["format"], "date-time");
+            for status in ["400", "404", "409", "500", "503"] {
+                assert!(restart["responses"][status].is_object(), "{status}");
             }
         }
         assert!(spec["paths"]["/api/filebrowser/install"].is_null());

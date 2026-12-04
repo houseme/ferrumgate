@@ -9,8 +9,10 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    num::NonZeroU32,
     path::{Path as FsPath, PathBuf},
     sync::Arc,
+    time::{Duration, SystemTime},
 };
 
 use axum::{
@@ -21,13 +23,14 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
-use fg_admin::{ApiError, ApiJson, ApiRouter};
+use fg_admin::{ApiError, ApiJson, ApiRouter, RouteModels};
 use fg_config::ConfigStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, Semaphore};
 
 use crate::{
+    instance::RestartError,
     model::{FileConfig, Instance, limits},
     validate,
 };
@@ -266,6 +269,7 @@ pub(crate) fn mount_admin(
 ) -> ApiRouter {
     let instances = state.clone();
     let loaded = state.clone();
+    let restart = state.clone();
     let router = router
         .route(
             Method::GET,
@@ -296,6 +300,23 @@ pub(crate) fn mount_admin(
     let (policy_store, policy_worker) = (store.clone(), worker.clone());
     let (policy_save_store, policy_save_worker) = (store.clone(), worker.clone());
     router
+        .modeled_upload_route(
+            Method::POST,
+            "/api/filebrowser/instances/{key}/restart",
+            "Restart the observed File Browser instance from its verified program snapshot",
+            1024,
+            RouteModels::default()
+                .request::<RestartObservation>()
+                .response::<RestartReceipt>()
+                .error_response(StatusCode::BAD_REQUEST, "Invalid process observation or key")
+                .error_response(StatusCode::NOT_FOUND, "Instance is absent from loaded configuration")
+                .error_response(StatusCode::CONFLICT, "Process observation is stale or has no running verified program")
+                .error_response(StatusCode::INTERNAL_SERVER_ERROR, "Supervisor could not finish the restart")
+                .error_response(StatusCode::SERVICE_UNAVAILABLE, "File Browser process operation is busy"),
+            move |Path(key): Path<String>, ApiJson(observation): ApiJson<RestartObservation>| {
+                restart_managed_instance(restart, key, observation)
+            },
+        )
         .route(
             Method::GET,
             RUNTIME_POLICY_PATH,
@@ -470,6 +491,69 @@ impl From<&Instance> for RuntimePolicy {
 struct RuntimePolicyUpdate {
     expected: RuntimePolicy,
     policy: RuntimePolicy,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestartObservation {
+    /// PID of the running child in the instance status.
+    expected_pid: NonZeroU32,
+    /// UTC start time from the same instance status, including its fractional seconds.
+    #[schemars(extend("format" = "date-time"))]
+    expected_since: String,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+struct RestartReceipt {
+    /// The supervisor has spawned the replacement child.
+    ok: bool,
+}
+
+async fn restart_managed_instance(
+    state: Arc<RoutesState>,
+    key: String,
+    observation: RestartObservation,
+) -> Result<Json<RestartReceipt>, ApiError> {
+    if !validate::safe_key(&key) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+    }
+    let since = time::OffsetDateTime::parse(
+        &observation.expected_since,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()
+    .filter(|timestamp| timestamp.offset().is_utc())
+    .and_then(|timestamp| {
+        let seconds = u64::try_from(timestamp.unix_timestamp()).ok()?;
+        SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, timestamp.nanosecond()))
+    })
+    .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid process start time"))?;
+    managed_instance_index(&*state.config.read().await, &key)?;
+
+    // Finishing the supervisor transition must not depend on the HTTP client staying connected.
+    tokio::spawn(async move {
+        state
+            .runtime
+            .restart_observed(&key, observation.expected_pid, since)
+            .await
+    })
+    .await
+    .unwrap_or(Err(RestartError::Failed))
+    .map_err(|error| match error {
+        RestartError::Busy => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "File Browser process operation is busy",
+        ),
+        RestartError::Stale => ApiError::new(
+            StatusCode::CONFLICT,
+            "File Browser process changed or has no running verified program",
+        ),
+        RestartError::Failed => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "File Browser process restart failed",
+        ),
+    })?;
+    Ok(Json(RestartReceipt { ok: true }))
 }
 
 async fn save_instance_change(

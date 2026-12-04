@@ -14,6 +14,7 @@ pub mod backoff;
 pub mod output;
 
 use std::{
+    num::NonZeroU32,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
@@ -238,6 +239,34 @@ impl Supervisor {
         if self.inner.session.lock().await.is_some() {
             self.stop_locked().await?;
         }
+        self.spawn_locked().await
+    }
+
+    /// Restarts the current child with its existing specification if the observed PID and
+    /// start time match. Returns `false` without a stop signal if the observation is stale.
+    ///
+    /// # Errors
+    /// Returns an error if stopping or spawning the child fails.
+    pub async fn restart_if_current(
+        &self,
+        pid: NonZeroU32,
+        since: SystemTime,
+    ) -> Result<bool, SuperviseError> {
+        let _op = self.inner.op.lock().await;
+        {
+            let state = self.inner.state.lock().expect("state lock");
+            if !state.running || state.pid != Some(pid.get()) || state.since != Some(since) {
+                return Ok(false);
+            }
+            // Publish the stop before the automatic restart loop can replace the observed state.
+            self.signal_stop();
+        }
+        self.wait_stopped().await?;
+        self.spawn_locked().await?;
+        Ok(true)
+    }
+
+    async fn spawn_locked(&self) -> Result<(), SuperviseError> {
         let mut session = self.inner.session.lock().await;
         let (first_tx, first_rx) = oneshot::channel();
         let stop_gen = self.inner.stop_generation();
@@ -276,9 +305,17 @@ impl Supervisor {
     }
 
     async fn stop_locked(&self) -> Result<(), SuperviseError> {
+        self.signal_stop();
+        self.wait_stopped().await
+    }
+
+    fn signal_stop(&self) {
         self.inner
             .stop_tx
             .send_modify(|generation| *generation += 1);
+    }
+
+    async fn wait_stopped(&self) -> Result<(), SuperviseError> {
         let mut session = self.inner.session.lock().await;
         if let Some(handle) = session.as_mut() {
             let deadline = STOP_GRACE + KILL_GRACE + Duration::from_secs(1);

@@ -69,6 +69,7 @@ const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 const CHECK_BODY_LIMIT: usize = 64 * 1024;
 const CHECK_CA_LIMIT: usize = 16 * 1024;
 pub(crate) const DOWNLOAD_BODY_LIMIT: usize = 1024 * 1024;
+pub(crate) const MANAGED_COLLECTION_DEPTH: usize = 8;
 const MANAGED_LIST_LIMIT: usize = 256;
 const MANAGED_MEMBER_NAME_LIMIT: usize = 255;
 const MANAGED_LIST_BODY: &str = r#"<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/></D:prop></D:propfind>"#;
@@ -100,16 +101,16 @@ pub(crate) struct ManagedDavRange {
 }
 
 enum ManagedDavTarget<'a> {
-    Collection([Option<&'a str>; 2]),
+    Collection(&'a [String]),
     File {
-        parents: [Option<&'a str>; 2],
+        ancestors: &'a [String],
         name: &'a str,
     },
 }
 
 /// Checks the one configured HTTPS collection without opening a general remote filesystem.
 pub(crate) async fn check_managed_root(mount: &Mount) -> Result<(), FsError> {
-    let (client, target) = managed_endpoint(mount, ManagedDavTarget::Collection([None; 2]))?;
+    let (client, target) = managed_endpoint(mount, ManagedDavTarget::Collection(&[]))?;
     let xml = managed_propfind(&client, mount, &target, "0", PROPFIND_BODY).await?;
     let collection = extract_first_element(&xml, "multistatus").is_some_and(|multistatus| {
         extract_all_elements(&multistatus, "response")
@@ -119,24 +120,24 @@ pub(crate) async fn check_managed_root(mount: &Mount) -> Result<(), FsError> {
     collection.then_some(()).ok_or_else(check_failed)
 }
 
-/// Lists direct members of the configured HTTPS root or a collection up to two levels down.
+/// Lists direct members of the configured HTTPS root or a bounded descendant collection.
 pub(crate) async fn list_managed_collection(
     mount: &Mount,
-    parents: [Option<&str>; 2],
+    collection: &[String],
     max_entries: usize,
 ) -> Result<Vec<ManagedDavEntry>, FsError> {
-    let (client, target) = managed_endpoint(mount, ManagedDavTarget::Collection(parents))?;
+    let (client, target) = managed_endpoint(mount, ManagedDavTarget::Collection(collection))?;
     let xml = managed_propfind(&client, mount, &target, "1", MANAGED_LIST_BODY).await?;
     parse_managed_list(&xml, &target, max_entries.min(MANAGED_LIST_LIMIT))
 }
 
-/// Reads metadata for one regular file in the HTTPS root or a collection up to two levels down.
+/// Reads metadata for one regular file under the configured HTTPS root.
 pub(crate) async fn stat_managed_file(
     mount: &Mount,
-    parents: [Option<&str>; 2],
+    ancestors: &[String],
     name: &str,
 ) -> Result<ManagedDavFile, FsError> {
-    let (client, target) = managed_endpoint(mount, ManagedDavTarget::File { parents, name })?;
+    let (client, target) = managed_endpoint(mount, ManagedDavTarget::File { ancestors, name })?;
     let xml = managed_propfind(&client, mount, &target, "0", MANAGED_FILE_STAT_BODY).await?;
     parse_managed_file(&xml, &target, name, false).map(|(file, _)| file)
 }
@@ -145,10 +146,10 @@ pub(crate) async fn stat_managed_file(
 /// When WebDAV provides a strong validator, the read also requires that exact validator.
 pub(crate) async fn download_managed_file(
     mount: &Mount,
-    parents: [Option<&str>; 2],
+    ancestors: &[String],
     name: &str,
 ) -> Result<Vec<u8>, FsError> {
-    let (client, target) = managed_endpoint(mount, ManagedDavTarget::File { parents, name })?;
+    let (client, target) = managed_endpoint(mount, ManagedDavTarget::File { ancestors, name })?;
     let xml = managed_propfind(&client, mount, &target, "0", MANAGED_FILE_DOWNLOAD_BODY).await?;
     let (metadata, validator) = parse_managed_file(&xml, &target, name, true)?;
     let limit = DOWNLOAD_BODY_LIMIT as u64;
@@ -168,12 +169,12 @@ pub(crate) async fn download_managed_file(
 /// Reads one bounded byte range of the exact strongly validated WebDAV representation.
 pub(crate) async fn download_managed_range(
     mount: &Mount,
-    parents: [Option<&str>; 2],
+    ancestors: &[String],
     name: &str,
     range: &Range<u64>,
     expected_revision: Option<&str>,
 ) -> Result<ManagedDavRange, FsError> {
-    let (client, target) = managed_endpoint(mount, ManagedDavTarget::File { parents, name })?;
+    let (client, target) = managed_endpoint(mount, ManagedDavTarget::File { ancestors, name })?;
     let xml = managed_propfind(&client, mount, &target, "0", MANAGED_FILE_DOWNLOAD_BODY).await?;
     let (metadata, validator) = parse_managed_file(&xml, &target, name, true)?;
     let (Some(total_size), Some(validator)) = (metadata.size, validator) else {
@@ -323,15 +324,15 @@ fn managed_endpoint(
     if !target.path().ends_with('/') {
         target.set_path(&format!("{}/", target.path()));
     }
-    let (parents, file) = match member {
-        ManagedDavTarget::Collection(parents) => (parents, None),
-        ManagedDavTarget::File { parents, name } => (parents, Some(name)),
+    let (ancestors, file) = match member {
+        ManagedDavTarget::Collection(collection) => (collection, None),
+        ManagedDavTarget::File { ancestors, name } => (ancestors, Some(name)),
     };
-    let names = parents.into_iter().flatten().chain(file);
-    if names.clone().next().is_some() {
-        if !names.clone().all(valid_managed_child_name) {
-            return Err(FsError::PathTraversal("invalid WebDAV member name".into()));
-        }
+    let names = ancestors.iter().map(String::as_str).chain(file);
+    if ancestors.len() > MANAGED_COLLECTION_DEPTH || !names.clone().all(valid_managed_child_name) {
+        return Err(FsError::PathTraversal("invalid WebDAV member path".into()));
+    }
+    if !ancestors.is_empty() || file.is_some() {
         let mut segments = target
             .path_segments_mut()
             .map_err(|_| invalid_check_url())?;

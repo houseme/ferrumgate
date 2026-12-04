@@ -155,7 +155,7 @@ pub(crate) fn preflight_zip(
 ) -> Result<axum::body::Bytes, RestoreError> {
     check_payload_size(&raw_bytes)?;
     match password {
-        Some(password) => Ok(crypto::decrypt_for_preflight(&raw_bytes, password)?.into()),
+        Some(password) => Ok(crypto::decrypt_with_default_budget(&raw_bytes, password)?.into()),
         None if crypto::is_encrypted(&raw_bytes) => Err(RestoreError::PasswordRequired),
         None => Ok(raw_bytes),
     }

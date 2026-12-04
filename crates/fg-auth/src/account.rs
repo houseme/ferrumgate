@@ -572,6 +572,16 @@ impl AccountManager {
         self.save(next)
     }
 
+    /// Rotates the signing key in a restored account before the recovery copy is published.
+    /// Archived and later sessions from the original instance then both fail verification.
+    pub fn rotate_restored_sessions(&self) -> Result<()> {
+        let _writer = self.writer.lock().expect("account writer poisoned");
+        let mut next = self.snapshot.load().account.clone();
+        next.session_secret = random_urlsafe::<32>()?;
+        next.invalidate_sessions()?;
+        self.save(next)
+    }
+
     /// Replaces the administrator credentials after verifying the current password.
     /// Call from a bounded blocking worker.
     pub fn change_credentials(

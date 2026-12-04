@@ -2002,6 +2002,117 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     );
     assert_eq!(store.versions("ddns")?.len(), versions_before + 1);
 
+    let group_path = format!("{record_path}/group");
+    let group = json!({"expected": observed, "group": " 家庭网络 "}).to_string();
+    let malformed = json!({"expected": observed, "group": "bad\n"}).to_string();
+    let oversized = json!({"expected": observed, "group": "组".repeat(65)}).to_string();
+    let versions_before = store.versions("ddns")?.len();
+    for (credential, body, expected_status) in [
+        (None, group.as_str(), StatusCode::UNAUTHORIZED),
+        (Some(token.as_str()), group.as_str(), StatusCode::FORBIDDEN),
+        (
+            Some(writer.as_str()),
+            malformed.as_str(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            oversized.as_str(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            r#"{"group":"ops"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, headers, _) =
+            request_with_body(address, Method::PUT, &group_path, credential, Some(body)).await?;
+        assert_eq!(status, expected_status);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+    }
+    assert_eq!(
+        store.load_raw("ddns")?.as_deref(),
+        Some(after_enable.as_slice())
+    );
+    assert_eq!(store.versions("ddns")?.len(), versions_before);
+
+    let (status, headers, result) = request_with_body(
+        address,
+        Method::PUT,
+        &group_path,
+        Some(&writer),
+        Some(&group),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{result:?}");
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result)?,
+        json!({"ok": true})
+    );
+    let record = expected_document["tasks"]
+        .as_array_mut()
+        .context("saved tasks")?
+        .iter_mut()
+        .find(|task| task["key"] == "012345abcdef")
+        .context("saved task")?["records"]
+        .as_array_mut()
+        .context("saved records")?
+        .iter_mut()
+        .find(|record| record["key"] == "312345abcdef")
+        .context("saved record")?;
+    record["group"] = json!("家庭网络");
+    let after_group = store.load_raw("ddns")?.context("conditional grouping")?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&after_group)?,
+        expected_document
+    );
+    assert_eq!(
+        request(address, Method::GET, records_path, Some(&token))
+            .await?
+            .1,
+        active_before
+    );
+
+    // A stale retry must conflict even when its requested group is already saved.
+    assert_eq!(
+        request_with_body(
+            address,
+            Method::PUT,
+            &group_path,
+            Some(&writer),
+            Some(&group)
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT
+    );
+    let (status, saved) = request(address, Method::GET, saved_records_path, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let saved: Vec<Value> = serde_json::from_slice(&saved)?;
+    let observed = saved
+        .iter()
+        .find(|record| record["key"] == "312345abcdef")
+        .context("regrouped record")?;
+    assert_eq!(observed["group"], "家庭网络");
+    let unchanged = json!({"expected": observed, "group": "家庭网络"}).to_string();
+    let (status, headers, _) = request_with_body(
+        address,
+        Method::PUT,
+        &group_path,
+        Some(&writer),
+        Some(&unchanged),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(
+        store.load_raw("ddns")?.as_deref(),
+        Some(after_group.as_slice())
+    );
+    assert_eq!(store.versions("ddns")?.len(), versions_before + 1);
+
     child.kill().await?;
     Ok(())
 }

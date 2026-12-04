@@ -17,7 +17,7 @@ use fg_auth::{
     token::{TokenInput, TokenManager},
 };
 use fg_config::ConfigStore;
-use http_body_util::{BodyExt, Empty, Full};
+use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Response, StatusCode, body::Bytes, header, service::service_fn};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
@@ -49,6 +49,9 @@ const VOLUMES: &str = "/api/docker/volumes";
 const NETWORKS: &str = "/api/docker/networks";
 const START_ROUTE: &str = "/api/docker/security/container-start/{id}";
 const STOP_ROUTE: &str = "/api/docker/security/container-stop/{id}";
+const RESTART_ROUTE: &str = "/api/docker/security/container-restart/{id}";
+const PREVIOUS_START: &str = "2026-12-05T00:00:00.123456789Z";
+const NEXT_START: &str = "2026-12-05T00:01:00.987654321Z";
 const START_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const CONTAINER_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const SECOND_CONTAINER_ID: &str =
@@ -166,6 +169,16 @@ async fn request(
     path: &str,
     credential: Option<(header::HeaderName, &str)>,
 ) -> Result<(StatusCode, Bytes)> {
+    request_body(address, method, path, credential, None).await
+}
+
+async fn request_body(
+    address: SocketAddr,
+    method: Method,
+    path: &str,
+    credential: Option<(header::HeaderName, &str)>,
+    body: Option<Bytes>,
+) -> Result<(StatusCode, Bytes)> {
     timeout(DEADLINE, async {
         let stream = TcpStream::connect(address).await?;
         let (mut sender, conn) =
@@ -179,8 +192,11 @@ async fn request(
         if let Some((name, value)) = credential {
             req = req.header(name, value);
         }
+        if body.is_some() {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+        }
         let response = sender
-            .send_request(req.body(Empty::<Bytes>::new())?)
+            .send_request(req.body(Full::new(body.unwrap_or_default()))?)
             .await?;
         Ok((
             response.status(),
@@ -1123,14 +1139,17 @@ async fn docker_actions_are_bound_to_explicit_containers_and_administrator_sessi
     let socket = directory.path().join("engine.sock");
     let listener = UnixListener::bind(&socket)?;
     let mode = Arc::new(AtomicUsize::new(0));
+    let restarts = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(Mutex::new(Vec::new()));
     let engine = tokio::spawn({
         let mode = mode.clone();
         let calls = calls.clone();
+        let restarts = restarts.clone();
         async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let mode = mode.clone();
                 let calls = calls.clone();
+                let restarts = restarts.clone();
                 tokio::spawn(async move {
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(
@@ -1138,6 +1157,7 @@ async fn docker_actions_are_bound_to_explicit_containers_and_administrator_sessi
                             service_fn(move |request: Request<hyper::body::Incoming>| {
                                 let mode = mode.load(Ordering::Relaxed);
                                 let calls = calls.clone();
+                                let restarts = restarts.clone();
                                 async move {
                                     let (parts, body) = request.into_parts();
                                     assert!(body.collect().await.unwrap().to_bytes().is_empty());
@@ -1159,6 +1179,10 @@ async fn docker_actions_are_bound_to_explicit_containers_and_administrator_sessi
                                                 StatusCode::NOT_FOUND,
                                                 "engine-private-error".into(),
                                             ),
+                                            10 if restarts.load(Ordering::Relaxed) != 0 => (
+                                                StatusCode::INTERNAL_SERVER_ERROR,
+                                                "engine-private-error".into(),
+                                            ),
                                             _ => (
                                                 StatusCode::OK,
                                                 json!({
@@ -1166,8 +1190,10 @@ async fn docker_actions_are_bound_to_explicit_containers_and_administrator_sessi
                                                     "State": {
                                                         "Status": if mode == 7 {"exited"} else {"running"},
                                                         "Running": mode != 7,
+                                                        "StartedAt": if mode == 8 && restarts.load(Ordering::Relaxed) != 0 {NEXT_START} else {PREVIOUS_START},
                                                     },
                                                     "stopAvailable": true,
+                                                    "restartAvailable": true,
                                                 })
                                                 .to_string(),
                                             ),
@@ -1180,12 +1206,16 @@ async fn docker_actions_are_bound_to_explicit_containers_and_administrator_sessi
                                                 format!("/containers/{id}/start")
                                             );
                                             assert!(parts.uri.query().is_none());
-                                        } else {
+                                        } else if parts.uri.path().ends_with("/stop") {
                                             assert_eq!(
                                                 parts.uri.path(),
                                                 format!("/containers/{id}/stop")
                                             );
                                             assert_eq!(parts.uri.query(), Some("t=5"));
+                                        } else {
+                                            assert_eq!(parts.uri.path(), format!("/containers/{id}/restart"));
+                                            assert_eq!(parts.uri.query(), Some("t=5"));
+                                            restarts.fetch_add(1, Ordering::Relaxed);
                                         }
                                         match mode {
                                             1 => (StatusCode::NOT_MODIFIED, String::new()),
@@ -1235,6 +1265,7 @@ async fn docker_actions_are_bound_to_explicit_containers_and_administrator_sessi
             "host": format!("unix://{}", socket.display()),
             "startAllowedContainerIds": [START_ID],
             "stopAllowedContainerIds": [SECOND_CONTAINER_ID.to_ascii_uppercase()],
+            "restartAllowedContainerIds": [SECOND_CONTAINER_ID.to_ascii_uppercase()],
         }),
     )?;
     let tokens = TokenManager::open(store, ["docker".into()], Instant::now())?;
@@ -1274,6 +1305,8 @@ async fn docker_actions_are_bound_to_explicit_containers_and_administrator_sessi
         let detail: Value = serde_json::from_slice(&body)?;
         assert_eq!(detail["id"], id);
         assert_eq!(detail["stopAvailable"], expected);
+        assert_eq!(detail["restartAvailable"], expected);
+        assert_eq!(detail["state"]["startedAt"], PREVIOUS_START);
         assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), [Method::GET]);
     }
     mode.store(0, Ordering::Relaxed);
@@ -1361,6 +1394,176 @@ async fn docker_actions_are_bound_to_explicit_containers_and_administrator_sessi
             );
         }
     }
+    let operation = &document["paths"][RESTART_ROUTE]["post"];
+    assert_eq!(operation["x-required-scope"], "!denied");
+    assert_eq!(operation["x-token-allowed"], false);
+    assert!(operation["responses"]["200"].is_object());
+    assert!(operation["responses"]["409"].is_object());
+    assert_eq!(operation["x-upload-max-bytes"], 256);
+    assert!(operation["requestBody"]["content"]["application/json"]["schema"]["properties"]["startedAt"].is_object());
+    let restart_path = RESTART_ROUTE.replace("{id}", SECOND_CONTAINER_ID);
+    let cookie = Some((header::COOKIE, admin_cookie.as_str()));
+    let (status, _) = request_body(
+        address,
+        Method::POST,
+        &restart_path,
+        cookie.clone(),
+        Some(json!({"startedAt": "a".repeat(256)}).to_string().into()),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    for (credential, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (
+            Some((header::AUTHORIZATION, bearer.as_str())),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Some((header::COOKIE, viewer_cookie.as_str())),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let (status, _) = request_body(
+            address,
+            Method::POST,
+            &restart_path,
+            credential,
+            Some(json!({"startedAt": PREVIOUS_START}).to_string().into()),
+        )
+        .await?;
+        assert_eq!(status, expected);
+    }
+    for (id, started_at, expected) in [
+        (
+            &SECOND_CONTAINER_ID[..12],
+            PREVIOUS_START,
+            StatusCode::BAD_REQUEST,
+        ),
+        (START_ID, PREVIOUS_START, StatusCode::FORBIDDEN),
+        (SECOND_CONTAINER_ID, "invalid", StatusCode::BAD_REQUEST),
+    ] {
+        let path = RESTART_ROUTE.replace("{id}", id);
+        let (status, _) = request_body(
+            address,
+            Method::POST,
+            &path,
+            cookie.clone(),
+            Some(json!({"startedAt": started_at}).to_string().into()),
+        )
+        .await?;
+        assert_eq!(status, expected);
+    }
+    assert!(calls.lock().unwrap().is_empty());
+
+    for (engine_mode, expected_start, expected_status, expected_calls, receipt) in [
+        (
+            2,
+            PREVIOUS_START,
+            StatusCode::BAD_GATEWAY,
+            &[Method::GET][..],
+            Value::Null,
+        ),
+        (
+            3,
+            PREVIOUS_START,
+            StatusCode::NOT_FOUND,
+            &[Method::GET],
+            Value::Null,
+        ),
+        (
+            4,
+            PREVIOUS_START,
+            StatusCode::NOT_FOUND,
+            &[Method::GET, Method::POST],
+            Value::Null,
+        ),
+        (
+            5,
+            PREVIOUS_START,
+            StatusCode::BAD_GATEWAY,
+            &[Method::GET, Method::POST],
+            Value::Null,
+        ),
+        (
+            7,
+            PREVIOUS_START,
+            StatusCode::CONFLICT,
+            &[Method::GET],
+            Value::Null,
+        ),
+        (
+            8,
+            NEXT_START,
+            StatusCode::CONFLICT,
+            &[Method::GET],
+            Value::Null,
+        ),
+        (
+            8,
+            PREVIOUS_START,
+            StatusCode::OK,
+            &[Method::GET, Method::POST, Method::GET],
+            json!(NEXT_START),
+        ),
+        (
+            9,
+            PREVIOUS_START,
+            StatusCode::OK,
+            &[Method::GET, Method::POST, Method::GET],
+            Value::Null,
+        ),
+        (
+            10,
+            PREVIOUS_START,
+            StatusCode::OK,
+            &[Method::GET, Method::POST, Method::GET],
+            Value::Null,
+        ),
+    ] {
+        restarts.store(0, Ordering::Relaxed);
+        mode.store(engine_mode, Ordering::Relaxed);
+        let (status, body) = request_body(
+            address,
+            Method::POST,
+            &format!("{restart_path}?t=-1&signal=SIGKILL"),
+            cookie.clone(),
+            Some(json!({"startedAt": expected_start}).to_string().into()),
+        )
+        .await?;
+        assert_eq!(status, expected_status, "engine mode {engine_mode}");
+        assert!(!String::from_utf8_lossy(&body).contains("engine-private-error"));
+        assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), expected_calls);
+        if status == StatusCode::OK {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body)?,
+                json!({"startedAt": receipt})
+            );
+        }
+    }
+    timeout(DEADLINE, async {
+        loop {
+            let (status, body) = request(
+                address,
+                Method::GET,
+                "/api/audit?module=docker&method=POST",
+                cookie.clone(),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK);
+            let page: Value = serde_json::from_slice(&body)?;
+            let entries = page["entries"].as_array().context("audit entries")?;
+            if entries.iter().any(|entry| {
+                entry["path"] == restart_path
+                    && entry["actor"] == "operator"
+                    && entry["status"] == 200
+                    && entry.get("detail").is_none()
+            }) {
+                break Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
     child.kill().await?;
     engine.abort();
     Ok(())

@@ -15,21 +15,27 @@ use tokio::{
     time::{Sleep, sleep},
 };
 
-/// Applies a deadline only while the HTTP/1 transport cannot write or flush.
+/// Applies a deadline only while the transport cannot write or flush.
 /// An idle keep-alive or a response waiting on its upstream body does not
 /// start the timer. The protocol driver can finish an upgrade before handing
 /// the socket to the tunnel, which owns its own connection lifetime.
 pub(super) struct IdleWrite<S> {
     stream: S,
-    policy: Option<(Duration, Arc<AtomicBool>)>,
+    limit: Option<Duration>,
+    upgraded: Option<Arc<AtomicBool>>,
     stalled: Option<Pin<Box<Sleep>>>,
 }
 
 impl<S> IdleWrite<S> {
-    pub(super) fn new(stream: S, policy: Option<(Duration, Arc<AtomicBool>)>) -> Self {
+    pub(super) fn new(
+        stream: S,
+        limit: Option<Duration>,
+        upgraded: Option<Arc<AtomicBool>>,
+    ) -> Self {
         Self {
             stream,
-            policy,
+            limit,
+            upgraded,
             stalled: None,
         }
     }
@@ -39,20 +45,28 @@ impl<S> IdleWrite<S> {
         cx: &mut Context<'_>,
         result: Poll<io::Result<T>>,
     ) -> Poll<io::Result<T>> {
-        let Some((limit, upgraded)) = self.policy.as_ref() else {
+        let Some(limit) = self.limit else {
             return result;
         };
-        if result.is_ready() || upgraded.load(Ordering::Relaxed) {
+        if result.is_ready()
+            || self
+                .upgraded
+                .as_ref()
+                .is_some_and(|upgraded| upgraded.load(Ordering::Relaxed))
+        {
             self.stalled = None;
             return result;
         }
-        let timer = self.stalled.get_or_insert_with(|| Box::pin(sleep(*limit)));
+        let timer = self.stalled.get_or_insert_with(|| Box::pin(sleep(limit)));
         match timer.as_mut().poll(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(()) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "HTTP/1 client write idle timeout",
-            ))),
+            Poll::Ready(()) => {
+                tracing::debug!(?limit, "HTTP client write idle timeout");
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "HTTP client write idle timeout",
+                )))
+            }
         }
     }
 }

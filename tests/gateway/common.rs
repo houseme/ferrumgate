@@ -386,22 +386,28 @@ impl Gateway {
         } else {
             legacy
         };
-        Self::spawn_config(dir, &serve_path, args).await
+        Self::spawn_config(dir, &serve_path, "info", args).await
     }
 
     #[cfg(unix)]
     pub async fn spawn_directory(dir: TempDir) -> Result<Self> {
+        Self::spawn_directory_with_log_level(dir, "info").await
+    }
+
+    #[cfg(unix)]
+    pub async fn spawn_directory_with_log_level(dir: TempDir, log_level: &str) -> Result<Self> {
         let path = dir.path().to_path_buf();
-        Self::spawn_config(dir, &path, &[]).await
+        Self::spawn_config(dir, &path, log_level, &[]).await
     }
 
     async fn spawn_config(
         dir: TempDir,
         serve_path: &Path,
+        log_level: &str,
         args: &[&std::ffi::OsStr],
     ) -> Result<Self> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
-            .args(["serve", "--log-level", "info", "--config"])
+            .args(["serve", "--log-level", log_level, "--config"])
             .arg(serve_path)
             .args(args)
             .env("TOKIO_WORKER_THREADS", "2")
@@ -557,6 +563,17 @@ impl Ca {
         alpn: &[u8],
         versions: &[&'static rustls::SupportedProtocolVersion],
     ) -> Result<TlsStream<TcpStream>> {
+        self.connect_tls(connect(addr).await?, name, alpn, versions)
+            .await
+    }
+
+    pub async fn connect_tls(
+        &self,
+        stream: TcpStream,
+        name: &str,
+        alpn: &[u8],
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> Result<TlsStream<TcpStream>> {
         let mut roots = RootCertStore::empty();
         roots.add(self.0.der().clone())?;
         let mut config =
@@ -568,7 +585,7 @@ impl Ca {
         let stream = timeout(
             DEADLINE,
             TlsConnector::from(Arc::new(config))
-                .connect(ServerName::try_from(name.to_owned())?, connect(addr).await?),
+                .connect(ServerName::try_from(name.to_owned())?, stream),
         )
         .await??;
         ensure!(

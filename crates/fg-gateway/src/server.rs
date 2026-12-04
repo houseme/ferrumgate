@@ -826,7 +826,7 @@ async fn serve_gateway(
             while hangup.recv().await.is_some() {
                 let candidate = async {
                     let previous = state.load_full();
-                    let next = if path.is_dir() {
+                    let mut next = if path.is_dir() {
                         crate::dir_config::load(
                             &path,
                             managed.clone(),
@@ -868,6 +868,12 @@ async fn serve_gateway(
                             retired.iter().all(watch::Sender::is_closed),
                             "previous Web listeners are still draining"
                         );
+                    }
+                    if directory_config {
+                        // The running listeners retain their original slots even
+                        // when the operator reorders rules in the saved file.
+                        order_forward_slots(&mut next.tcp_forward, &tcp_rules, |rule| rule.listen);
+                        order_forward_slots(&mut next.udp_forward, &udp_rules, |rule| rule.listen);
                     }
                     anyhow::ensure!(
                         next.settings == settings
@@ -999,6 +1005,18 @@ pub(crate) async fn bind_web_listener(
     socket.set_reuseaddr(true)?;
     socket.bind(binding.address)?;
     socket.listen(1024)
+}
+
+#[cfg(unix)]
+fn order_forward_slots<T>(next: &mut [T], startup: &[T], listen: impl Fn(&T) -> SocketAddr) {
+    let slots: std::collections::HashMap<_, _> = startup
+        .iter()
+        .enumerate()
+        .map(|(slot, rule)| (listen(rule), slot))
+        .collect();
+    // Unknown addresses sort after the original slots. The startup check
+    // rejects any additions, removals, duplicates, or incompatible settings.
+    next.sort_unstable_by_key(|rule| slots.get(&listen(rule)).copied().unwrap_or(startup.len()));
 }
 
 fn start<M: Module>(module: M, drain: watch::Receiver<bool>, tasks: &mut JoinSet<()>) {

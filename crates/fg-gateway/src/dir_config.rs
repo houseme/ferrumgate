@@ -309,7 +309,7 @@ async fn load_inner(
             authenticator,
             plain_http: listener.plain_http.mode(),
             client_write_idle: listener
-                .http1_write_idle()
+                .transport_write_idle()
                 .map_err(|reason| anyhow::anyhow!("webservice.json listener: {reason}"))?,
             extra_https_port: (listener.tls
                 && listener.http_port_mode != crate::web::model::PlainHttpMode::Serve)

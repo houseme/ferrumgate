@@ -8,12 +8,16 @@ use axum::{
     extract::{Path, Query},
     http::{Method, StatusCode},
 };
-use fg_admin::{ApiError, ApiRouter, RouteModels};
+use fg_admin::{ApiError, ApiJson, ApiRouter, RouteModels};
 use fg_config::{ConfigStore, Loaded};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::Value;
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::{
+    sync::{Mutex, OwnedMutexGuard, Semaphore},
+    time::timeout,
+};
 
 use crate::{
     CONFIG_NAME,
@@ -32,6 +36,7 @@ const MAX_ACTIVE_REQUESTS: usize = 4;
 const READ_DEADLINE: Duration = Duration::from_secs(3);
 const STOP_GRACE_SECS: u64 = 5;
 const STOP_DEADLINE: Duration = Duration::from_secs(7);
+const MAX_RESTART_BODY_BYTES: u64 = 256;
 const MAX_INFO_BYTES: usize = 256 * 1024;
 const MAX_CONTAINER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESOURCE_LIST_BYTES: usize = 4 * 1024 * 1024;
@@ -45,6 +50,8 @@ pub struct Inventory {
     requests: Arc<Semaphore>,
     start_allowed_ids: Arc<[String]>,
     stop_allowed_ids: Arc<[String]>,
+    restart_allowed_ids: Arc<[String]>,
+    action_locks: Arc<BTreeMap<String, Arc<Mutex<()>>>>,
     self_guard: Arc<SelfGuard>,
 }
 
@@ -58,6 +65,26 @@ enum ContainerAction {
 struct ContainerIdentity {
     #[serde(rename = "Id")]
     id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestartRequest {
+    /// The startedAt timestamp observed in the container detail.
+    started_at: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct RestartReceipt {
+    /// A later start observed on the same running container after the Engine acknowledged restart.
+    started_at: Option<String>,
+}
+
+enum RestartResult {
+    Missing,
+    Stale,
+    Applied,
 }
 
 #[derive(Serialize)]
@@ -268,7 +295,7 @@ struct ContainerDetails {
     #[serde(
         default,
         alias = "Created",
-        deserialize_with = "inspect_created_at",
+        deserialize_with = "inspect_timestamp",
         skip_serializing_if = "Option::is_none"
     )]
     created_at: Option<String>,
@@ -280,6 +307,8 @@ struct ContainerDetails {
     resources: ResourceLimits,
     #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
     stop_available: bool,
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    restart_available: bool,
 }
 
 fn inspect_image_id<'de, D: serde::Deserializer<'de>>(
@@ -291,15 +320,22 @@ fn inspect_image_id<'de, D: serde::Deserializer<'de>>(
         .map(|digest| format!("sha256:{}", digest.to_ascii_lowercase())))
 }
 
-fn inspect_created_at<'de, D: serde::Deserializer<'de>>(
+fn inspect_timestamp<'de, D: serde::Deserializer<'de>>(
     value: D,
 ) -> Result<Option<String>, D::Error> {
     Ok(Value::deserialize(value)?
         .as_str()
-        .filter(|value| value.len() <= 35)
-        .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok())
-        .and_then(|value| value.checked_to_offset(UtcOffset::UTC))
+        .and_then(parse_inspection_timestamp)
         .and_then(|value| value.format(&Rfc3339).ok()))
+}
+
+fn parse_inspection_timestamp(value: &str) -> Option<OffsetDateTime> {
+    if value.len() > 35 {
+        return None;
+    }
+    OffsetDateTime::parse(value, &Rfc3339)
+        .ok()?
+        .checked_to_offset(UtcOffset::UTC)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -313,12 +349,28 @@ struct InspectionState {
     paused: bool,
     #[serde(default, alias = "Restarting")]
     restarting: bool,
+    #[serde(
+        default,
+        alias = "StartedAt",
+        deserialize_with = "inspect_timestamp",
+        skip_serializing_if = "Option::is_none"
+    )]
+    started_at: Option<String>,
     #[serde(default, alias = "OOMKilled")]
     oom_killed: bool,
     #[serde(default, alias = "ExitCode")]
     exit_code: i64,
     #[serde(default, alias = "Health", skip_serializing_if = "Option::is_none")]
     health: Option<InspectionHealth>,
+}
+
+impl InspectionState {
+    fn is_running(&self) -> bool {
+        matches!(self.status, InspectionStatus::Running)
+            && self.running
+            && !self.paused
+            && !self.restarting
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -422,17 +474,31 @@ impl Inventory {
         );
         let client = DockerClient::from_host(host)
             .map_err(|_| anyhow!("Docker inventory cannot use Unix sockets on this platform"))?;
+        let start_allowed_ids = action_ids(
+            settings.start_allowed_container_ids,
+            "startAllowedContainerIds",
+        )?;
+        let stop_allowed_ids = action_ids(
+            settings.stop_allowed_container_ids,
+            "stopAllowedContainerIds",
+        )?;
+        let restart_allowed_ids = action_ids(
+            settings.restart_allowed_container_ids,
+            "restartAllowedContainerIds",
+        )?;
+        let action_locks = start_allowed_ids
+            .iter()
+            .chain(stop_allowed_ids.iter())
+            .chain(restart_allowed_ids.iter())
+            .map(|id| (id.clone(), Arc::new(Mutex::new(()))))
+            .collect();
         Ok(Some(Self {
             client,
             requests: Arc::new(Semaphore::new(MAX_ACTIVE_REQUESTS)),
-            start_allowed_ids: action_ids(
-                settings.start_allowed_container_ids,
-                "startAllowedContainerIds",
-            )?,
-            stop_allowed_ids: action_ids(
-                settings.stop_allowed_container_ids,
-                "stopAllowedContainerIds",
-            )?,
+            start_allowed_ids,
+            stop_allowed_ids,
+            restart_allowed_ids,
+            action_locks: Arc::new(action_locks),
             self_guard: Arc::new(SelfGuard::new(Arc::new(DefaultSelfDetector))),
         }))
     }
@@ -570,6 +636,7 @@ impl Inventory {
                     .error_response(StatusCode::BAD_REQUEST, "A full container ID is required")
                     .error_response(StatusCode::FORBIDDEN, forbidden)
                     .error_response(StatusCode::NOT_FOUND, "Container not found")
+                    .error_response(StatusCode::CONFLICT, "Container action already in progress")
                     .error_response(StatusCode::BAD_GATEWAY, "Docker Engine request failed")
                     .error_response(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -584,6 +651,44 @@ impl Inventory {
                 },
             );
         }
+        if !self.restart_allowed_ids.is_empty() {
+            let inventory = self.clone();
+            router = router.modeled_upload_route(
+                Method::POST,
+                "/api/docker/security/container-restart/{id}",
+                "Restart an explicitly allowed running Docker container at its observed start time",
+                MAX_RESTART_BODY_BYTES,
+                RouteModels::default()
+                    .request::<RestartRequest>()
+                    .response::<RestartReceipt>()
+                    .error_response(
+                        StatusCode::BAD_REQUEST,
+                        "A full ID and valid start time are required",
+                    )
+                    .error_response(StatusCode::FORBIDDEN, "Container restart is not allowed")
+                    .error_response(StatusCode::NOT_FOUND, "Container not found")
+                    .error_response(
+                        StatusCode::CONFLICT,
+                        "Container changed or another action is in progress",
+                    )
+                    .error_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "Restart JSON exceeds 256 bytes",
+                    )
+                    .error_response(StatusCode::BAD_GATEWAY, "Docker Engine request failed")
+                    .error_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Docker Engine request limit reached",
+                    )
+                    .error_response(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "Docker Engine request timed out",
+                    ),
+                move |Path(id): Path<String>, ApiJson(input): ApiJson<RestartRequest>| async move {
+                    inventory.restart_container(&id, input).await.map(Json)
+                },
+            );
+        }
         router
     }
 
@@ -592,13 +697,7 @@ impl Inventory {
         action: ContainerAction,
         id: &str,
     ) -> Result<StatusCode, ApiError> {
-        if id.len() != 64 || !valid_container_id(id) {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "Docker container ID must be 64 hex digits",
-            ));
-        }
-        let id = id.to_ascii_lowercase();
+        let id = full_action_id(id)?;
         let (allowed, forbidden, deadline) = match action {
             ContainerAction::Start => (
                 self.start_allowed_ids.binary_search(&id).is_ok(),
@@ -614,35 +713,45 @@ impl Inventory {
         if !allowed {
             return Err(ApiError::new(StatusCode::FORBIDDEN, forbidden));
         }
-        let applied = self
-            .engine_request(deadline, async {
-                // The Engine accepts IDs and names on the same path.
-                let path = format!("/containers/{id}/json");
-                let container: ContainerIdentity =
-                    match self.client.inventory_json(&path, MAX_CONTAINER_BYTES).await {
+        let action_lock = self.lock_action(&id)?;
+        let inventory = self.clone();
+        let applied = run_action(action_lock, async move {
+            inventory
+                .engine_request(deadline, async {
+                    // The Engine accepts IDs and names on the same path.
+                    let path = format!("/containers/{id}/json");
+                    let container: ContainerIdentity = match inventory
+                        .client
+                        .inventory_json(&path, MAX_CONTAINER_BYTES)
+                        .await
+                    {
                         Ok(container) => container,
                         Err(DockerError::Api { status: 404, .. }) => return Ok(false),
                         Err(error) => return Err(error),
                     };
-                if container.id != id {
-                    return Err(DockerError::Protocol(
-                        "Invalid Docker container identity".into(),
-                    ));
-                }
-                let path = match action {
-                    ContainerAction::Start => format!("/containers/{id}/start"),
-                    ContainerAction::Stop => format!("/containers/{id}/stop?t={STOP_GRACE_SECS}"),
-                };
-                match self.client.inventory_post_status(&path).await? {
-                    StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED => Ok(true),
-                    StatusCode::NOT_FOUND => Ok(false),
-                    status => Err(DockerError::Api {
-                        status: status.as_u16(),
-                        message: String::new(),
-                    }),
-                }
-            })
-            .await?;
+                    if container.id != id {
+                        return Err(DockerError::Protocol(
+                            "Invalid Docker container identity".into(),
+                        ));
+                    }
+                    let path = match action {
+                        ContainerAction::Start => format!("/containers/{id}/start"),
+                        ContainerAction::Stop => {
+                            format!("/containers/{id}/stop?t={STOP_GRACE_SECS}")
+                        }
+                    };
+                    match inventory.client.inventory_post_status(&path).await? {
+                        StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED => Ok(true),
+                        StatusCode::NOT_FOUND => Ok(false),
+                        status => Err(DockerError::Api {
+                            status: status.as_u16(),
+                            message: String::new(),
+                        }),
+                    }
+                })
+                .await
+        })
+        .await?;
         if applied {
             Ok(StatusCode::NO_CONTENT)
         } else {
@@ -654,10 +763,105 @@ impl Inventory {
     }
 
     fn stop_allowed(&self, id: &str) -> bool {
-        self.stop_allowed_ids
+        self.disruptive_action_allowed(&self.stop_allowed_ids, id)
+    }
+
+    fn disruptive_action_allowed(&self, allowed_ids: &[String], id: &str) -> bool {
+        allowed_ids
             .binary_search_by(|entry| entry.as_str().cmp(id))
             .is_ok()
             && !self.self_guard.is_self_container(id, &[])
+    }
+
+    fn lock_action(&self, id: &str) -> Result<OwnedMutexGuard<()>, ApiError> {
+        let lock = self.action_locks.get(id).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "Docker container action is not allowed",
+            )
+        })?;
+        lock.clone().try_lock_owned().map_err(|_| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "Docker container action already in progress",
+            )
+        })
+    }
+
+    async fn restart_container(
+        &self,
+        id: &str,
+        input: RestartRequest,
+    ) -> Result<RestartReceipt, ApiError> {
+        let id = full_action_id(id)?;
+        if !self.disruptive_action_allowed(&self.restart_allowed_ids, &id) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "Docker container restart is not allowed",
+            ));
+        }
+        let expected = parse_inspection_timestamp(&input.started_at).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Invalid Docker container start time",
+            )
+        })?;
+        let action_lock = self.lock_action(&id)?;
+        let inventory = self.clone();
+        run_action(action_lock, async move {
+            let result = inventory
+                .engine_request(STOP_DEADLINE, async {
+                    let Some(detail) = inventory.inspect_container(&id).await? else {
+                        return Ok(RestartResult::Missing);
+                    };
+                    if !detail.state.is_running()
+                        || detail
+                            .state
+                            .started_at
+                            .as_deref()
+                            .and_then(parse_inspection_timestamp)
+                            != Some(expected)
+                    {
+                        return Ok(RestartResult::Stale);
+                    }
+                    let path = format!("/containers/{id}/restart?t={STOP_GRACE_SECS}");
+                    match inventory.client.inventory_post_status(&path).await? {
+                        StatusCode::NO_CONTENT => Ok(RestartResult::Applied),
+                        StatusCode::NOT_FOUND => Ok(RestartResult::Missing),
+                        status => Err(DockerError::Api {
+                            status: status.as_u16(),
+                            message: String::new(),
+                        }),
+                    }
+                })
+                .await?;
+            match result {
+                RestartResult::Missing => Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "Docker container not found",
+                )),
+                RestartResult::Stale => Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "Docker container start or running state changed",
+                )),
+                RestartResult::Applied => {
+                    // The restart has been accepted even if the subsequent inspect fails.
+                    let started_at = inventory
+                        .read(inventory.inspect_container(&id))
+                        .await
+                        .ok()
+                        .flatten()
+                        .filter(|detail| detail.state.is_running())
+                        .and_then(|detail| detail.state.started_at)
+                        .filter(|value| {
+                            parse_inspection_timestamp(value)
+                                .is_some_and(|started| started > expected)
+                        });
+                    Ok(RestartReceipt { started_at })
+                }
+            }
+        })
+        .await
     }
 
     async fn info(&self) -> Result<EngineInfo, ApiError> {
@@ -693,33 +897,29 @@ impl Inventory {
 
     async fn container(&self, id: &str) -> Result<ContainerDetails, ApiError> {
         let id = normalize_container_id(id)?;
-        let path = format!("/containers/{id}/json");
-        let detail = self
-            .read(async {
-                let mut detail: ContainerDetails =
-                    match self.client.inventory_json(&path, MAX_CONTAINER_BYTES).await {
-                        Ok(detail) => detail,
-                        Err(DockerError::Api { status: 404, .. }) => return Ok(None),
-                        Err(error) => return Err(error),
-                    };
-                if detail.id.len() != 64
-                    || !valid_container_id(&detail.id)
-                    || !detail.id.starts_with(&id)
-                {
-                    return Err(DockerError::Protocol(
-                        "Invalid Docker container identity".into(),
-                    ));
-                }
-                detail.name = detail.name.filter(|name| valid_container_name(name));
-                detail.stop_available = self.stop_allowed(&detail.id)
-                    && matches!(detail.state.status, InspectionStatus::Running)
-                    && detail.state.running
-                    && !detail.state.paused
-                    && !detail.state.restarting;
-                Ok(Some(detail))
-            })
-            .await?;
+        let detail = self.read(self.inspect_container(&id)).await?;
         detail.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Docker container not found"))
+    }
+
+    async fn inspect_container(&self, id: &str) -> Result<Option<ContainerDetails>, DockerError> {
+        let path = format!("/containers/{id}/json");
+        let mut detail: ContainerDetails =
+            match self.client.inventory_json(&path, MAX_CONTAINER_BYTES).await {
+                Ok(detail) => detail,
+                Err(DockerError::Api { status: 404, .. }) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+        if detail.id.len() != 64 || !valid_container_id(&detail.id) || !detail.id.starts_with(id) {
+            return Err(DockerError::Protocol(
+                "Invalid Docker container identity".into(),
+            ));
+        }
+        detail.name = detail.name.filter(|name| valid_container_name(name));
+        detail.stop_available = detail.state.is_running() && self.stop_allowed(&detail.id);
+        detail.restart_available = detail.state.is_running()
+            && detail.state.started_at.is_some()
+            && self.disruptive_action_allowed(&self.restart_allowed_ids, &detail.id);
+        Ok(Some(detail))
     }
 
     async fn stats(&self, id: &str) -> Result<ContainerStats, ApiError> {
@@ -1078,6 +1278,30 @@ fn action_ids(mut ids: Vec<String>, field: &str) -> Result<Arc<[String]>> {
     Ok(ids.into())
 }
 
+fn full_action_id(id: &str) -> Result<String, ApiError> {
+    if id.len() != 64 || !valid_container_id(id) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Docker container ID must be 64 hex digits",
+        ));
+    }
+    Ok(id.to_ascii_lowercase())
+}
+
+async fn run_action<T: Send + 'static>(
+    lock: OwnedMutexGuard<()>,
+    action: impl Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    // The Engine can finish a submitted mutation when the HTTP caller disconnects.
+    // Keep the lock until the action and its bounded readback finish.
+    tokio::spawn(async move {
+        let _lock = lock;
+        action.await
+    })
+    .await
+    .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Docker action failed"))?
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1113,7 +1337,11 @@ mod tests {
         let oversized: Vec<String> = (0..=MAX_ACTION_ALLOWED_IDS)
             .map(|i| format!("{i:064x}"))
             .collect();
-        for field in ["startAllowedContainerIds", "stopAllowedContainerIds"] {
+        for field in [
+            "startAllowedContainerIds",
+            "stopAllowedContainerIds",
+            "restartAllowedContainerIds",
+        ] {
             for ids in [
                 vec!["a".repeat(12)],
                 vec!["b".repeat(64), "B".repeat(64)],
@@ -1132,14 +1360,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_cannot_target_the_gateway_even_if_allowlisted() -> Result<()> {
+    async fn disruptive_actions_cannot_target_the_gateway_even_if_allowlisted() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = ConfigStore::open(directory.path())?;
         let host = format!("unix://{}", directory.path().join("engine.sock").display());
         let id = "a".repeat(64);
         store.save(
             CONFIG_NAME,
-            &json!({ "host": host, "stopAllowedContainerIds": [id] }),
+            &json!({ "host": host, "stopAllowedContainerIds": [id], "restartAllowedContainerIds": [id] }),
         )?;
         let mut inventory = Inventory::configured(&store)?.expect("enabled inventory");
         inventory.self_guard = Arc::new(SelfGuard::new(Arc::new(
@@ -1150,6 +1378,78 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.status, StatusCode::FORBIDDEN);
+        let error = inventory
+            .restart_container(
+                &id,
+                RestartRequest {
+                    started_at: "2026-12-05T00:00:00Z".into(),
+                },
+            )
+            .await
+            .err()
+            .expect("restart must forbid the gateway");
+        assert_eq!(error.status, StatusCode::FORBIDDEN);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lifecycle_actions_share_the_same_container_lock() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        let host = format!("unix://{}", directory.path().join("engine.sock").display());
+        let id = "a".repeat(64);
+        let other = "b".repeat(64);
+        store.save(
+            CONFIG_NAME,
+            &json!({
+                "host": host,
+                "startAllowedContainerIds": [id, other],
+                "restartAllowedContainerIds": [id],
+            }),
+        )?;
+        let inventory = Inventory::configured(&store)?.expect("enabled inventory");
+        let held = inventory.lock_action(&id).expect("configured action lock");
+        assert!(inventory.lock_action(&other).is_ok());
+        let start = inventory
+            .container_action(ContainerAction::Start, &id)
+            .await
+            .unwrap_err();
+        assert_eq!(start.status, StatusCode::CONFLICT);
+        let restart = inventory
+            .restart_container(
+                &id,
+                RestartRequest {
+                    started_at: "2026-12-05T00:00:00Z".into(),
+                },
+            )
+            .await
+            .err()
+            .expect("restart must respect the in-flight lock");
+        assert_eq!(restart.status, StatusCode::CONFLICT);
+        drop(held);
+        assert!(inventory.lock_action(&id).is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_http_waiter_keeps_the_action_lock_until_completion() -> Result<()> {
+        use tokio::sync::oneshot;
+
+        let lock = Arc::new(Mutex::new(()));
+        let guard = Arc::clone(&lock).try_lock_owned()?;
+        let (entered, running) = oneshot::channel();
+        let (finish, release) = oneshot::channel::<()>();
+        let waiter = tokio::spawn(run_action(guard, async move {
+            let _ = entered.send(());
+            let _ = release.await;
+            Ok(())
+        }));
+        timeout(READ_DEADLINE, running).await??;
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert!(lock.try_lock().is_err());
+        finish.send(()).expect("action must outlive the waiter");
+        let _released = timeout(READ_DEADLINE, lock.lock()).await?;
         Ok(())
     }
 }

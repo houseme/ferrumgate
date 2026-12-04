@@ -31,6 +31,10 @@ use tokio::{
     time::timeout,
 };
 
+#[cfg(unix)]
+#[path = "../crates/fg-cron/tests/common/mod.rs"]
+mod command_fixture;
+
 const DEADLINE: Duration = Duration::from_secs(10);
 const TASK: &str = "012345abcdef";
 // .invalid is answered locally by the resolver as NXDOMAIN.
@@ -146,6 +150,55 @@ async fn request_with_credentials(
     let status = response.status();
     let data = timeout(DEADLINE, response.into_body().collect()).await??;
     Ok((status, serde_json::from_slice(&data.to_bytes())?))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cron_uses_the_bounded_command_summary_for_manual_runs_and_history() -> Result<()> {
+    let program = command_fixture::sh_quote(&command_fixture::fixture());
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash("Fixture-cron$123", 4)?,
+            "sessionSecret": "fixture-session-secret-for-cron-tests",
+        }),
+    )?;
+    store.save(
+        "cron",
+        &json!({"tasks": [{
+            "key": TASK,
+            "name": "Command output fixture",
+            "spec": "@every 1h",
+            "type": "command",
+            "command": format!("{program} emit-stderr"),
+        }]}),
+    )?;
+    let tokens = TokenManager::open(store, ["cron".into()], Instant::now())?;
+    let writer = token(&tokens, "write")?;
+    drop(tokens);
+
+    let (mut child, admin) = start(directory.path(), &[]).await?;
+    let (status, record) = request(
+        admin,
+        Method::POST,
+        &format!("/api/cron/tasks/{TASK}/run"),
+        Some(&writer),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    assert_eq!(record["success"], true);
+    assert_eq!(record["manual"], true);
+    let expected = format!("stdout\n{}", "🦀".repeat(3993));
+    assert_eq!(record["output"], expected);
+
+    let (status, tasks) = request(admin, Method::GET, "/api/cron/tasks", Some(&writer)).await?;
+    assert_eq!(status, StatusCode::OK, "{tasks}");
+    assert_eq!(tasks[0]["history"], json!([record]));
+    child.kill().await?;
+    Ok(())
 }
 
 #[tokio::test]

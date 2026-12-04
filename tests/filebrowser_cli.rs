@@ -529,6 +529,19 @@ async fn filebrowser_starts_only_the_configured_program_and_protects_management_
                 std::fs::read_to_string(store.dir().join("filebrowser/localfiles/config.json"))?;
             assert!(rendered.contains("${FILEBROWSER_ADMIN_PASSWORD}"));
             assert!(!rendered.contains("fixture-filebrowser-secret"));
+            let (status, _, _) = request(
+                address,
+                Method::POST,
+                "/api/filebrowser/instances/localfiles/restart",
+                Some(&writer),
+                Some(json!({"expectedPid": view["pid"], "expectedSince": view["since"]})),
+            )
+            .await?;
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "unpinned child cannot be restarted"
+            );
 
             let remark = "/api/filebrowser/instances/localfiles/remark";
             let payload = json!({ "remark": "  Shift handover  " });
@@ -797,6 +810,16 @@ async fn filebrowser_restarts_only_the_pinned_local_executable() -> Result<()> {
         },
         time::OffsetDateTime::now_utc(),
     )?;
+    let (_, writer) = tokens.create(
+        TokenInput {
+            name: "filebrowser-restart-writer".into(),
+            scopes: vec!["filebrowser:write".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        time::OffsetDateTime::now_utc(),
+    )?;
     drop(tokens);
     let port = std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
@@ -863,6 +886,86 @@ async fn filebrowser_restarts_only_the_pinned_local_executable() -> Result<()> {
     );
     assert!(!restarted.to_string().contains(&fingerprint));
     assert!(!restarted.to_string().contains(".filebrowser-program-"));
+    let restart_path = "/api/filebrowser/instances/localfiles/restart";
+    let observation = json!({"expectedPid": restarted["pid"], "expectedSince": restarted["since"]});
+    let stale_time =
+        json!({"expectedPid": restarted["pid"], "expectedSince": "2025-01-01T00:00:00Z"});
+    assert_eq!(
+        request(
+            address,
+            Method::POST,
+            restart_path,
+            Some(&reader),
+            Some(observation.clone())
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(
+            address,
+            Method::POST,
+            restart_path,
+            Some(&writer),
+            Some(stale_time)
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        read(address, "/api/filebrowser/instances", Some(&reader))
+            .await?
+            .1["instances"][0]["pid"],
+        restarted["pid"]
+    );
+    let (code, restart_gateway, _) = request(
+        address,
+        Method::PUT,
+        "/api/filebrowser/instances/localfiles/enable",
+        Some(&writer),
+        Some(json!({"enable":false})),
+    )
+    .await?;
+    assert_eq!(code, StatusCode::OK);
+    assert!(restart_gateway);
+    let staged = store.load_raw("filebrowser")?.context("staged disable")?;
+    let history = store.versions("filebrowser")?.len();
+    let (code, restart_gateway, receipt) = request(
+        address,
+        Method::POST,
+        restart_path,
+        Some(&writer),
+        Some(observation.clone()),
+    )
+    .await?;
+    assert_eq!(code, StatusCode::OK, "{receipt}");
+    assert!(!restart_gateway);
+    assert_eq!(receipt, json!({"ok":true}));
+    let previous = restarted["pid"].as_u64().context("prior pinned child")? as u32;
+    let restarted = status(address, Some(previous)).await?;
+    assert_eq!(restarted["running"], true, "{restarted}");
+    assert_eq!(restarted["enable"], true);
+    assert_eq!(restarted["runningProgramVerified"], true);
+    assert_eq!(restarted["lastExit"]["signal"], 15);
+    assert_eq!(
+        request(
+            address,
+            Method::POST,
+            restart_path,
+            Some(&writer),
+            Some(observation)
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        store.load_raw("filebrowser")?.as_deref(),
+        Some(staged.as_slice())
+    );
+    assert_eq!(store.versions("filebrowser")?.len(), history);
     timeout(DEADLINE, async {
         while TcpStream::connect(listener).await.is_err() {
             sleep(Duration::from_millis(50)).await;

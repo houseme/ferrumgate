@@ -2,8 +2,9 @@
 //! pending (backfill) queue with its persistence to
 //! `<config>/notify/pending.json`, and the bounded "recent deliveries"
 //! records. Everything here is clock-driven over plain data so tests can
-//! inject `SystemTime` values; file I/O is atomic (temp file + rename) and
-//! the file carries 0600 permissions because queued messages may contain
+//! inject `SystemTime` values; checkpoints synchronize the temporary file
+//! before atomic rename and the containing directory on Unix. The file
+//! carries 0600 permissions because queued messages may contain
 //! event details such as login source addresses.
 //!
 //! Retry timeline (upstream): the first retry waits 10 seconds, the second
@@ -373,7 +374,10 @@ impl PendingQueue {
                     .set_permissions(std::fs::Permissions::from_mode(0o600))?;
             }
             std::io::Write::write_all(&mut temp, &bytes)?;
+            temp.as_file().sync_all()?;
             temp.persist(path).map_err(|error| error.error)?;
+            #[cfg(unix)]
+            std::fs::File::open(temp_dir)?.sync_all()?;
             Ok(())
         };
         save().map_err(SaveError::Io)

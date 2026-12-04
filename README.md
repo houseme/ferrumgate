@@ -17,6 +17,16 @@ Unix 管理实例可用 `--admin-ui-dir <构建目录>` 加载部署方提供的
 
 目录模式支持显式 TCP 地址族监听、额外 HTTP 端口、代理站点按路径分流、静态文件流式 gzip、可选的小型代理响应 gzip、Nginx 和 Nginx Proxy Manager 配置导入，以及证书上传和轮换。站点支持批量分组、Prometheus 指标、可选响应日志和目录反代上传读空闲期限。通知设置、规则及渠道启停可在线管理，计划任务按全局时区调度并输出执行结果日志。Linux 和 macOS 可用 `fgate service install --dry-run` 预览服务配置。[配置与模块状态](docs/GATELY_PARITY_PLAN_ZH.md#17-进度跟踪表)
 
+## 离线恢复配置备份
+
+Linux 和 macOS 的 `mod-backup` 构建可把本地备份恢复到新的私有配置目录。选择由当前操作员控制的父目录，确保组及其他用户没有写权限。
+
+```bash
+fgate restore-backup --archive ./saved.zip --dir ./recovered --restore-credentials
+```
+
+加密备份使用 `--password-file <权限为 0600 的文件>`。命令校验归档、管理账号、令牌和网关配置，然后一次发布新目录。`--restore-credentials` 明确接受归档中的凭据和令牌，恢复副本会轮换管理会话签名密钥。目标路径须为空缺。备份仅包含顶层 JSON，运行前需按部署要求准备配置引用的证书、程序及其他文件。
+
 ## WebSocket
 
 在需要升级的 `[[routes]]` 内设置 `websocket = true`。TLS 入口使用 `wss://`。子协议、连接寿命和重连行为见 [WebSocket 配置](docs/EXECUTION.md#4-启用-websocket)。

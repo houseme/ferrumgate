@@ -5,11 +5,14 @@ use fg_release_sig::{KeyId, SecretKey, sha256_reader};
 
 #[cfg(unix)]
 #[test]
-#[ignore = "requires the Linux and Windows outputs of the native release packaging job"]
-fn packaged_linux_and_windows_releases_support_signed_layout_inspection() -> Result<()> {
+#[ignore = "requires the Linux, Windows and FreeBSD outputs of the Linux release packaging job"]
+fn packaged_linux_runner_releases_support_signed_layout_inspection() -> Result<()> {
     verify_packaged_release_layouts(&[
         ("linux", "amd64", "fgate", "elf"),
+        ("linux", "arm64", "fgate", "elf"),
+        ("linux", "arm", "fgate", "elf"),
         ("windows", "amd64", "fgate.exe", "pe"),
+        ("freebsd", "amd64", "fgate", "elf"),
     ])
 }
 

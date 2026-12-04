@@ -89,6 +89,120 @@ async fn h2_client(
 
 #[cfg(unix)]
 #[tokio::test]
+async fn directory_listener_h2_write_idle_closes_only_the_blocked_transport() -> Result<()> {
+    use serde_json::json;
+    use std::time::Duration;
+
+    const BODY_BYTES: u32 = 16 * 1024 * 1024;
+    let directory = tempfile::tempdir()?;
+    let files = tempfile::tempdir()?;
+    std::fs::File::create(files.path().join("body.bin"))?.set_len(BODY_BYTES.into())?;
+    let origin = Origin::spawn(|socket| {
+        serve_http(socket, |_| async {
+            tokio::time::sleep(Duration::from_millis(1_750)).await;
+            response("slow origin")
+        })
+    })
+    .await?;
+    let ca = Ca::new()?;
+    let identity = ca.identity_with_params(rcgen::CertificateParams::new(vec![
+        "idle.test".to_owned(),
+        "slow.test".to_owned(),
+    ])?)?;
+    std::fs::write(
+        directory.path().join("ssl.json"),
+        serde_json::to_vec(&json!({"certs":[{
+            "key":"fixture", "enable":true, "source":"upload", "remark":"h2-idle-write",
+            "certPem":identity.cert.pem(), "keyPem":identity.key.serialize_pem()
+        }]}))?,
+    )?;
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&json!({
+            "settings":{"enable":true},
+            "listeners":[{"key":"edge", "enable":true, "listenIp":"127.0.0.1",
+                "port":0, "tls":true, "clientIdleWriteSecs":1, "sites":[
+                    {"domains":["idle.test"], "siteType":"static", "root":files.path()},
+                    {"domains":["slow.test"], "siteType":"proxy", "targets":[format!("http://{}", origin.addr)]}
+                ]}],
+        }))?,
+    )?;
+    let mut gateway = Gateway::spawn_directory_with_log_level(directory, "debug").await?;
+
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.set_recv_buffer_size(4 * 1024)?;
+    let stream = ca
+        .connect_tls(
+            timeout(DEADLINE, socket.connect(gateway.addr)).await??,
+            "idle.test",
+            b"h2",
+            rustls::DEFAULT_VERSIONS,
+        )
+        .await?;
+    let (mut sender, mut connection) = timeout(
+        DEADLINE,
+        h2::client::Builder::new()
+            .initial_window_size(BODY_BYTES + 65_535)
+            .initial_connection_window_size(BODY_BYTES + 65_535)
+            .handshake::<_, Bytes>(stream),
+    )
+    .await??;
+    let (headers, _) = sender.send_request(
+        Request::builder()
+            .uri("https://idle.test/body.bin")
+            .body(())?,
+        true,
+    )?;
+    let response = timeout(DEADLINE, async {
+        tokio::select! {
+            response = headers => Ok(response?),
+            result = &mut connection => anyhow::bail!("H2 ended before response headers: {result:?}"),
+        }
+    })
+    .await??;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["content-length"], BODY_BYTES.to_string());
+
+    // Pause the first client driver with ample H2 flow-control credit. A
+    // second connection stays usable while its request waits on the origin.
+    let mut healthy = h2_client(ca.connect(gateway.addr, "slow.test", b"h2").await?).await?;
+    for _ in 0..2 {
+        let (reply, _) = healthy.send_request(h2_request("slow.test", false), true)?;
+        let reply = timeout(DEADLINE, reply).await??;
+        assert_eq!(reply.status(), 200);
+        assert_eq!(
+            timeout(DEADLINE, reply.into_body().data())
+                .await?
+                .unwrap()?,
+            "slow origin"
+        );
+    }
+
+    gateway.wait_log("HTTP client write idle timeout").await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let mut body = response.into_body();
+    let (bytes, interrupted) = timeout(DEADLINE, async {
+        let mut bytes = 0;
+        while let Some(chunk) = body.data().await {
+            match chunk {
+                Ok(chunk) => bytes += chunk.len(),
+                Err(_) => return (bytes, true),
+            }
+        }
+        (bytes, false)
+    })
+    .await?;
+    assert!(
+        interrupted && bytes < BODY_BYTES as usize,
+        "received {bytes} bytes"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn directory_proxy_upload_idle_preserves_other_h2_streams() -> Result<()> {
     use http_body_util::BodyExt as _;
     use serde_json::json;

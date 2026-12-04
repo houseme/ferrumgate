@@ -9,7 +9,7 @@
 //! - `POST /api/storage/mounts/{key}/test`
 //! - `POST /api/storage/mounts/{key}/webdav-check` (fixed HTTPS collection check)
 //! - `POST /api/storage/mounts/{key}/webdav-list` (read-only fixed HTTPS collection members)
-//! - `POST /api/storage/mounts/{key}/webdav-list-child` (read-only direct members of a collection up to two levels down)
+//! - `POST /api/storage/mounts/{key}/webdav-list-child` (read-only direct members of a bounded descendant collection)
 //! - `POST /api/storage/mounts/{key}/webdav-file-stat` (metadata for one file under the trusted root)
 //! - `POST /api/storage/mounts/{key}/webdav-file-download` (bounded attachment for one file under the trusted root)
 //! - `POST /api/storage/mounts/{key}/webdav-file-range` (bounded attachment for one exact, strongly validated byte range)
@@ -66,7 +66,10 @@ use tokio::{
 };
 
 use crate::{
-    fs::{ByteRange, FsError, join_segments, normalize_rel_path},
+    fs::{
+        ByteRange, FsError, join_segments, normalize_rel_path,
+        webdav::{MANAGED_COLLECTION_DEPTH, valid_managed_child_name},
+    },
     manager::{ManagerError, StorageManager},
     model::{Mount, MountKind, limits},
     validate,
@@ -74,6 +77,8 @@ use crate::{
 
 const WEBDAV_FILE_RANGE: &str = "x-ferrumgate-file-range";
 const WEBDAV_FILE_REVISION: &str = "x-ferrumgate-file-revision";
+// Covers the maximum number of names, JSON escaping and range parameters.
+const WEBDAV_PATH_BODY_LIMIT: u64 = 8192;
 
 /// The production surface includes confined local operations and fixed WebDAV root reads.
 pub(crate) fn mount_admin(
@@ -120,25 +125,24 @@ pub(crate) fn mount_admin(
     let router = router.modeled_upload_route(
         Method::POST,
         "/api/storage/mounts/{key}/webdav-list-child",
-        "List direct members of a directory up to two levels below the read-only HTTPS WebDAV root",
-        1024,
+        "List direct members of a directory up to eight levels below the read-only HTTPS WebDAV root",
+        WEBDAV_PATH_BODY_LIMIT,
         RouteModels::default().request::<WebDavChild>(),
         move |path: Result<Path<String>, PathRejection>,
               uri: Uri,
               ApiJson(child): ApiJson<WebDavChild>| async move {
-            use crate::fs::webdav::valid_managed_child_name;
-            if uri.query().is_some()
-                || !valid_managed_child_name(&child.name)
-                || !child.parent.as_deref().is_none_or(valid_managed_child_name)
-            {
+            let Some(mut target) = WebDavTarget::new(child.name, child.ancestors, child.parent, None)
+                .filter(|target| uri.query().is_none() && target.ancestors.len() < MANAGED_COLLECTION_DEPTH)
+            else {
                 return bad_request("WebDAV child listing requires valid directory names");
-            }
+            };
+            target.ancestors.push(target.name);
             managed_webdav(
                 remote,
                 remote_budget,
                 child_outbound,
                 path,
-                WebDavOperation::List(Some(child)),
+                WebDavOperation::List(Some(target.ancestors)),
             )
             .await
         },
@@ -149,17 +153,17 @@ pub(crate) fn mount_admin(
     let router = router.modeled_upload_route(
         Method::POST,
         "/api/storage/mounts/{key}/webdav-file-stat",
-        "Read metadata for one file in the read-only HTTPS WebDAV root or up to two named directories below it",
-        1024,
+        "Read metadata for one file in the read-only HTTPS WebDAV root or up to eight named directories below it",
+        WEBDAV_PATH_BODY_LIMIT,
         RouteModels::default()
             .request::<WebDavFile>()
             .response::<WebDavFileMetadata>(),
         move |path: Result<Path<String>, PathRejection>,
               uri: Uri,
               ApiJson(file): ApiJson<WebDavFile>| async move {
-            if uri.query().is_some() || !file.valid_names() {
+            let Some(file) = file.into_target().filter(|_| uri.query().is_none()) else {
                 return bad_request("WebDAV file metadata requires valid file and parent names");
-            }
+            };
             managed_webdav(
                 remote,
                 remote_budget,
@@ -176,8 +180,8 @@ pub(crate) fn mount_admin(
     let router = router.modeled_upload_route(
         Method::POST,
         "/api/storage/mounts/{key}/webdav-file-download",
-        "Download one verified file of at most 1 MiB from the read-only HTTPS WebDAV root or up to two named directories below it",
-        1024,
+        "Download one verified file of at most 1 MiB from the read-only HTTPS WebDAV root or up to eight named directories below it",
+        WEBDAV_PATH_BODY_LIMIT,
         RouteModels::default()
             .request::<WebDavFile>()
             .binary_response()
@@ -188,9 +192,9 @@ pub(crate) fn mount_admin(
               uri: Uri,
               headers: HeaderMap,
               ApiJson(file): ApiJson<WebDavFile>| async move {
-            if uri.query().is_some() || headers.contains_key(RANGE) || !file.valid_names() {
+            let Some(file) = file.into_target().filter(|_| uri.query().is_none() && !headers.contains_key(RANGE)) else {
                 return bad_request("WebDAV download requires valid file and parent names without a query or range");
-            }
+            };
             managed_webdav(
                 remote,
                 remote_budget,
@@ -207,8 +211,8 @@ pub(crate) fn mount_admin(
     let router = router.modeled_upload_route(
         Method::POST,
         "/api/storage/mounts/{key}/webdav-file-range",
-        "Read one strongly validated byte range of at most 1 MiB from the read-only HTTPS WebDAV root or up to two named directories below it",
-        1024,
+        "Read one strongly validated byte range of at most 1 MiB from the read-only HTTPS WebDAV root or up to eight named directories below it",
+        WEBDAV_PATH_BODY_LIMIT,
         RouteModels::default()
             .request::<WebDavFileRange>()
             .binary_response()
@@ -224,14 +228,11 @@ pub(crate) fn mount_admin(
               uri: Uri,
               headers: HeaderMap,
               ApiJson(range): ApiJson<WebDavFileRange>| async move {
-            let file = WebDavFile {
-                name: range.name,
-                parent: range.parent,
-                grandparent: range.grandparent,
-            };
-            if uri.query().is_some() || headers.contains_key(RANGE) || !file.valid_names() {
+            let Some(file) = WebDavTarget::new(range.name, range.ancestors, range.parent, range.grandparent)
+                .filter(|_| uri.query().is_none() && !headers.contains_key(RANGE))
+            else {
                 return bad_request("WebDAV range reads require valid names and a single range in JSON");
-            }
+            };
             if range.expected_revision.as_ref().is_some_and(|revision| {
                 revision.len() != 64
                     || !revision
@@ -265,8 +266,8 @@ pub(crate) fn mount_admin(
     let router = router.modeled_upload_route(
         Method::POST,
         "/api/storage/mounts/{key}/webdav-file-sha256",
-        "Compute SHA-256 for one verified file of at most 1 MiB from the read-only HTTPS WebDAV root or up to two named directories below it",
-        1024,
+        "Compute SHA-256 for one verified file of at most 1 MiB from the read-only HTTPS WebDAV root or up to eight named directories below it",
+        WEBDAV_PATH_BODY_LIMIT,
         RouteModels::default()
             .request::<WebDavFile>()
             .response::<WebDavFileDigest>()
@@ -276,9 +277,9 @@ pub(crate) fn mount_admin(
               uri: Uri,
               headers: HeaderMap,
               ApiJson(file): ApiJson<WebDavFile>| async move {
-            if uri.query().is_some() || headers.contains_key(RANGE) || !file.valid_names() {
+            let Some(file) = file.into_target().filter(|_| uri.query().is_none() && !headers.contains_key(RANGE)) else {
                 return bad_request("WebDAV checksum requires valid file and parent names without a query or range");
-            }
+            };
             managed_webdav(
                 remote,
                 remote_budget,
@@ -777,6 +778,9 @@ struct WebDavChild {
     name: String,
     /// Optional basename of the root's child directory containing `name`.
     parent: Option<String>,
+    /// Root-first directory basenames leading to `name`. Omit `parent` when set.
+    #[schemars(length(max = 7))]
+    ancestors: Option<Vec<String>>,
 }
 
 #[derive(Clone, Deserialize, schemars::JsonSchema)]
@@ -788,22 +792,41 @@ struct WebDavFile {
     parent: Option<String>,
     /// Optional basename of the root's child directory containing `parent`.
     grandparent: Option<String>,
+    /// Root-first directory basenames containing the file. Omit `parent` and `grandparent` when set.
+    #[schemars(length(max = 8))]
+    ancestors: Option<Vec<String>>,
 }
 
 impl WebDavFile {
-    fn valid_names(&self) -> bool {
-        use crate::fs::webdav::valid_managed_child_name;
-
-        valid_managed_child_name(&self.name)
-            && self.parent.as_deref().is_none_or(valid_managed_child_name)
-            && self
-                .grandparent
-                .as_deref()
-                .is_none_or(|name| self.parent.is_some() && valid_managed_child_name(name))
+    fn into_target(self) -> Option<WebDavTarget> {
+        WebDavTarget::new(self.name, self.ancestors, self.parent, self.grandparent)
     }
+}
 
-    fn parents(&self) -> [Option<&str>; 2] {
-        [self.grandparent.as_deref(), self.parent.as_deref()]
+#[derive(Clone)]
+struct WebDavTarget {
+    name: String,
+    ancestors: Vec<String>,
+}
+
+impl WebDavTarget {
+    fn new(
+        name: String,
+        ancestors: Option<Vec<String>>,
+        parent: Option<String>,
+        grandparent: Option<String>,
+    ) -> Option<Self> {
+        let ancestors = match (ancestors, grandparent, parent) {
+            (Some(names), None, None) => names,
+            (None, None, None) => Vec::new(),
+            (None, None, Some(parent)) => vec![parent],
+            (None, Some(grandparent), Some(parent)) => vec![grandparent, parent],
+            _ => return None,
+        };
+        (ancestors.len() <= MANAGED_COLLECTION_DEPTH
+            && valid_managed_child_name(&name)
+            && ancestors.iter().all(|name| valid_managed_child_name(name)))
+        .then_some(Self { name, ancestors })
     }
 }
 
@@ -816,6 +839,9 @@ struct WebDavFileRange {
     parent: Option<String>,
     /// Optional basename of the root's child directory containing `parent`.
     grandparent: Option<String>,
+    /// Root-first directory basenames containing the file. Omit `parent` and `grandparent` when set.
+    #[schemars(length(max = 8))]
+    ancestors: Option<Vec<String>>,
     /// Zero-based offset of the first byte.
     offset: u64,
     /// Number of bytes to read. The entire range must fit within the file.
@@ -845,11 +871,11 @@ struct WebDavFileDigest {
 #[derive(Clone)]
 enum WebDavOperation {
     Check,
-    List(Option<WebDavChild>),
-    FileStat(WebDavFile),
-    FileDownload(WebDavFile),
-    FileRange(WebDavFile, Range<u64>, Option<String>),
-    FileSha256(WebDavFile),
+    List(Option<Vec<String>>),
+    FileStat(WebDavTarget),
+    FileDownload(WebDavTarget),
+    FileRange(WebDavTarget, Range<u64>, Option<String>),
+    FileSha256(WebDavTarget),
 }
 
 fn managed_webdav_attachment(
@@ -919,17 +945,19 @@ async fn managed_webdav(
                 Ok(Json(json!({"ok": true, "kind": "webdav", "readOnly": true})).into_response())
             }
             WebDavOperation::List(child) => {
-                let parents = child.as_ref().map_or([None; 2], |child| {
-                    [child.parent.as_deref(), Some(child.name.as_str())]
-                });
-                let entries = list_managed_collection(&mount, parents, max_entries).await?;
+                let entries = list_managed_collection(
+                    &mount,
+                    child.as_deref().unwrap_or_default(),
+                    max_entries,
+                )
+                .await?;
                 Ok(
                     Json(json!({"kind": "webdav", "readOnly": true, "entries": entries}))
                         .into_response(),
                 )
             }
             WebDavOperation::FileStat(file) => {
-                let entry = stat_managed_file(&mount, file.parents(), &file.name).await?;
+                let entry = stat_managed_file(&mount, &file.ancestors, &file.name).await?;
                 Ok(Json(WebDavFileMetadata {
                     kind: "webdav",
                     read_only: true,
@@ -938,13 +966,13 @@ async fn managed_webdav(
                 .into_response())
             }
             WebDavOperation::FileDownload(file) => {
-                let bytes = download_managed_file(&mount, file.parents(), &file.name).await?;
+                let bytes = download_managed_file(&mount, &file.ancestors, &file.name).await?;
                 Ok(managed_webdav_attachment(bytes, &file.name, permit))
             }
             WebDavOperation::FileRange(file, range, expected_revision) => {
                 let verified = download_managed_range(
                     &mount,
-                    file.parents(),
+                    &file.ancestors,
                     &file.name,
                     range,
                     expected_revision.as_deref(),
@@ -968,7 +996,7 @@ async fn managed_webdav(
 
                 use sha2::{Digest, Sha256};
 
-                let bytes = download_managed_file(&mount, file.parents(), &file.name).await?;
+                let bytes = download_managed_file(&mount, &file.ancestors, &file.name).await?;
                 let mut sha256 = String::with_capacity(64);
                 for byte in Sha256::digest(&bytes) {
                     write!(sha256, "{byte:02x}").expect("writing to a String cannot fail");
