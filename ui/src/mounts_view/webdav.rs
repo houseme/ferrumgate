@@ -160,6 +160,13 @@ struct MemberRead {
     name: String,
     outcome: Option<Result<MemberDetails, Error>>,
     child_file: Option<ChildFileRead>,
+    nested: Option<NestedRead>,
+}
+
+struct NestedRead {
+    id: Arc<()>,
+    name: String,
+    outcome: Option<Result<Listing, Error>>,
 }
 
 struct ChildFileRead {
@@ -276,10 +283,13 @@ fn assembly_ranges(total: u64) -> impl Iterator<Item = ByteRange> {
         })
 }
 
-fn file_body(name: &str, parent: Option<&str>) -> serde_json::Value {
-    match parent {
-        Some(parent) => json!({"name": name, "parent": parent}),
-        None => json!({"name": name}),
+fn file_body(name: &str, parent: Option<&str>, grandparent: Option<&str>) -> serde_json::Value {
+    match (parent, grandparent) {
+        (Some(parent), Some(grandparent)) => {
+            json!({"name": name, "parent": parent, "grandparent": grandparent})
+        }
+        (Some(parent), None) => json!({"name": name, "parent": parent}),
+        (None, _) => json!({"name": name}),
     }
 }
 
@@ -345,6 +355,10 @@ impl Browse {
             || self.member.as_ref().is_some_and(|member| {
                 member.outcome.is_none()
                     || member
+                        .nested
+                        .as_ref()
+                        .is_some_and(|nested| nested.outcome.is_none())
+                    || member
                         .child_file
                         .as_ref()
                         .is_some_and(|file| file.outcome.is_none())
@@ -370,6 +384,7 @@ impl Browse {
             name: name.to_owned(),
             outcome: None,
             child_file: None,
+            nested: None,
         });
         Some(member_id)
     }
@@ -391,7 +406,7 @@ impl Browse {
         }
     }
 
-    fn begin_child_file(
+    fn begin_nested(
         &mut self,
         root_id: &Arc<()>,
         parent_id: &Arc<()>,
@@ -407,9 +422,86 @@ impl Browse {
         let Some(Ok(MemberDetails::Directory(listing))) = parent.outcome.as_ref() else {
             return None;
         };
-        if !listing.has_member(name, false) {
+        if !listing.has_member(name, true) {
             return None;
         }
+        let nested_id = Arc::new(());
+        parent.child_file = None;
+        parent.nested = Some(NestedRead {
+            id: nested_id.clone(),
+            name: name.to_owned(),
+            outcome: None,
+        });
+        self.download = None;
+        self.range_revision = RangeRevision::Unchecked;
+        self.checksum = None;
+        Some((nested_id, parent.name.clone()))
+    }
+
+    fn finish_nested(
+        &mut self,
+        parent_id: &Arc<()>,
+        nested_id: &Arc<()>,
+        outcome: Result<Listing, Error>,
+    ) {
+        let Some(nested) = self
+            .member
+            .as_mut()
+            .filter(|parent| Arc::ptr_eq(&parent.id, parent_id))
+            .and_then(|parent| parent.nested.as_mut())
+            .filter(|nested| Arc::ptr_eq(&nested.id, nested_id) && nested.outcome.is_none())
+        else {
+            return;
+        };
+        match outcome {
+            Err(error @ Error::Http(401 | 403)) => {
+                self.root = Some(Err(error));
+                self.member = None;
+            }
+            outcome => nested.outcome = Some(outcome),
+        }
+    }
+
+    fn begin_child_file(
+        &mut self,
+        root_id: &Arc<()>,
+        parent_id: &Arc<()>,
+        nested_id: Option<&Arc<()>>,
+        name: &str,
+    ) -> Option<(Arc<()>, serde_json::Value)> {
+        if !Arc::ptr_eq(&self.id, root_id) || self.pending() {
+            return None;
+        }
+        let parent = self
+            .member
+            .as_mut()
+            .filter(|parent| Arc::ptr_eq(&parent.id, parent_id))?;
+        let Some(Ok(MemberDetails::Directory(listing))) = parent.outcome.as_ref() else {
+            return None;
+        };
+        let body = if let Some(nested_id) = nested_id {
+            let nested = parent
+                .nested
+                .as_ref()
+                .filter(|nested| Arc::ptr_eq(&nested.id, nested_id))?;
+            if !listing.has_member(&nested.name, true)
+                || !nested
+                    .outcome
+                    .as_ref()?
+                    .as_ref()
+                    .ok()?
+                    .has_member(name, false)
+            {
+                return None;
+            }
+            file_body(name, Some(&nested.name), Some(&parent.name))
+        } else {
+            if !listing.has_member(name, false) {
+                return None;
+            }
+            parent.nested = None;
+            file_body(name, Some(&parent.name), None)
+        };
         let file_id = Arc::new(());
         self.download = None;
         self.range_revision = RangeRevision::Unchecked;
@@ -419,7 +511,7 @@ impl Browse {
             name: name.to_owned(),
             outcome: None,
         });
-        Some((file_id, parent.name.clone()))
+        Some((file_id, body))
     }
 
     fn finish_child_file(
@@ -451,7 +543,7 @@ impl Browse {
         root_id: &Arc<()>,
         member_id: &Arc<()>,
         child_id: Option<&Arc<()>>,
-    ) -> Option<(&FileEntry, Option<&str>)> {
+    ) -> Option<(&FileEntry, serde_json::Value)> {
         if !Arc::ptr_eq(&self.id, root_id) || !valid_mount_key(&self.key) {
             return None;
         }
@@ -462,7 +554,7 @@ impl Browse {
             .filter(|member| Arc::ptr_eq(&member.id, member_id))?;
         match (member.outcome.as_ref()?.as_ref().ok()?, child_id) {
             (MemberDetails::File(file), None) if root.has_member(&file.name, false) => {
-                Some((file, None))
+                Some((file, file_body(&file.name, None, None)))
             }
             (MemberDetails::Directory(listing), Some(child_id))
                 if root.has_member(&member.name, true) =>
@@ -472,9 +564,27 @@ impl Browse {
                     .as_ref()
                     .filter(|child| Arc::ptr_eq(&child.id, child_id))?;
                 let file = child.outcome.as_ref()?.as_ref().ok()?;
-                listing
-                    .has_member(&file.name, false)
-                    .then_some((file, Some(member.name.as_str())))
+                if let Some(nested) = &member.nested {
+                    if !listing.has_member(&nested.name, true) {
+                        return None;
+                    }
+                    nested
+                        .outcome
+                        .as_ref()?
+                        .as_ref()
+                        .ok()?
+                        .has_member(&file.name, false)
+                        .then(|| {
+                            (
+                                file,
+                                file_body(&file.name, Some(&nested.name), Some(&member.name)),
+                            )
+                        })
+                } else {
+                    listing
+                        .has_member(&file.name, false)
+                        .then(|| (file, file_body(&file.name, Some(&member.name), None)))
+                }
             }
             _ => None,
         }
@@ -490,8 +600,7 @@ impl Browse {
         if self.pending() {
             return None;
         }
-        let (file, parent) = self.verified_file(root_id, member_id, child_id)?;
-        let mut body = file_body(&file.name, parent);
+        let (file, mut body) = self.verified_file(root_id, member_id, child_id)?;
         if let Some(range) = range {
             let expected_revision = match &self.range_revision {
                 RangeRevision::Pinned(revision) => Some(revision.clone()),
@@ -537,7 +646,7 @@ impl Browse {
         if self.pending() {
             return None;
         }
-        let (file, parent) = self.verified_file(root_id, member_id, child_id)?;
+        let (file, body) = self.verified_file(root_id, member_id, child_id)?;
         let total = file
             .size
             .filter(|&size| assembly_allowed(size, &self.range_revision))?;
@@ -548,7 +657,7 @@ impl Browse {
         Some(AssemblyRequest {
             name: file.name.clone(),
             total,
-            body: file_body(&file.name, parent),
+            body,
             revision,
         })
     }
@@ -750,13 +859,13 @@ impl Panel {
         });
     }
 
-    fn open_child_file(self, id: Arc<()>, parent_id: Arc<()>, name: &str) {
-        let Some((key, file_id, parent)) = self
+    fn open_nested(self, id: Arc<()>, parent_id: Arc<()>, name: &str) {
+        let Some((key, nested_id, parent)) = self
             .0
             .try_update(|slot| {
                 let browse = slot.as_mut()?;
-                let (file_id, parent) = browse.begin_child_file(&id, &parent_id, name)?;
-                Some((browse.key.clone(), file_id, parent))
+                let (nested_id, parent) = browse.begin_nested(&id, &parent_id, name)?;
+                Some((browse.key.clone(), nested_id, parent))
             })
             .flatten()
         else {
@@ -764,12 +873,44 @@ impl Panel {
         };
         let name = name.to_owned();
         spawn_local(async move {
-            let outcome = api::post::<FileMetadata>(
-                &format!("{MOUNTS_PATH}/{key}/webdav-file-stat"),
-                &json!({"name": &name, "parent": &parent}),
+            let outcome = api::post::<Listing>(
+                &format!("{MOUNTS_PATH}/{key}/webdav-list-child"),
+                &json!({"name": name, "parent": parent}),
             )
             .await
-            .and_then(|metadata| metadata.validate(&name));
+            .and_then(Listing::validate);
+            self.0.try_update(|slot| {
+                if let Some(browse) = slot.as_mut().filter(|browse| Arc::ptr_eq(&browse.id, &id)) {
+                    browse.finish_nested(&parent_id, &nested_id, outcome);
+                }
+            });
+        });
+    }
+
+    fn open_child_file(
+        self,
+        id: Arc<()>,
+        parent_id: Arc<()>,
+        nested_id: Option<&Arc<()>>,
+        name: &str,
+    ) {
+        let Some((key, file_id, body)) = self
+            .0
+            .try_update(|slot| {
+                let browse = slot.as_mut()?;
+                let (file_id, body) = browse.begin_child_file(&id, &parent_id, nested_id, name)?;
+                Some((browse.key.clone(), file_id, body))
+            })
+            .flatten()
+        else {
+            return;
+        };
+        let name = name.to_owned();
+        spawn_local(async move {
+            let outcome =
+                api::post::<FileMetadata>(&format!("{MOUNTS_PATH}/{key}/webdav-file-stat"), &body)
+                    .await
+                    .and_then(|metadata| metadata.validate(&name));
             self.0.try_update(|slot| {
                 if let Some(browse) = slot.as_mut().filter(|browse| Arc::ptr_eq(&browse.id, &id)) {
                     browse.finish_child_file(&parent_id, &file_id, outcome);
@@ -1074,15 +1215,18 @@ impl Panel {
     fn member_button(
         self,
         id: &Arc<()>,
-        parent: Option<&MemberRead>,
+        parent: Option<(&MemberRead, Option<&NestedRead>)>,
         member: &Member,
         pending: Memo<bool>,
     ) -> Option<AnyView> {
-        if !requestable_name(&member.name) || (parent.is_some() && member.is_dir) {
+        if !requestable_name(&member.name)
+            || (parent.is_some_and(|(_, nested)| nested.is_some()) && member.is_dir)
+        {
             return None;
         }
         let id = id.clone();
-        let parent_id = parent.map(|parent| parent.id.clone());
+        let parents = parent
+            .map(|(parent, nested)| (parent.id.clone(), nested.map(|nested| nested.id.clone())));
         let name = member.name.clone();
         let is_dir = member.is_dir;
         let action = if is_dir {
@@ -1090,8 +1234,17 @@ impl Panel {
         } else {
             "读取文件元数据"
         };
-        let label = if let Some(parent) = parent {
-            format!("读取 WebDAV 子目录文件元数据 · {}/{}", parent.name, name)
+        let label = if let Some((parent, Some(nested))) = parent {
+            format!(
+                "读取 WebDAV 二级目录文件元数据 · {}/{}/{}",
+                parent.name, nested.name, name
+            )
+        } else if let Some((parent, None)) = parent {
+            if is_dir {
+                format!("读取 WebDAV 二级目录 · {}/{name}", parent.name)
+            } else {
+                format!("读取 WebDAV 子目录文件元数据 · {}/{name}", parent.name)
+            }
         } else if is_dir {
             format!("读取 WebDAV 子目录 · {name}")
         } else {
@@ -1104,10 +1257,12 @@ impl Panel {
                         if pending.get_untracked() {
                             return;
                         }
-                        if let Some(parent_id) = &parent_id {
-                            self.open_child_file(id.clone(), parent_id.clone(), &name);
-                        } else {
-                            self.open_member(id.clone(), &name, is_dir);
+                        match &parents {
+                            Some((parent_id, _)) if is_dir => self.open_nested(id.clone(), parent_id.clone(), &name),
+                            Some((parent_id, nested_id)) => self.open_child_file(
+                                id.clone(), parent_id.clone(), nested_id.as_ref(), &name,
+                            ),
+                            None => self.open_member(id.clone(), &name, is_dir),
                         }
                     }>{action}</button>
             }
@@ -1120,7 +1275,7 @@ impl Panel {
         outcome: Option<Result<&Listing, &Error>>,
         table_label: &'static str,
         id: &Arc<()>,
-        parent: Option<&MemberRead>,
+        parent: Option<(&MemberRead, Option<&NestedRead>)>,
         pending: Memo<bool>,
     ) -> AnyView {
         let listing = match outcome {
@@ -1173,9 +1328,20 @@ impl Panel {
                     Some(Ok(listing)),
                     "WebDAV 子目录清单",
                     id,
-                    Some(member),
+                    Some((member, None)),
                     pending,
                 );
+                let nested = member.nested.as_ref().map(|nested| {
+                    let name = nested.name.clone();
+                    let entries = self.contents(
+                        nested.outcome.as_ref().map(Result::as_ref),
+                        "WebDAV 二级目录清单",
+                        id,
+                        Some((member, Some(nested))),
+                        pending,
+                    );
+                    view! { <h4>"二级目录 · "<bdi>{name}</bdi></h4>{entries} }
+                });
                 let file = member.child_file.as_ref().map(|file| {
                     let details = match file.outcome.as_ref() {
                         None => status("正在读取所选文件元数据…").into_any(),
@@ -1189,6 +1355,7 @@ impl Panel {
                 });
                 view! {
                     {entries}
+                    {nested}
                     {file}
                 }
                 .into_any()
@@ -1334,18 +1501,28 @@ mod tests {
             checksum: None,
         };
         let parent = browse.begin_member(&id, "团队 资料", true).unwrap();
-        assert!(browse.begin_child_file(&id, &parent, "报告.txt").is_none());
+        assert!(
+            browse
+                .begin_child_file(&id, &parent, None, "报告.txt")
+                .is_none()
+        );
         browse.finish_member(&parent, Ok(MemberDetails::Directory(child_listing())));
         for unobserved in ["nested", "nested/报告.txt", "unsafe?.txt", "other.txt"] {
-            assert!(browse.begin_child_file(&id, &parent, unobserved).is_none());
+            assert!(
+                browse
+                    .begin_child_file(&id, &parent, None, unobserved)
+                    .is_none()
+            );
         }
         assert!(
             browse
-                .begin_child_file(&Arc::new(()), &parent, "报告.txt")
+                .begin_child_file(&Arc::new(()), &parent, None, "报告.txt")
                 .is_none()
         );
-        let (file, parent_name) = browse.begin_child_file(&id, &parent, "报告.txt").unwrap();
-        assert_eq!(parent_name, "团队 资料");
+        let (file, body) = browse
+            .begin_child_file(&id, &parent, None, "报告.txt")
+            .unwrap();
+        assert_eq!(body, json!({"name": "报告.txt", "parent": "团队 资料"}));
         assert!(browse.pending());
         assert!(browse.begin_member(&id, "团队 资料", true).is_none());
         browse.finish_child_file(&parent, &Arc::new(()), Err(Error::Http(403)));
@@ -1371,7 +1548,10 @@ mod tests {
         ));
         let (verified, directory) = browse.verified_file(&id, &parent, Some(&file)).unwrap();
         assert_eq!(verified.name, "报告.txt");
-        assert_eq!(directory, Some("团队 资料"));
+        assert_eq!(
+            directory,
+            json!({"name": "报告.txt", "parent": "团队 资料"})
+        );
         assert!(browse.verified_file(&id, &parent, None).is_none());
         let (checksum, request) = browse.begin_checksum(&id, &parent, Some(&file)).unwrap();
         assert_eq!(
@@ -1406,8 +1586,14 @@ mod tests {
         let reopened = browse.begin_member(&id, "团队 资料", true).unwrap();
         assert!(matches!(browse.range_revision, RangeRevision::Unchecked));
         browse.finish_member(&reopened, Ok(MemberDetails::Directory(child_listing())));
-        assert!(browse.begin_child_file(&id, &parent, "报告.txt").is_none());
-        let (new_file, _) = browse.begin_child_file(&id, &reopened, "报告.txt").unwrap();
+        assert!(
+            browse
+                .begin_child_file(&id, &parent, None, "报告.txt")
+                .is_none()
+        );
+        let (new_file, _) = browse
+            .begin_child_file(&id, &reopened, None, "报告.txt")
+            .unwrap();
         assert!(browse.verified_file(&id, &reopened, Some(&file)).is_none());
         assert!(
             browse
@@ -1418,6 +1604,116 @@ mod tests {
         assert!(browse.pending());
         assert!(matches!(browse.root, Some(Ok(_))));
         browse.finish_child_file(&reopened, &new_file, Err(Error::Http(403)));
+        assert!(matches!(browse.root, Some(Err(Error::Http(403)))));
+        assert!(browse.member.is_none());
+    }
+
+    #[test]
+    fn webdav_nested_file_actions_require_both_observed_collections() {
+        let id = Arc::new(());
+        let mut browse = Browse {
+            id: id.clone(),
+            key: "observed".into(),
+            mount: "Trusted storage".into(),
+            root: Some(parse(json!([{"name": "first", "isDir": true}]))),
+            member: None,
+            download: None,
+            range_revision: RangeRevision::default(),
+            checksum: None,
+        };
+        let parent = browse.begin_member(&id, "first", true).unwrap();
+        let parent_listing = || {
+            parse(json!([
+                {"name": "second", "isDir": true},
+                {"name": "root.txt", "isDir": false}
+            ]))
+            .unwrap()
+        };
+        assert!(browse.begin_nested(&id, &parent, "second").is_none());
+        browse.finish_member(&parent, Ok(MemberDetails::Directory(parent_listing())));
+        for unobserved in ["missing", "root.txt", "second/third"] {
+            assert!(browse.begin_nested(&id, &parent, unobserved).is_none());
+        }
+        let (nested, first) = browse.begin_nested(&id, &parent, "second").unwrap();
+        assert_eq!(first, "first");
+        browse.finish_nested(&parent, &Arc::new(()), Err(Error::Http(403)));
+        assert!(browse.pending());
+        browse.finish_nested(
+            &parent,
+            &nested,
+            parse(json!([
+                {"name": "file.txt", "isDir": false},
+                {"name": "third", "isDir": true}
+            ])),
+        );
+        assert!(
+            browse
+                .begin_child_file(&id, &parent, Some(&nested), "third")
+                .is_none()
+        );
+        assert!(
+            browse
+                .begin_child_file(&id, &parent, Some(&nested), "root.txt")
+                .is_none()
+        );
+        assert!(
+            browse
+                .begin_child_file(&id, &parent, Some(&Arc::new(())), "file.txt")
+                .is_none()
+        );
+        let (file, body) = browse
+            .begin_child_file(&id, &parent, Some(&nested), "file.txt")
+            .unwrap();
+        assert_eq!(
+            body,
+            json!({"name":"file.txt","parent":"second","grandparent":"first"})
+        );
+        browse.finish_child_file(
+            &parent,
+            &file,
+            Ok(FileEntry {
+                name: "file.txt".into(),
+                is_dir: false,
+                size: Some(32),
+                modified: None,
+            }),
+        );
+        let request = browse
+            .file_request(&id, &parent, Some(&file), None)
+            .unwrap();
+        assert_eq!(request.body, body);
+        let range = browse
+            .file_request(
+                &id,
+                &parent,
+                Some(&file),
+                Some(ByteRange {
+                    offset: 5,
+                    length: 7,
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            range.body,
+            json!({"name":"file.txt","parent":"second","grandparent":"first","offset":5,"length":7})
+        );
+        let (checksum, request) = browse.begin_checksum(&id, &parent, Some(&file)).unwrap();
+        assert_eq!(request.body, body);
+        browse.finish_checksum(&checksum, Err(Error::BadResponse));
+
+        // Selecting another member invalidates every operation tied to the old file.
+        let (root_file, request) = browse
+            .begin_child_file(&id, &parent, None, "root.txt")
+            .unwrap();
+        assert_eq!(request, json!({"name":"root.txt","parent":"first"}));
+        browse.finish_child_file(&parent, &file, Err(Error::Http(403)));
+        assert!(matches!(browse.root, Some(Ok(_))));
+        assert!(browse.verified_file(&id, &parent, Some(&file)).is_none());
+        browse.finish_child_file(&parent, &root_file, Err(Error::Http(502)));
+        let (reopened, _) = browse.begin_nested(&id, &parent, "second").unwrap();
+        browse.finish_nested(&parent, &nested, Err(Error::Http(403)));
+        assert!(browse.pending());
+        browse.finish_nested(&parent, &reopened, Err(Error::Http(403)));
         assert!(matches!(browse.root, Some(Err(Error::Http(403)))));
         assert!(browse.member.is_none());
     }
@@ -1551,7 +1847,7 @@ mod tests {
         );
         assert!(matches!(
             browse.verified_file(&id, &member, None),
-            Some((file, None)) if file.size == Some(12)
+            Some((file, body)) if file.size == Some(12) && body == json!({"name":"a.txt"})
         ));
         assert!(
             browse
