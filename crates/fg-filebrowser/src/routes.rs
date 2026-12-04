@@ -796,6 +796,9 @@ async fn list_instances(state: Arc<RoutesState>, managed: bool) -> Response {
                 view["effectiveUrl"] = json!(effective_url);
                 view["programPinConfigured"] = json!(status.program_pin_configured);
                 view["runningProgramVerified"] = json!(status.running_program_verified);
+                if let Some(exit) = status.last_exit {
+                    view["lastExit"] = json!(exit);
+                }
             }
             view["running"] = json!(status.running);
             view["pid"] = json!(status.pid);

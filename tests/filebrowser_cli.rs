@@ -839,6 +839,7 @@ async fn filebrowser_restarts_only_the_pinned_local_executable() -> Result<()> {
     assert_eq!(initial["running"], true, "{initial}");
     assert_eq!(initial["programPinConfigured"], true);
     assert_eq!(initial["runningProgramVerified"], true);
+    assert!(initial.get("lastExit").is_none());
     let pid = initial["pid"].as_u64().context("pinned child pid")? as u32;
     let replacement = directory.path().join("replacement");
     fs::write(&replacement, b"program bytes do not match")?;
@@ -849,6 +850,17 @@ async fn filebrowser_restarts_only_the_pinned_local_executable() -> Result<()> {
     assert_eq!(restarted["running"], true, "{restarted}");
     assert_eq!(restarted["programPinConfigured"], true);
     assert_eq!(restarted["runningProgramVerified"], true);
+    let exit = restarted["lastExit"]
+        .as_object()
+        .context("observed child exit")?;
+    assert_eq!(exit.len(), 2);
+    assert_eq!(exit["signal"], 15);
+    let at = exit["at"].as_str().context("observed exit time")?;
+    assert!(
+        time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)?
+            .offset()
+            .is_utc()
+    );
     assert!(!restarted.to_string().contains(&fingerprint));
     assert!(!restarted.to_string().contains(".filebrowser-program-"));
     timeout(DEADLINE, async {
@@ -871,6 +883,7 @@ async fn filebrowser_restarts_only_the_pinned_local_executable() -> Result<()> {
         assert_eq!(refused["running"], false, "{refused}");
         assert_eq!(refused["programPinConfigured"], true);
         assert_eq!(refused["runningProgramVerified"], false);
+        assert!(refused.get("lastExit").is_none());
         assert!(
             refused["failed"]
                 .as_str()

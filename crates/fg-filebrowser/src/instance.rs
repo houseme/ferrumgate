@@ -28,8 +28,42 @@ pub struct InstanceStatus {
     /// RFC 3339 start time.
     pub since: Option<String>,
     pub restarts: u32,
+    pub last_exit: Option<ObservedExit>,
     /// Startup failure reason (missing binary, missing source dir, …).
     pub failed: Option<String>,
+}
+
+/// Timestamp and termination of the most recent child exit observed by this supervisor.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ObservedExit {
+    at: String,
+    #[serde(flatten)]
+    termination: ExitTermination,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum ExitTermination {
+    Code(i32),
+    Signal(i32),
+}
+
+impl ObservedExit {
+    fn from_supervisor(exit: fg_proc::ExitInfo) -> Option<Self> {
+        let termination = match (exit.code, exit.signal) {
+            (Some(code), None) => ExitTermination::Code(code),
+            (None, Some(signal @ 1..)) => ExitTermination::Signal(signal),
+            _ => return None,
+        };
+        let timestamp = exit.at.duration_since(std::time::UNIX_EPOCH).ok()?;
+        let at = time::OffsetDateTime::from_unix_timestamp_nanos(
+            i128::try_from(timestamp.as_nanos()).ok()?,
+        )
+        .ok()?
+        .format(&time::format_description::well_known::Rfc3339)
+        .ok()?;
+        Some(Self { at, termination })
+    }
 }
 
 /// Drives the instance processes. `Proc::resolve` picks the binary
@@ -309,6 +343,7 @@ impl InstanceRuntime {
             status.running_program_verified =
                 pinned && state.running && state.pid.is_some_and(|pid| pid != 0);
             status.restarts = state.restarts;
+            status.last_exit = state.last_exit.and_then(ObservedExit::from_supervisor);
             status.failed = state.failed;
             status.since = state.since.map(rfc3339)
         }

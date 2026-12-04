@@ -32,10 +32,27 @@ struct Instance {
     #[serde(default, deserialize_with = "failure_present")]
     failed: bool,
     restarts: Option<u32>,
+    #[serde(rename = "lastExit", default, deserialize_with = "read_last_exit")]
+    last_exit: Option<ObservedExit>,
     #[serde(rename = "authMethod")]
     auth_method: Option<AuthMethod>,
     #[serde(rename = "disableWebDav")]
     disable_web_dav: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObservedExit {
+    at: String,
+    code: Option<i32>,
+    signal: Option<i32>,
+}
+
+fn read_last_exit<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ObservedExit>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -131,6 +148,17 @@ impl Instance {
             (false, true) => Some("当前配置已停用，但进程仍在运行。"),
             _ => None,
         }
+    }
+
+    fn exit_details(&self) -> Option<(String, String)> {
+        let exit = self.last_exit.as_ref()?;
+        let timestamp = api::utc_timestamp(&exit.at)?;
+        let reason = match (exit.code, exit.signal) {
+            (Some(code), None) => format!("退出码 {code}"),
+            (None, Some(signal @ 1..)) => format!("终止信号 {signal}"),
+            _ => return None,
+        };
+        Some((timestamp.to_owned(), reason))
     }
 
     fn program_labels(&self) -> (&'static str, &'static str) {
@@ -308,6 +336,7 @@ fn instance_details(
     let (pin, verification) = instance.program_labels();
     let note = instance.runtime_note();
     let restarts = instance.restarts;
+    let last_exit = instance.exit_details();
     let auth = instance.auth_method.map(AuthMethod::label);
     let web_dav = instance
         .disable_web_dav
@@ -323,6 +352,14 @@ fn instance_details(
                 <div><dt>"程序固定"</dt><dd>{pin}</dd></div>
                 <div><dt>"运行程序校验"</dt><dd>{verification}</dd></div>
                 {restarts.map(|count| view! { <div><dt>"进程重启次数"</dt><dd>{count}</dd></div> })}
+                {last_exit.map(|(at, reason)| {
+                    let datetime = at.clone();
+                    view! {
+                        <div><dt>"最近观察到的进程退出（UTC）"</dt>
+                            <dd><time datetime=datetime>{at}</time>" · "{reason}</dd>
+                        </div>
+                    }
+                })}
                 {auth.map(|mode| view! { <div><dt>"配置的认证方式"</dt><dd>{mode}</dd></div> })}
                 {web_dav.map(|status| view! { <div><dt>"加载的 WebDAV"</dt><dd>{status}</dd></div> })}
             </dl>
@@ -439,6 +476,36 @@ mod tests {
     }
 
     #[test]
+    fn exit_details_accept_one_typed_termination_with_valid_utc() {
+        let timestamp = "2026-12-04T01:02:03.456Z";
+        let details = |last_exit| {
+            serde_json::from_value::<Instance>(serde_json::json!({
+                "name": "filebrowser", "enable": true, "running": true, "lastExit": last_exit,
+            }))
+            .unwrap()
+            .exit_details()
+        };
+        assert_eq!(
+            details(serde_json::json!({"at": timestamp, "code": 0})),
+            Some((timestamp.into(), "退出码 0".into()))
+        );
+        assert_eq!(
+            details(serde_json::json!({"at": timestamp, "signal": 15})),
+            Some((timestamp.into(), "终止信号 15".into()))
+        );
+        for invalid in [
+            serde_json::Value::Null,
+            serde_json::json!({"at": "2026-02-30T01:02:03Z", "code": 0}),
+            serde_json::json!({"at": timestamp, "code": "0"}),
+            serde_json::json!({"at": timestamp, "code": 0, "signal": 15}),
+            serde_json::json!({"at": timestamp, "signal": 0}),
+            serde_json::json!({"at": timestamp, "code": 0, "outputTail": "diagnostics"}),
+        ] {
+            assert_eq!(details(invalid), None);
+        }
+    }
+
+    #[test]
     fn instance_detail_selection_requires_current_page_and_exact_key() {
         let instances = (0..=DEFAULT_PAGE_SIZE)
             .map(|index| Instance {
@@ -451,6 +518,7 @@ mod tests {
                 running_program_verified: None,
                 failed: false,
                 restarts: None,
+                last_exit: None,
                 auth_method: None,
                 disable_web_dav: None,
             })
