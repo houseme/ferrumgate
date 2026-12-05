@@ -66,6 +66,7 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         ("/api/ssl/certs/{key}", "put", "ssl:write"),
         ("/api/ssl/certs/{key}/rotation", "get", "ssl:read"),
         ("/api/ssl/certs/{key}/rotation", "put", "ssl:write"),
+        ("/api/ssl/certs/{key}/rotation/preview", "post", "ssl:write"),
         ("/api/ssl/certs-delete", "post", "ssl:write"),
         (
             "/api/webservice/listeners/{listener}/sites/{site}/upstream-read-idle",
@@ -74,6 +75,16 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         ),
         (
             "/api/webservice/listeners/{listener}/sites/{site}/upstream-read-idle",
+            "put",
+            "webservice:write",
+        ),
+        (
+            "/api/webservice/listeners/{listener}/sites/{site}/upstream-response-headers",
+            "get",
+            "webservice:read",
+        ),
+        (
+            "/api/webservice/listeners/{listener}/sites/{site}/upstream-response-headers",
             "put",
             "webservice:write",
         ),
@@ -181,8 +192,19 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
     let policy = &read_idle["requestBody"]["content"]["application/json"]["schema"]["properties"];
     assert_eq!(policy["seconds"]["maximum"], 3600);
     assert!(read_idle["responses"]["409"].is_object());
+    let response_headers = &spec["paths"]["/api/webservice/listeners/{listener}/sites/{site}/upstream-response-headers"]
+        ["put"];
+    assert_eq!(response_headers["x-upload-max-bytes"], 1024);
+    let policy =
+        &response_headers["requestBody"]["content"]["application/json"]["schema"]["properties"];
+    assert_eq!(policy["seconds"]["maximum"], 86_400);
+    assert!(response_headers["responses"]["409"].is_object());
     assert_eq!(
         spec["paths"]["/api/ssl/certs/{key}/rotation"]["put"]["x-upload-max-bytes"],
+        4 * 1024 * 1024
+    );
+    assert_eq!(
+        spec["paths"]["/api/ssl/certs/{key}/rotation/preview"]["post"]["x-upload-max-bytes"],
         4 * 1024 * 1024
     );
     assert_eq!(
@@ -368,9 +390,24 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
             "ddns:write",
         ),
         ("/api/docker/images", "get", "docker:read"),
+        (
+            "/api/ddns/tasks/{key}/enable-conditional",
+            "get",
+            "ddns:read",
+        ),
+        (
+            "/api/ddns/tasks/{key}/enable-conditional",
+            "put",
+            "ddns:write",
+        ),
         ("/api/docker/compose/projects", "get", "docker:read"),
         (
             "/api/docker/compose/projects/{name}/volumes",
+            "get",
+            "docker:read",
+        ),
+        (
+            "/api/docker/compose/projects/{name}/networks",
             "get",
             "docker:read",
         ),
@@ -496,6 +533,15 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         volumes["200"]["content"]["application/json"]["schema"]["properties"]["volumes"]["maxItems"],
         128
     );
+    let networks =
+        &spec["paths"]["/api/docker/compose/projects/{name}/networks"]["get"]["responses"];
+    assert_eq!(
+        networks["200"]["content"]["application/json"]["schema"]["properties"]["networks"]["maxItems"],
+        128
+    );
+    let activation = &spec["paths"]["/api/ddns/tasks/{key}/enable-conditional"]["put"];
+    assert_eq!(activation["x-upload-max-bytes"], 1024);
+    assert!(activation["responses"]["412"].is_object());
     let credentials = &spec["paths"]["/api/ddns/tasks/{key}/credentials/conditional"]["put"];
     assert_eq!(credentials["x-upload-max-bytes"], 16 * 1024);
     for status in ["409", "412"] {
@@ -589,6 +635,14 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
             spec["paths"]["/api/storage/files/{key}/sha256"]["post"]["x-upload-max-bytes"],
             32 * 1024
         );
+        let copy = &spec["paths"]["/api/storage/files/{key}/copy"]["post"];
+        let expected = &copy["requestBody"]["content"]["application/json"]["schema"]["properties"]
+            ["expectedSha256"];
+        assert_eq!(expected["minLength"], 64);
+        assert_eq!(expected["maxLength"], 64);
+        for status in ["409", "504"] {
+            assert!(copy["responses"][status].is_object(), "{status}");
+        }
         let upload = &spec["paths"]["/api/storage/files/{key}/upload"]["post"];
         assert!(
             upload["x-upload-max-bytes"]
@@ -1474,6 +1528,8 @@ fn api_docs_exports_selected_file_service_routes() -> Result<()> {
             ),
             ("ftp", "/api/ftp/settings", "get", "ftp:read"),
             ("ftp", "/api/ftp/settings/preview", "post", "ftp:write"),
+            ("ftp", "/api/ftp/users/{name}/access", "get", "ftp:read"),
+            ("ftp", "/api/ftp/users/{name}/access", "put", "ftp:write"),
             ("smb", "/api/smb/status", "get", "smb:read"),
             ("smb", "/api/smb/restart", "post", "smb:write"),
             ("smb", "/api/smb/settings/encryption", "get", "smb:read"),
@@ -1506,6 +1562,11 @@ fn api_docs_exports_selected_file_service_routes() -> Result<()> {
                 spec["paths"]["/api/ftp/settings/preview"]["post"]["x-upload-max-bytes"],
                 4096
             );
+            let access = &spec["paths"]["/api/ftp/users/{name}/access"]["put"];
+            assert_eq!(access["x-upload-max-bytes"], 1024);
+            for status in ["409", "412"] {
+                assert!(access["responses"][status].is_object(), "{status}");
+            }
         }
         if selected.contains(&"smb") {
             let restart = &spec["paths"]["/api/smb/restart"]["post"];

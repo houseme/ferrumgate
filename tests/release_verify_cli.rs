@@ -585,20 +585,23 @@ fn publishes_an_upgrade_bundle_bound_to_the_signed_archive_and_current_binary() 
                 "checksums.txt.minisig",
                 "--public-key",
                 "trusted.pub",
-                "--prepare-upgrade",
-                "upgrade",
                 "--current-binary",
             ])
             .arg(installed)
             .arg("--json");
         command
     };
+    let prepare = |installed: &Path| {
+        let mut command = command(installed);
+        command.args(["--prepare-upgrade", "upgrade"]);
+        command
+    };
     let run = |installed: &Path, digest: &str| {
-        command(installed)
+        prepare(installed)
             .args(["--expected-current-sha256", digest])
             .output()
     };
-    assert_eq!(command(&current).output()?.status.code(), Some(2));
+    assert_eq!(prepare(&current).output()?.status.code(), Some(2));
     assert_eq!(run(&current, "xyz")?.status.code(), Some(2));
     let mismatch = run(&current, &"0".repeat(64))?;
     assert!(!mismatch.status.success());
@@ -609,7 +612,7 @@ fn publishes_an_upgrade_bundle_bound_to_the_signed_archive_and_current_binary() 
     let tampered = run(&current, &current_sha256)?;
     assert!(!tampered.status.success());
     assert!(String::from_utf8_lossy(&tampered.stderr).contains("SHA-256 mismatch for artifact"));
-    fs::write(&archive, elf)?;
+    fs::write(&archive, &elf)?;
     let alias = root.join("installed-symlink");
     symlink(&current, &alias)?;
     assert!(!run(&alias, &current_sha256)?.status.success());
@@ -650,6 +653,99 @@ fn publishes_an_upgrade_bundle_bound_to_the_signed_archive_and_current_binary() 
     assert!(!occupied.status.success());
     assert!(occupied.stdout.is_empty());
     assert_eq!(fs::read(bundle.join("receipt.json"))?, prepared.stdout);
+
+    let verify = |directory: &Path| {
+        command(&current)
+            .arg("--verify-upgrade")
+            .arg(directory)
+            .args(["--expected-current-sha256", &current_sha256])
+            .output()
+    };
+    let verified = verify(&bundle)?;
+    assert!(verified.status.success(), "{verified:?}");
+    assert_eq!(verified.stdout, prepared.stdout);
+    assert_eq!(
+        prepare(&current)
+            .args([
+                "--verify-upgrade",
+                "upgrade",
+                "--expected-current-sha256",
+                &current_sha256
+            ])
+            .output()?
+            .status
+            .code(),
+        Some(2)
+    );
+
+    fs::write(&current, candidate)?;
+    let changed_current = verify(&bundle)?;
+    assert!(!changed_current.status.success());
+    assert!(
+        String::from_utf8_lossy(&changed_current.stderr)
+            .contains("current executable SHA-256 mismatch")
+    );
+    fs::write(&current, old)?;
+    fs::write(&archive, b"tampered release")?;
+    let changed_archive = verify(&bundle)?;
+    assert!(!changed_archive.status.success());
+    assert!(
+        String::from_utf8_lossy(&changed_archive.stderr).contains("SHA-256 mismatch for artifact")
+    );
+    fs::write(&archive, &elf)?;
+
+    let candidate_path = bundle.join("candidate");
+    let receipt_path = bundle.join("receipt.json");
+    let forged_receipt = String::from_utf8(prepared.stdout.clone())?.replace(
+        &sha256_reader(candidate.as_slice())?,
+        &sha256_reader(old.as_slice())?,
+    );
+    fs::write(&candidate_path, old)?;
+    fs::write(&receipt_path, &forged_receipt)?;
+    let forged = verify(&bundle)?;
+    assert!(!forged.status.success());
+    assert!(String::from_utf8_lossy(&forged.stderr).contains("candidate SHA-256 mismatch"));
+    fs::write(&candidate_path, candidate)?;
+    let bad_receipt = verify(&bundle)?;
+    assert!(!bad_receipt.status.success());
+    assert!(String::from_utf8_lossy(&bad_receipt.stderr).contains("receipt.json SHA-256 mismatch"));
+    fs::write(&receipt_path, &prepared.stdout)?;
+
+    fs::set_permissions(&candidate_path, fs::Permissions::from_mode(0o750))?;
+    let public_candidate = verify(&bundle)?;
+    assert!(!public_candidate.status.success());
+    assert!(
+        String::from_utf8_lossy(&public_candidate.stderr)
+            .contains("candidate must be an owner-only")
+    );
+    fs::set_permissions(&candidate_path, fs::Permissions::from_mode(0o700))?;
+    let rollback_path = bundle.join("rollback");
+    fs::write(&rollback_path, candidate)?;
+    let changed_rollback = verify(&bundle)?;
+    assert!(!changed_rollback.status.success());
+    assert!(
+        String::from_utf8_lossy(&changed_rollback.stderr).contains("rollback SHA-256 mismatch")
+    );
+    fs::write(&rollback_path, old)?;
+    let rollback_alias = root.join("rollback-hardlink");
+    fs::hard_link(&rollback_path, &rollback_alias)?;
+    let shared_rollback = verify(&bundle)?;
+    assert!(!shared_rollback.status.success());
+    assert!(
+        String::from_utf8_lossy(&shared_rollback.stderr).contains("rollback must be an owner-only")
+    );
+    fs::remove_file(rollback_alias)?;
+    let saved_receipt = bundle.join("saved-receipt");
+    fs::rename(&receipt_path, &saved_receipt)?;
+    symlink(&saved_receipt, &receipt_path)?;
+    assert!(!verify(&bundle)?.status.success());
+    fs::remove_file(&receipt_path)?;
+    fs::rename(saved_receipt, &receipt_path)?;
+    let bundle_alias = root.join("bundle-alias");
+    symlink(&bundle, &bundle_alias)?;
+    assert!(!verify(&bundle_alias.join("."))?.status.success());
+    assert_eq!(verify(&bundle)?.stdout, prepared.stdout);
+
     assert_eq!(fs::read(&current)?, old);
     assert_eq!(fs::metadata(&current)?.permissions().mode() & 0o777, 0o755);
     assert!(!fs::read_dir(root)?.filter_map(Result::ok).any(|entry| {

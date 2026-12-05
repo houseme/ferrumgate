@@ -100,6 +100,8 @@ pub enum FsError {
     AlreadyExists(String),
     /// The source changed before or during a guarded operation.
     SourceChanged,
+    /// A guarded copy exceeded its deadline before publication.
+    CopyTimedOut,
     /// Expected a directory, found a regular file.
     NotADirectory(String),
     /// Expected a regular file, found a directory.
@@ -125,6 +127,7 @@ impl fmt::Display for FsError {
             Self::PathTraversal(msg) => write!(f, "invalid or escaping path: {msg}"),
             Self::AlreadyExists(msg) => write!(f, "already exists: {msg}"),
             Self::SourceChanged => write!(f, "copy source changed"),
+            Self::CopyTimedOut => write!(f, "verified copy timed out"),
             Self::NotADirectory(msg) => write!(f, "not a directory: {msg}"),
             Self::IsADirectory(msg) => write!(f, "is a directory: {msg}"),
             Self::TooLarge { limit } => {

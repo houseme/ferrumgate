@@ -4,7 +4,98 @@ use std::{
 };
 
 use anyhow::Result;
-use fg_config::{ConfigStore, apply::apply_config_dir};
+use fg_config::{
+    ConfigStore,
+    apply::{ApplyAction, apply_config_dir, apply_config_dir_with_plan, plan_config_dir},
+};
+
+#[test]
+fn pinned_apply_matches_the_normalized_candidate_and_exact_target_bytes() -> Result<()> {
+    let config = tempfile::tempdir()?;
+    let store = ConfigStore::open(config.path())?;
+    store.enable_history(5, &[]);
+    let source = tempfile::tempdir()?;
+    fs::write(source.path().join("a-new.json"), "{}")?;
+    fs::write(source.path().join("b-same.json"), "{}")?;
+    fs::write(
+        source.path().join("z-changed.json"),
+        r#"{"fixture":"proposed"}"#,
+    )?;
+    fs::write(config.path().join("b-same.json"), "{}\n")?;
+    let original = b"{\"fixture\":\"previous\"}\n";
+    fs::write(config.path().join("z-changed.json"), original)?;
+
+    let plan = plan_config_dir(config.path(), source.path())?;
+    let actions: Vec<_> = plan
+        .files
+        .iter()
+        .map(|file| (&*file.name, &file.action))
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            ("a-new", &ApplyAction::Create),
+            ("b-same", &ApplyAction::Unchanged),
+            ("z-changed", &ApplyAction::Replace),
+        ]
+    );
+    assert!(store.load_raw("a-new")?.is_none());
+    assert!(store.versions("z-changed")?.is_empty());
+
+    let drifted = b"{\"fixture\":\"drifted!\"}\n";
+    assert_eq!(drifted.len(), original.len());
+    fs::write(config.path().join("z-changed.json"), drifted)?;
+    assert!(apply_config_dir_with_plan(&store, source.path(), &plan.plan_sha256).is_err());
+    assert!(store.load_raw("a-new")?.is_none());
+    assert_eq!(
+        store.load_raw("z-changed")?.as_deref(),
+        Some(drifted.as_slice())
+    );
+    assert!(store.versions("z-changed")?.is_empty());
+
+    fs::write(config.path().join("z-changed.json"), original)?;
+    fs::write(
+        source.path().join("z-changed.json"),
+        r#"{"fixture":"changed!"}"#,
+    )?;
+    assert!(apply_config_dir_with_plan(&store, source.path(), &plan.plan_sha256).is_err());
+    assert!(store.load_raw("a-new")?.is_none());
+    fs::write(
+        source.path().join("z-changed.json"),
+        b"{\"fixture\":\"proposed\"}\n",
+    )?;
+
+    let report = apply_config_dir_with_plan(&store, source.path(), &plan.plan_sha256)?;
+    assert_eq!(report.names, ["a-new", "z-changed"]);
+    assert_eq!(report.skipped, 1);
+    let versions = store.versions("z-changed")?;
+    assert_eq!(versions.len(), 1);
+    assert_eq!(store.read_version("z-changed", &versions[0].id)?, original);
+    Ok(())
+}
+
+#[test]
+fn preview_and_pinned_apply_reject_an_oversized_candidate_list() -> Result<()> {
+    let config = tempfile::tempdir()?;
+    let store = ConfigStore::open(config.path())?;
+    let source = tempfile::tempdir()?;
+    for index in 0..129 {
+        fs::write(source.path().join(format!("file-{index}.json")), "{}")?;
+    }
+    for result in [
+        plan_config_dir(config.path(), source.path()).map(|_| ()),
+        apply_config_dir_with_plan(&store, source.path(), &"0".repeat(64)).map(|_| ()),
+    ] {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("128 candidate files")
+        );
+    }
+    assert_eq!(fs::read_dir(config.path())?.count(), 0);
+    Ok(())
+}
 
 #[test]
 fn apply_writes_changed_file_once_and_skips_identical_content() -> Result<()> {

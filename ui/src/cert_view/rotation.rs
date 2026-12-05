@@ -1,10 +1,10 @@
 use leptos::{html, prelude::*};
 use serde::{Deserialize, Serialize};
-use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
     File, SubmitEvent,
-    js_sys::{Date, Function, Promise, Reflect, Uint8Array},
+    js_sys::{Date, Uint8Array},
 };
 
 use super::{Certificate, Source, status};
@@ -29,6 +29,18 @@ struct RotationRequest<'a> {
     cert_pem: String,
     key_pem: String,
     issuer_pem: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview_receipt: Option<&'a str>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RotationPreview {
+    fingerprint: String,
+    not_after_unix: Option<i64>,
+    names: Vec<String>,
+    name_count: usize,
+    receipt: String,
 }
 
 #[derive(Deserialize)]
@@ -60,18 +72,36 @@ fn valid_fingerprint(value: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn valid_revision(value: &str) -> bool {
+    value.len() == 43
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn valid_expiry(value: Option<i64>) -> bool {
+    value.is_none_or(|seconds| (0..=8_640_000_000_000).contains(&seconds))
+}
+
+impl RotationPreview {
+    fn is_valid(&self) -> bool {
+        valid_revision(&self.receipt)
+            && valid_fingerprint(&self.fingerprint)
+            && valid_expiry(self.not_after_unix)
+            && self.names.len() <= 16
+            && self.names.len() <= self.name_count
+            && self.names.iter().all(|name| {
+                !name.is_empty() && name.len() <= 253 && !name.chars().any(char::is_control)
+            })
+    }
+}
+
 async fn read_saved(path: &str, key: &str) -> Result<SavedUpload, Error> {
     let saved: SavedUpload = api::get(path).await?;
     if saved.key == key
-        && saved.revision.len() == 43
-        && saved
-            .revision
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        && valid_revision(&saved.revision)
         && saved.fingerprint.as_deref().is_none_or(valid_fingerprint)
-        && saved
-            .not_after_unix
-            .is_none_or(|seconds| (0..=8_640_000_000_000).contains(&seconds))
+        && valid_expiry(saved.not_after_unix)
     {
         Ok(saved)
     } else {
@@ -110,41 +140,17 @@ async fn read_pem(file: File) -> Result<String, Error> {
     String::from_utf8(bytes.to_vec()).map_err(|_| Error::BadResponse)
 }
 
-fn leaf_base64(pem: &str) -> Option<String> {
-    let (_, leaf) = pem.split_once("-----BEGIN CERTIFICATE-----")?;
-    let (encoded, _) = leaf.split_once("-----END CERTIFICATE-----")?;
-    Some(
-        encoded
-            .chars()
-            .filter(|value| !value.is_ascii_whitespace())
-            .collect(),
-    )
-}
-
-async fn leaf_fingerprint(pem: &str) -> Option<String> {
-    let encoded = leaf_base64(pem)?;
-    let window = window();
-    let der: Vec<_> = window
-        .atob(&encoded)
-        .ok()?
-        .chars()
-        .map(|value| value as u8)
-        .collect();
-    // Secure browser contexts expose SubtleCrypto. Other contexts still show
-    // the saved fingerprint but cannot compare it with the submitted leaf.
-    let property = |value: &JsValue, key: &str| Reflect::get(value, &key.into()).ok();
-    let crypto = property(window.as_ref(), "crypto")?;
-    let subtle = property(&crypto, "subtle")?;
-    let digest: Function = property(&subtle, "digest")?.dyn_into().ok()?;
-    let bytes = Uint8Array::from(der.as_slice());
-    let promise: Promise = digest
-        .call2(&subtle, &"SHA-256".into(), bytes.as_ref())
-        .ok()?
-        .dyn_into()
-        .ok()?;
-    let output = JsFuture::from(promise).await.ok()?;
-    let hash = Uint8Array::new(&output).to_vec();
-    (hash.len() == 32).then(|| hash.iter().map(|byte| format!("{byte:02x}")).collect())
+fn operation_active(
+    busy: RwSignal<bool>,
+    selected: RwSignal<Option<(String, String)>>,
+    key: &str,
+) -> bool {
+    busy.try_get_untracked() == Some(true)
+        && selected.try_with_untracked(|selection| {
+            selection
+                .as_ref()
+                .is_some_and(|(current, _)| current == key)
+        }) == Some(true)
 }
 
 pub(super) fn panel(
@@ -156,7 +162,7 @@ pub(super) fn panel(
     let target = StoredValue::new((key, path));
     let saved = RwSignal::new(None::<SavedUpload>);
     let busy = RwSignal::new(false);
-    let review = RwSignal::new(false);
+    let review = RwSignal::new(None::<RotationPreview>);
     let notice = RwSignal::new(None::<&'static str>);
     let inputs = [Input::new(), Input::new(), Input::new()];
     let [cert_input, key_input, issuer_input] = inputs;
@@ -167,7 +173,7 @@ pub(super) fn panel(
         batch(|| {
             busy.set(true);
             saved.set(None);
-            review.set(false);
+            review.set(None);
             notice.set(Some("正在读取已保存证书的轮换信息…"));
         });
         spawn_local(async move {
@@ -190,13 +196,21 @@ pub(super) fn panel(
 
     let preview = move |event: SubmitEvent| {
         event.prevent_default();
-        if busy.get_untracked() || review.get_untracked() || !saved.with_untracked(Option::is_some)
-        {
+        if busy.get_untracked() || review.with_untracked(Option::is_some) {
             return;
         }
-        if file(cert_input).as_ref().and_then(file_size).is_none()
-            || file(key_input).as_ref().and_then(file_size).is_none()
-            || file(issuer_input)
+        let Some(observed) = saved.get_untracked() else {
+            return;
+        };
+        let (Some(cert), Some(key_file), issuer) =
+            (file(cert_input), file(key_input), file(issuer_input))
+        else {
+            notice.set(Some("请选择证书和配对私钥。"));
+            return;
+        };
+        if file_size(&cert).is_none()
+            || file_size(&key_file).is_none()
+            || issuer
                 .as_ref()
                 .is_some_and(|file| file_size(file).is_none())
         {
@@ -205,19 +219,55 @@ pub(super) fn panel(
             ));
             return;
         }
-        notice.set(None);
-        review.set(true);
+        let (key, path) = target.get_value();
+        busy.set(true);
+        notice.set(Some("正在验证证书轮换候选…"));
+        spawn_local(async move {
+            let active = || operation_active(busy, selected, &key);
+            let result = async {
+                let request =
+                    read_candidate(&observed.revision, None, cert, key_file, issuer, &active)
+                        .await?;
+                if !active() {
+                    return Err(Error::Connection);
+                }
+                let candidate: RotationPreview =
+                    api::post(&format!("{path}/preview"), &request).await?;
+                candidate
+                    .is_valid()
+                    .then_some(candidate)
+                    .ok_or(Error::BadResponse)
+            }
+            .await;
+            if active() {
+                batch(|| {
+                    match result {
+                        Ok(candidate) => {
+                            let _ = review.try_set(Some(candidate));
+                            let _ = notice.try_set(None);
+                        }
+                        Err(error) => {
+                            let _ = notice.try_set(Some(preview_notice(&error)));
+                        }
+                    }
+                    let _ = busy.try_set(false);
+                });
+            }
+        });
     };
     let confirm = move |_| {
-        if busy.get_untracked() || !review.get_untracked() {
+        if busy.get_untracked() {
             return;
         }
+        let Some(candidate) = review.get_untracked() else {
+            return;
+        };
         let Some(observed) = saved.get_untracked() else {
             return;
         };
         let (cert, key_file, issuer) = (file(cert_input), file(key_input), file(issuer_input));
         clear_files(inputs);
-        review.set(false);
+        review.set(None);
         let (Some(cert), Some(key_file)) = (cert, key_file) else {
             notice.set(Some("请选择证书和配对私钥。"));
             return;
@@ -226,30 +276,14 @@ pub(super) fn panel(
         busy.set(true);
         notice.set(Some("正在复核、保存并重新读取证书…"));
         spawn_local(async move {
-            let active = || {
-                busy.try_get_untracked() == Some(true)
-                    && selected.try_with_untracked(|selection| {
-                        selection
-                            .as_ref()
-                            .is_some_and(|(current, _)| current == &key)
-                    }) == Some(true)
-            };
+            let active = || operation_active(busy, selected, &key);
             let latest = read_saved(&path, &key).await;
             if !active() {
                 return;
             }
             let (readback, message) = match latest {
                 Ok(value) if value == observed => {
-                    match rotate(
-                        &path,
-                        &key,
-                        &observed.revision,
-                        cert,
-                        key_file,
-                        issuer,
-                        active,
-                    )
-                    .await
+                    match rotate(&path, &observed, candidate, cert, key_file, issuer, active).await
                     {
                         Some(result) => result,
                         None => return,
@@ -276,7 +310,7 @@ pub(super) fn panel(
             <h2 id="cert-rotation-heading">{heading}</h2>
             {move || notice.get().map(status)}
             {move || saved.with(|value| value.as_ref().map(saved_details))}
-            <div hidden=move || saved.with(Option::is_none) || review.get() || busy.get()>
+            <div hidden=move || saved.with(Option::is_none) || review.with(Option::is_some) || busy.get()>
             <form class="configuration-toolbar" on:submit=preview>
                 <label for="rotation-certificate">"新证书 PEM"</label>
                 <input id="rotation-certificate" type="file" accept=".pem,.crt" node_ref=cert_input required/>
@@ -287,13 +321,14 @@ pub(super) fn panel(
                 <button type="submit">"预览证书轮换"</button>
             </form>
             </div>
-            <div hidden=move || !review.get()>
+            <div hidden=move || review.with(Option::is_none)>
+                {move || review.with(|value| value.as_ref().map(preview_details))}
                 <p>"将所选 PEM 保存至此证书条目？重载或重启后生效。"</p>
                 <p class="help">"颁发者文件留空时，保存为空。"</p>
                 <button type="button" on:click=confirm>"确认保存证书轮换"</button>
                 <button type="button" class="quiet" on:click=move |_| {
                     clear_files(inputs);
-                    review.set(false);
+                    review.set(None);
                 }>"取消本次轮换"</button>
             </div>
             <button type="button" class="quiet" disabled=move || busy.get()
@@ -312,64 +347,103 @@ pub(super) fn panel(
 
 async fn rotate(
     path: &str,
-    key: &str,
-    revision: &str,
+    observed: &SavedUpload,
+    candidate: RotationPreview,
     cert: File,
     key_file: File,
     issuer: Option<File>,
     active: impl Fn() -> bool,
 ) -> Option<(Option<SavedUpload>, &'static str)> {
-    let materials = async {
-        let cert_pem = read_pem(cert).await?;
-        let expected = leaf_fingerprint(&cert_pem).await;
-        let issuer_pem = if let Some(issuer) = issuer {
-            read_pem(issuer).await?
-        } else {
-            String::new()
-        };
-        if !active() {
-            return Err(Error::Connection);
-        }
-        // Read the private key last and send it only after the selection check.
-        let key_pem = read_pem(key_file).await?;
-        Ok::<_, Error>((
-            RotationRequest {
-                revision,
-                cert_pem,
-                key_pem,
-                issuer_pem,
-            },
-            expected,
-        ))
-    };
-    let result = materials.await;
+    let result = read_candidate(
+        &observed.revision,
+        Some(&candidate.receipt),
+        cert,
+        key_file,
+        issuer,
+        &active,
+    )
+    .await;
     if !active() {
         return None;
     }
-    let (request, expected) = match result {
-        Ok(value) => value,
+    let request = match result {
+        Ok(request) => request,
         Err(_) => {
             return Some((
-                read_saved(path, key).await.ok(),
+                read_saved(path, &observed.key).await.ok(),
                 "无法读取所选 PEM 文件。请重新选择 UTF-8 文件。",
             ));
         }
     };
     let result: Result<Receipt, Error> = api::put(path, &request).await;
     drop(request);
-    let readback = read_saved(path, key).await.ok();
-    let message = save_notice(&result, readback.as_ref(), expected.as_deref());
+    let readback = read_saved(path, &observed.key).await.ok();
+    let message = save_notice(&result, readback.as_ref(), &candidate.fingerprint);
     Some((readback, message))
 }
 
+async fn read_candidate<'a>(
+    revision: &'a str,
+    preview_receipt: Option<&'a str>,
+    cert: File,
+    key_file: File,
+    issuer: Option<File>,
+    active: impl Fn() -> bool,
+) -> Result<RotationRequest<'a>, Error> {
+    let cert_pem = read_pem(cert).await?;
+    let issuer_pem = if let Some(issuer) = issuer {
+        read_pem(issuer).await?
+    } else {
+        String::new()
+    };
+    if !active() {
+        return Err(Error::Connection);
+    }
+    let key_pem = read_pem(key_file).await?;
+    Ok(RotationRequest {
+        revision,
+        cert_pem,
+        key_pem,
+        issuer_pem,
+        preview_receipt,
+    })
+}
+
 fn saved_details(value: &SavedUpload) -> impl IntoView + use<> {
-    let fingerprint = value.fingerprint.clone().unwrap_or_else(|| "未提供".into());
-    let expires = value.not_after_unix.map(|seconds| {
+    certificate_details(
+        "已保存叶证书 SHA-256",
+        value.fingerprint.as_deref(),
+        value.not_after_unix,
+    )
+}
+
+fn preview_details(value: &RotationPreview) -> impl IntoView + use<> {
+    let details = certificate_details(
+        "候选叶证书 SHA-256",
+        Some(&value.fingerprint),
+        value.not_after_unix,
+    );
+    let names = (!value.names.is_empty()).then(|| value.names.join("、"));
+    let omitted = value.name_count.saturating_sub(value.names.len());
+    view! {
+        {details}
+        {names.map(|names| view! { <p>{names}</p> })}
+        {(omitted > 0).then(|| format!("另有 {omitted} 个名称未显示。"))}
+    }
+}
+
+fn certificate_details(
+    label: &'static str,
+    fingerprint: Option<&str>,
+    not_after_unix: Option<i64>,
+) -> impl IntoView + use<> {
+    let fingerprint = fingerprint.unwrap_or("未提供").to_owned();
+    let expires = not_after_unix.map(|seconds| {
         String::from(Date::new(&JsValue::from_f64(seconds as f64 * 1_000.0)).to_iso_string())
     });
     view! {
         <dl class="metrics">
-            <div><dt>"已保存叶证书 SHA-256"</dt><dd><code>{fingerprint}</code></dd></div>
+            <div><dt>{label}</dt><dd><code>{fingerprint}</code></dd></div>
             <div><dt>"到期时间（UTC）"</dt><dd>{
                 if let Some(date) = expires {
                     let text = date.trim_end_matches(".000Z").replace('T', " ");
@@ -379,6 +453,14 @@ fn saved_details(value: &SavedUpload) -> impl IntoView + use<> {
                 }
             }</dd></div>
         </dl>
+    }
+}
+
+fn preview_notice(error: &Error) -> &'static str {
+    match error {
+        Error::Http(409 | 412) => "证书配置或轮换条件已变化，请重新读取并选择文件。",
+        Error::Http(400 | 413 | 422) => "候选 PEM 未通过验证，请核对证书、私钥与有效期。",
+        _ => read_notice(error),
     }
 }
 
@@ -395,14 +477,11 @@ fn read_notice(error: &Error) -> &'static str {
 fn save_notice(
     result: &Result<Receipt, Error>,
     readback: Option<&SavedUpload>,
-    expected: Option<&str>,
+    expected: &str,
 ) -> &'static str {
     match result {
         Ok(Receipt { ok: true })
-            if readback
-                .and_then(|value| value.fingerprint.as_deref())
-                .zip(expected)
-                .is_some_and(|(actual, expected)| actual == expected) =>
+            if readback.and_then(|value| value.fingerprint.as_deref()) == Some(expected) =>
         {
             "证书轮换已保存并核对指纹。请重载或重启。"
         }
@@ -447,18 +526,40 @@ mod tests {
     }
 
     #[test]
-    fn rotation_request_uses_the_observed_revision_and_only_pem_fields() {
-        let request = RotationRequest {
+    fn rotation_request_binds_save_to_the_preview() {
+        let mut request = RotationRequest {
             revision: "observed",
             cert_pem: "leaf".into(),
             key_pem: "fixture".into(),
             issuer_pem: "".into(),
+            preview_receipt: None,
         };
         assert_eq!(
-            serde_json::to_value(request).unwrap(),
+            serde_json::to_value(&request).unwrap(),
             json!({"revision":"observed", "certPem":"leaf", "keyPem":"fixture", "issuerPem":""})
         );
-        assert_eq!(leaf_base64("-----BEGIN CERTIFICATE-----\nY Q==\r\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nYg==\n-----END CERTIFICATE-----").as_deref(), Some("YQ=="));
+        request.preview_receipt = Some("candidate");
+        assert_eq!(
+            serde_json::to_value(request).unwrap()["previewReceipt"],
+            "candidate"
+        );
+    }
+
+    #[test]
+    fn rotation_preview_rejects_unusable_receipts_and_metadata() {
+        let mut preview = RotationPreview {
+            fingerprint: "a".repeat(64),
+            not_after_unix: Some(1_800_000_000),
+            names: vec!["example.test".into()],
+            name_count: 1,
+            receipt: "r".repeat(43),
+        };
+        assert!(preview.is_valid());
+        preview.receipt.push('=');
+        assert!(!preview.is_valid());
+        preview.receipt.pop();
+        preview.name_count = 0;
+        assert!(!preview.is_valid());
     }
 
     #[test]
@@ -472,13 +573,11 @@ mod tests {
             revision: "a".repeat(43),
         };
         let ok = Ok(Receipt { ok: true });
-        assert!(save_notice(&ok, Some(&saved), Some(&fingerprint)).contains("并核对指纹"));
-        assert!(!save_notice(&ok, Some(&saved), Some(&"b".repeat(64))).contains("并核对指纹"));
-        assert!(!save_notice(&ok, Some(&saved), None).contains("并核对指纹"));
-        assert!(!save_notice(&ok, None, Some(&fingerprint)).contains("并核对指纹"));
+        assert!(save_notice(&ok, Some(&saved), &fingerprint).contains("并核对指纹"));
+        assert!(!save_notice(&ok, Some(&saved), &"b".repeat(64)).contains("并核对指纹"));
+        assert!(!save_notice(&ok, None, &fingerprint).contains("并核对指纹"));
         assert!(
-            save_notice(&Err(Error::Http(412)), Some(&saved), Some(&fingerprint))
-                .contains("重新读取")
+            save_notice(&Err(Error::Http(412)), Some(&saved), &fingerprint).contains("重新读取")
         );
     }
 }

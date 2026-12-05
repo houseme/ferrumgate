@@ -68,6 +68,8 @@
 | PUT | `/api/webservice/listeners/{listener}/sites/{site}/upstream-ca` | Conditionally save only the CA filename of an enabled HTTPS proxy site | webservice:write |
 | GET | `/api/webservice/listeners/{listener}/sites/{site}/upstream-read-idle` | Read the saved upstream response body idle timeout and site revision | webservice:read |
 | PUT | `/api/webservice/listeners/{listener}/sites/{site}/upstream-read-idle` | Conditionally save the upstream response body idle timeout of a proxy site | webservice:write |
+| GET | `/api/webservice/listeners/{listener}/sites/{site}/upstream-response-headers` | Read the saved upstream response header timeout and site revision | webservice:read |
+| PUT | `/api/webservice/listeners/{listener}/sites/{site}/upstream-response-headers` | Conditionally save the upstream response header timeout of a proxy site | webservice:write |
 | POST | `/api/webservice/loginpage/preview` | Preview site login appearance without saving | webservice:write |
 | GET | `/api/webservice/listeners` | List configured Web listeners | webservice:read |
 | POST | `/api/webservice/listeners` | Create a Web listener | webservice:write |
@@ -96,6 +98,7 @@
 | POST | `/api/portforward/rules-delete` | Delete port forwarding rules | portforward:write |
 | PUT | `/api/portforward/settings` | Replace port forwarding settings | portforward:write |
 | GET | `/api/ssl/certs/{key}/rotation` | Read saved uploaded certificate metadata and its rotation revision | ssl:read |
+| POST | `/api/ssl/certs/{key}/rotation/preview` | Validate uploaded certificate rotation without saving | ssl:write |
 | PUT | `/api/ssl/certs/{key}/rotation` | Stage uploaded certificate PEM against an observed rotation revision | ssl:write |
 | GET | `/api/ssl/certs` | List certificate entries | ssl:read |
 | POST | `/api/ssl/certs` | Register an uploaded certificate | ssl:write |

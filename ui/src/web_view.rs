@@ -286,7 +286,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
     let selected = RwSignal::new(None::<(String, String, bool)>);
     let statistics_site = RwSignal::new(None::<(String, String)>);
     let ca_site = RwSignal::new(None::<(String, String)>);
-    let idle_site = RwSignal::new(None::<(String, String)>);
+    let timeout_site = RwSignal::new(None::<(String, String, upstream_read_idle::Timeout)>);
     let port_selection = RwSignal::new(None::<secondary_port::Selection>);
     let listener_query = RwSignal::new(String::new());
     let site_query = RwSignal::new(String::new());
@@ -328,7 +328,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
             if next != previous {
                 statistics_site.set(None);
                 ca_site.set(None);
-                idle_site.set(None);
+                timeout_site.set(None);
                 if next.is_none() {
                     sites.set(Load::Pending);
                     site_query.set(String::new());
@@ -361,7 +361,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                         if !busy.get_untracked() {
                             statistics_site.set(None);
                             ca_site.set(None);
-                            idle_site.set(None);
+                            timeout_site.set(None);
                             port_selection.set(None);
                             load(listeners, busy, LISTENERS_PATH.to_owned());
                         }
@@ -428,7 +428,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                                                     batch(|| {
                                                         statistics_site.set(None);
                                                         ca_site.set(None);
-                                                        idle_site.set(None);
+                                                        timeout_site.set(None);
                                                         if !selected.with_untracked(|current| {
                                                             current.as_ref().is_some_and(|(current_key, _, _)| current_key == &key)
                                                         }) {
@@ -477,7 +477,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                     let name = name.clone();
                     let listener = key.clone();
                     let ca_listener = listener.clone();
-                    let idle_listener = listener.clone();
+                    let timeout_listener = listener.clone();
                     let enabled = *enabled;
                     view! {
                         <div class="configuration-toolbar">
@@ -487,7 +487,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                                     if !busy.get_untracked() && let Some(path) = &path {
                                         statistics_site.set(None);
                                         ca_site.set(None);
-                                        idle_site.set(None);
+                                        timeout_site.set(None);
                                         load(sites, busy, path.clone());
                                     }
                                 }>"刷新站点"</button>
@@ -502,7 +502,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                                 }/>
                         </div>
                         {move || sites.with(|result| {
-                            sites_table(result, &site_query.get(), site_page, enabled, statistics_site, ca_site, idle_site)
+                            sites_table(result, &site_query.get(), site_page, enabled, statistics_site, ca_site, timeout_site)
                         })}
                         {move || statistics_site.get().map(|(site, name)| {
                             view! { <site_stats::SiteStats listener=listener.clone() site name/> }
@@ -510,8 +510,8 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                         {move || ca_site.get().map(|(site, name)| {
                             view! { <upstream_ca::UpstreamCa listener=ca_listener.clone() site name administrator/> }
                         })}
-                        {move || idle_site.get().map(|(site, name)| {
-                            view! { <upstream_read_idle::UpstreamReadIdle listener=idle_listener.clone() site name administrator/> }
+                        {move || timeout_site.get().map(|(site, name, policy)| {
+                            view! { <upstream_read_idle::UpstreamTimeout listener=timeout_listener.clone() site name administrator policy/> }
                         })}
                     }.into_any()
                 })}
@@ -1686,7 +1686,7 @@ fn sites_table(
     listener_enabled: bool,
     statistics_site: RwSignal<Option<(String, String)>>,
     ca_site: RwSignal<Option<(String, String)>>,
-    idle_site: RwSignal<Option<(String, String)>>,
+    timeout_site: RwSignal<Option<(String, String, upstream_read_idle::Timeout)>>,
 ) -> AnyView {
     let rows = match result {
         Load::Pending => return status("正在读取站点…").into_any(),
@@ -1745,21 +1745,24 @@ fn sites_table(
                         }>"上游 CA"</button>
                 }
             });
-            let read_idle = proxy_settings.then(|| {
-                let key = site.key.clone();
-                let site_name = name.clone();
-                let pressed_key = key.clone();
-                view! {
-                    <button class="quiet" type="button"
-                        aria-pressed=move || idle_site.with(|current| current.as_ref()
-                            .is_some_and(|(key, _)| key == &pressed_key)).to_string()
-                        on:click=move |_| {
-                            if !idle_site.with_untracked(|current| current.as_ref()
-                                .is_some_and(|(selected_key, _)| selected_key == &key)) {
-                                idle_site.set(Some((key.clone(), site_name.clone())));
-                            }
-                        }>"上游读空闲超时"</button>
-                }
+            let timeout_actions = proxy_settings.then(|| {
+                use upstream_read_idle::Timeout;
+                [Timeout::ReadIdle, Timeout::ResponseHeaders].into_iter().map(|policy| {
+                    let key = site.key.clone();
+                    let site_name = name.clone();
+                    let pressed_key = key.clone();
+                    view! {
+                        <button class="quiet" type="button"
+                            aria-pressed=move || timeout_site.with(|current| current.as_ref()
+                                .is_some_and(|(key, _, kind)| key == &pressed_key && *kind == policy)).to_string()
+                            on:click=move |_| {
+                                if !timeout_site.with_untracked(|current| current.as_ref()
+                                    .is_some_and(|(selected_key, _, kind)| selected_key == &key && *kind == policy)) {
+                                    timeout_site.set(Some((key.clone(), site_name.clone(), policy)));
+                                }
+                            }>{policy.label()}</button>
+                    }
+                }).collect_view()
             });
             view! {
                 <tr>
@@ -1767,7 +1770,7 @@ fn sites_table(
                     <td class="site-domains">{domains}</td>
                     <td>{kind}</td>
                     <td>{enabled_badge(site.enable)}</td>
-                    <td>{statistics}{trust}{read_idle}</td>
+                    <td>{statistics}{trust}{timeout_actions}</td>
                 </tr>
             }
         })

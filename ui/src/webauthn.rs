@@ -7,7 +7,10 @@ use web_sys::{
     js_sys::{Function, JSON, Reflect},
 };
 
-use crate::api::{self, Error};
+use crate::{
+    LocalizedText,
+    api::{self, Error},
+};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Ceremony {
@@ -156,17 +159,27 @@ pub(crate) async fn prove(ceremony: Ceremony, request: Value) -> Result<Proof, B
     })
 }
 
-fn sign_in_error(error: &Error) -> &'static str {
+fn sign_in_error(error: &Error) -> LocalizedText {
     match error {
-        Error::Http(400 | 401) => "Passkey 验证未通过。请重试或使用密码登录。",
-        Error::Http(404) => "当前管理入口未提供 Passkey 登录。",
-        _ => error.notice(),
+        Error::Http(400 | 401) => LocalizedText(
+            "Passkey 验证未通过。请重试或使用密码登录。",
+            "Passkey verification failed. Try again or sign in with your password.",
+        ),
+        Error::Http(404) => LocalizedText(
+            "当前管理入口未提供 Passkey 登录。",
+            "Passkey sign-in is unavailable at this management endpoint.",
+        ),
+        _ => error.into(),
     }
 }
 
-pub(crate) async fn sign_in() -> Result<String, &'static str> {
+pub(crate) async fn sign_in() -> Result<String, LocalizedText> {
+    const UNSUPPORTED: LocalizedText = LocalizedText(
+        "当前浏览器或地址无法使用 Passkey。",
+        "This browser or address does not support passkeys.",
+    );
     if !available(Ceremony::Authentication) {
-        return Err("当前浏览器或地址无法使用 Passkey。");
+        return Err(UNSUPPORTED);
     }
     let request = api::post_without_body("api/login/passkey/begin")
         .await
@@ -174,9 +187,15 @@ pub(crate) async fn sign_in() -> Result<String, &'static str> {
     let proof = prove(Ceremony::Authentication, request)
         .await
         .map_err(|error| match error {
-            BrowserError::Unsupported => "当前浏览器或地址无法使用 Passkey。",
-            BrowserError::InvalidOptions => "管理服务返回的 Passkey 验证参数无效。",
-            BrowserError::Incomplete => "验证器未完成登录。请重试或使用密码登录。",
+            BrowserError::Unsupported => UNSUPPORTED,
+            BrowserError::InvalidOptions => LocalizedText(
+                "管理服务返回的 Passkey 验证参数无效。",
+                "The management service returned invalid passkey verification options.",
+            ),
+            BrowserError::Incomplete => LocalizedText(
+                "验证器未完成登录。请重试或使用密码登录。",
+                "The authenticator did not complete sign-in. Try again or use your password.",
+            ),
         })?;
     api::finish_passkey_login(&Assertion {
         challenge: &proof.challenge,
@@ -244,13 +263,20 @@ mod tests {
     #[test]
     fn unavailable_or_failed_passkey_sign_in_uses_fixed_passkey_notices() {
         assert_eq!(
-            sign_in_error(&Error::Http(404)),
+            sign_in_error(&Error::Http(404)).0,
             "当前管理入口未提供 Passkey 登录。"
         );
         assert_eq!(
-            sign_in_error(&Error::Http(401)),
+            sign_in_error(&Error::Http(401)).0,
             "Passkey 验证未通过。请重试或使用密码登录。"
         );
-        assert_eq!(sign_in_error(&Error::Http(429)), Error::Http(429).notice());
+        assert_eq!(
+            sign_in_error(&Error::Http(429)).0,
+            Error::Http(429).notice()
+        );
+        assert_eq!(
+            sign_in_error(&Error::Http(401)).1,
+            "Passkey verification failed. Try again or sign in with your password."
+        );
     }
 }

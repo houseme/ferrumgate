@@ -39,6 +39,9 @@ pub mod limits {
     pub const MAX_MANAGED_RENAME_PATH_BYTES: usize = 4096;
     /// Maximum JSON body size for a management rename or copy.
     pub const MAX_MANAGED_RENAME_BODY_BYTES: u64 = 16 * 1024;
+    /// Maximum time between starting a verified copy and beginning publication.
+    pub const MANAGED_VERIFIED_COPY_DEADLINE: std::time::Duration =
+        std::time::Duration::from_secs(30);
     /// Concurrent blocking upload or copy writers, separate from short mutations.
     pub const MAX_MANAGED_UPLOADS: usize = 2;
     /// Maximum length of an unnormalized management upload path.

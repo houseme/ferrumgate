@@ -2114,7 +2114,166 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     assert_eq!(store.versions("ddns")?.len(), versions_before + 1);
 
     check_conditional_credentials(address, &store, &token, &writer).await?;
+    check_conditional_task_activation(address, &store, &token, &writer).await?;
     child.kill().await?;
+    Ok(())
+}
+
+async fn check_conditional_task_activation(
+    address: SocketAddr,
+    store: &ConfigStore,
+    reader: &str,
+    writer: &str,
+) -> Result<()> {
+    const FIRST: &str = "/api/ddns/tasks/012345abcdef/enable-conditional";
+    const SECOND: &str = "/api/ddns/tasks/212345abcdef/enable-conditional";
+    const CREDENTIALS: &str = "/api/ddns/tasks/012345abcdef/credentials/conditional";
+    let mut saved: Value = serde_json::from_slice(
+        &store
+            .load_raw("ddns")?
+            .context("saved DDNS configuration")?,
+    )?;
+    let index = saved["tasks"]
+        .as_array()
+        .context("saved tasks")?
+        .iter()
+        .position(|task| task["key"] == "012345abcdef")
+        .context("observed task")?;
+    saved["tasks"][index]["enable"] = false.into();
+    store.save("ddns", &saved)?;
+
+    let inspect = |path| async move {
+        let (status, headers, body) =
+            request_with_body(address, Method::GET, path, Some(reader), None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        let observed: Value = serde_json::from_slice(&body)?;
+        assert_eq!(observed["revision"].as_str().unwrap().len(), 43);
+        Ok::<_, anyhow::Error>(observed)
+    };
+    let put = |path, auth, body: Value| async move {
+        request_with_body(address, Method::PUT, path, auth, Some(&body.to_string())).await
+    };
+    let active_before = request(address, Method::GET, "/api/ddns/tasks", Some(reader)).await?;
+    let raw = store.load_raw("ddns")?;
+    let history = store.versions("ddns")?.len();
+    assert_eq!(
+        request(address, Method::GET, FIRST, None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let observed = inspect(FIRST).await?;
+    assert_eq!(
+        observed,
+        json!({"enable":false,"canEnable":true,"revision":observed["revision"]})
+    );
+    let request_body = json!({"enable":true,"revision":observed["revision"]});
+    for (path, auth, body, expected) in [
+        (FIRST, None, request_body.clone(), StatusCode::UNAUTHORIZED),
+        (
+            FIRST,
+            Some(reader),
+            request_body.clone(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            FIRST,
+            Some(writer),
+            json!({"enable":true}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            SECOND,
+            Some(writer),
+            request_body.clone(),
+            StatusCode::PRECONDITION_FAILED,
+        ),
+        (
+            FIRST,
+            Some(writer),
+            json!({"enable":true,"revision":inspect(CREDENTIALS).await?["revision"]}),
+            StatusCode::PRECONDITION_FAILED,
+        ),
+    ] {
+        let (actual, headers, _) = put(path, auth, body).await?;
+        assert_eq!(actual, expected, "{path}");
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+    }
+    assert_eq!(store.load_raw("ddns")?, raw);
+    assert_eq!(store.versions("ddns")?.len(), history);
+
+    // The public metadata stays the same, but a credential changed after review.
+    saved["tasks"][index]["credentials"]["secret"] = "********".into();
+    store.save("ddns", &saved)?;
+    let invalid_raw = store.load_raw("ddns")?;
+    let invalid_history = store.versions("ddns")?.len();
+    assert_eq!(
+        put(FIRST, Some(writer), request_body).await?.0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    let invalid = inspect(FIRST).await?;
+    assert_eq!(invalid["canEnable"], false);
+    assert_eq!(
+        put(
+            FIRST,
+            Some(writer),
+            json!({"enable":true,"revision":invalid["revision"]})
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(store.load_raw("ddns")?, invalid_raw);
+    assert_eq!(store.versions("ddns")?.len(), invalid_history);
+
+    saved["tasks"][index]["credentials"]["secret"] = "fixture-activation-secret".into();
+    store.save("ddns", &saved)?;
+    let revision = inspect(FIRST).await?["revision"].clone();
+    let enable = json!({"enable":true,"revision":revision});
+    let (status, headers, body) = put(FIRST, Some(writer), enable.clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"enable":true})
+    );
+    saved["tasks"][index]["enable"] = true.into();
+    let enabled_raw = store.load_raw("ddns")?.context("enabled config")?;
+    assert_eq!(serde_json::from_slice::<Value>(&enabled_raw)?, saved);
+    assert_eq!(
+        request(address, Method::GET, "/api/ddns/tasks", Some(reader)).await?,
+        active_before
+    );
+    assert_eq!(
+        put(FIRST, Some(writer), enable).await?.0,
+        StatusCode::PRECONDITION_FAILED
+    );
+
+    let observed = inspect(FIRST).await?;
+    assert_eq!(observed["enable"], true);
+    let history = store.versions("ddns")?.len();
+    let (status, headers, _) = put(
+        FIRST,
+        Some(writer),
+        json!({"enable":true,"revision":observed["revision"]}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(
+        store.load_raw("ddns")?.as_deref(),
+        Some(enabled_raw.as_slice())
+    );
+    assert_eq!(store.versions("ddns")?.len(), history);
+
+    let (status, headers, _) = put(
+        FIRST,
+        Some(writer),
+        json!({"enable":false,"revision":observed["revision"]}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(inspect(FIRST).await?["enable"], false);
     Ok(())
 }
 

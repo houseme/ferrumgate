@@ -1355,6 +1355,8 @@ Gately 的定位是「在浏览器里配置一切」，管理界面是产品的�
 
 后续工作按 [模块实现任务与验收计划 v2](IMPLEMENTATION_TASKS_V2_ZH.md) 的主责范围、前置关系与验收条件推进。
 
+第三十二轮覆盖配置应用计划、管理壳中英文切换、代理响应头期限、证书轮换预检、DDNS 条件启停、Compose 网络清单、FTP 账号策略、校验复制、告警恢复等待与离线升级交接复验。[交付与验收](IMPLEMENTATION_TASKS_V2_ZH.md#第三十二轮十个模块切片)
+
 第三十一轮覆盖代理读空闲配置、本地证书部署观测、回环 UDP 热移除、Tailscale 重启、OIDC 访问令牌撤销、SFTP 密钥认证、单渠道通知队列管理、备份策略恢复、可复现 tar 及 systemd 注册核对。[交付与验收](IMPLEMENTATION_TASKS_V2_ZH.md#第三十一轮十个模块切片)
 
 第三十轮覆盖 Web 上游读空闲期限、DDNS 凭据条件替换、EasyTier 重启、nftables 镜像恢复、Compose 卷清单、Cron 命令期限、共享账号暂存、本地备份候选、WoL 证据回看及离线升级交接。[交付与验收](IMPLEMENTATION_TASKS_V2_ZH.md#第三十轮十个模块切片)

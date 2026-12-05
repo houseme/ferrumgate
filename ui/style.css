@@ -56,6 +56,16 @@ body { margin: 0; line-height: 1.5; }
 
 .session { display: flex; align-items: center; gap: .55rem; flex-wrap: wrap; }
 
+.session select {
+    min-height: 2.4rem;
+    font: inherit;
+    color: inherit;
+    background: #122b25;
+    border: 1px solid currentColor;
+    border-radius: .42rem;
+    padding: .2rem .4rem;
+}
+
 .account-name { overflow-wrap: anywhere; max-width: 15rem; }
 
 .account-role { color: #b8ded2; font-size: .86rem; }
@@ -119,7 +129,7 @@ input:focus-visible, button:focus-visible {
     outline-offset: 3px;
 }
 
-.masthead button:focus-visible { outline-color: #b8ded2; }
+.masthead button:focus-visible, .masthead select:focus-visible { outline: 2px solid #b8ded2; outline-offset: 3px; }
 
 .notice {
     width: fit-content;

@@ -5,7 +5,49 @@ use wasm_bindgen_futures::spawn_local;
 use super::{Load, site_stats::valid_key, status};
 use crate::api::{self, Error};
 
-const MAX_SECONDS: u32 = 3_600;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Timeout {
+    ReadIdle,
+    ResponseHeaders,
+}
+
+impl Timeout {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::ReadIdle => "上游读空闲超时",
+            Self::ResponseHeaders => "上游响应头超时",
+        }
+    }
+
+    fn segment(self) -> &'static str {
+        match self {
+            Self::ReadIdle => "upstream-read-idle",
+            Self::ResponseHeaders => "upstream-response-headers",
+        }
+    }
+
+    fn max_seconds(self) -> u32 {
+        match self {
+            Self::ReadIdle => 3_600,
+            Self::ResponseHeaders => 86_400,
+        }
+    }
+
+    fn zero_label(self) -> &'static str {
+        match self {
+            Self::ReadIdle => "关闭",
+            Self::ResponseHeaders => "继承网关默认值",
+        }
+    }
+
+    fn display_seconds(self, seconds: u32) -> String {
+        if seconds == 0 {
+            self.zero_label().into()
+        } else {
+            format!("{seconds} 秒")
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct Saved {
@@ -24,13 +66,16 @@ struct Receipt {
     seconds: u32,
 }
 
-fn parse_seconds(value: &str) -> Option<u32> {
-    value.parse().ok().filter(|seconds| *seconds <= MAX_SECONDS)
+fn parse_seconds(value: &str, policy: Timeout) -> Option<u32> {
+    value
+        .parse()
+        .ok()
+        .filter(|seconds| *seconds <= policy.max_seconds())
 }
 
-async fn inspect(path: &str) -> Result<Saved, Error> {
+async fn inspect(path: &str, policy: Timeout) -> Result<Saved, Error> {
     let saved: Saved = api::get(path).await?;
-    if saved.seconds > MAX_SECONDS
+    if saved.seconds > policy.max_seconds()
         || saved.revision.as_deref().is_some_and(|revision| {
             revision.len() != 43
                 || !revision
@@ -43,25 +88,22 @@ async fn inspect(path: &str) -> Result<Saved, Error> {
     Ok(saved)
 }
 
-fn display_seconds(seconds: u32) -> String {
-    if seconds == 0 {
-        "关闭".into()
-    } else {
-        format!("{seconds} 秒")
-    }
-}
-
 #[component]
-pub(super) fn UpstreamReadIdle(
+pub(super) fn UpstreamTimeout(
     listener: String,
     site: String,
     name: String,
     administrator: bool,
+    policy: Timeout,
 ) -> impl IntoView {
     if !valid_key(&listener) || !valid_key(&site) {
-        return status("无法读取此站点的上游读空闲超时。").into_any();
+        return status("无法读取此站点的上游超时。").into_any();
     }
-    let path = format!("api/webservice/listeners/{listener}/sites/{site}/upstream-read-idle");
+    let path = format!(
+        "api/webservice/listeners/{listener}/sites/{site}/{}",
+        policy.segment()
+    );
+    let max = policy.max_seconds();
     let details = RwSignal::new(Load::<Saved>::Pending);
     let busy = RwSignal::new(false);
     let draft = RwSignal::new(String::new());
@@ -91,7 +133,7 @@ pub(super) fn UpstreamReadIdle(
         });
         let path = read_path.clone();
         spawn_local(async move {
-            publish(inspect(&path).await, None);
+            publish(inspect(&path, policy).await, None);
         });
     };
     load();
@@ -100,8 +142,11 @@ pub(super) fn UpstreamReadIdle(
         if !administrator || busy.get_untracked() {
             return;
         }
-        let Some(seconds) = draft.with_untracked(|value| parse_seconds(value)) else {
-            notice.set(Some("请输入 0–3600 秒的整数。"));
+        let Some(seconds) = draft.with_untracked(|value| parse_seconds(value, policy)) else {
+            notice.set(Some(match policy {
+                Timeout::ReadIdle => "请输入 0–3600 秒的整数。",
+                Timeout::ResponseHeaders => "请输入 0–86400 秒的整数。",
+            }));
             return;
         };
         if details.with_untracked(|state| {
@@ -128,7 +173,7 @@ pub(super) fn UpstreamReadIdle(
         let path = path.clone();
         spawn_local(async move {
             let saved = api::put::<Receipt>(&path, &Update { seconds, revision }).await;
-            let observed = inspect(&path).await;
+            let observed = inspect(&path, policy).await;
             let message = match saved {
                 Ok(receipt)
                     if receipt.seconds == seconds
@@ -137,16 +182,16 @@ pub(super) fn UpstreamReadIdle(
                     "已保存并核对。重载或重启后生效。"
                 }
                 Err(Error::Http(409)) => "配置已变化。请核对重新读取的值后再确认。",
-                Err(Error::Http(401 | 403)) => "当前会话无权修改上游读空闲超时。",
+                Err(Error::Http(401 | 403)) => "当前会话无权修改上游超时。",
                 _ => "无法确认保存结果。请核对重新读取的值。",
             };
             publish(observed, Some(message));
         });
     };
     view! {
-        <section class="module-panel configuration-panel" aria-labelledby="web-upstream-read-idle-heading">
+        <section class="module-panel configuration-panel" aria-labelledby="web-upstream-timeout-heading">
             <div class="list-toolbar">
-                <h3 id="web-upstream-read-idle-heading">"上游读空闲超时 · "{name}</h3>
+                <h3 id="web-upstream-timeout-heading">{policy.label()}" · "{name}</h3>
                 <button type="button" class="quiet" disabled=move || busy.get()
                     on:click=move |_| load()>"重新读取"</button>
             </div>
@@ -155,21 +200,21 @@ pub(super) fn UpstreamReadIdle(
                 Load::Pending => status("正在读取已保存的超时…").into_any(),
                 Load::Failed(message) => status(message).into_any(),
                 Load::Ready(saved) => {
-                    let saved_value = display_seconds(saved.seconds);
+                    let saved_value = policy.display_seconds(saved.seconds);
                     let editable = administrator && saved.revision.is_some();
                     let save = save.clone();
                     view! {
                         <p>"已保存 "{saved_value}</p>
                         {move || editable.then(|| match proposed.get() {
                             Some(seconds) => view! {
-                                <p>"确认保存 "{display_seconds(seconds)}"？重载或重启后生效。"</p>
+                                <p>"确认保存 "{policy.display_seconds(seconds)}"？重载或重启后生效。"</p>
                                 <button type="button" disabled=move || busy.get() on:click=save.clone()>"确认保存"</button>
                                 <button type="button" class="quiet" on:click=move |_| proposed.set(None)>"取消"</button>
                             }.into_any(),
                             None => view! {
                                 <form class="configuration-toolbar" on:submit=review>
-                                    <label for="web-upstream-read-idle-seconds">"响应体读空闲超时（秒，0 为关闭）"</label>
-                                    <input id="web-upstream-read-idle-seconds" type="number" min="0" max="3600" step="1"
+                                    <label for="web-upstream-timeout-seconds">{policy.label()}"（秒，0 "{policy.zero_label()}"）"</label>
+                                    <input id="web-upstream-timeout-seconds" type="number" min="0" max=max step="1"
                                         prop:value=move || draft.get() disabled=move || busy.get()
                                         on:input=move |event| draft.set(event_target_value(&event))/>
                                     <button type="submit" disabled=move || busy.get()>"核对设置"</button>
@@ -185,14 +230,24 @@ pub(super) fn UpstreamReadIdle(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_seconds;
+    use super::{Timeout, parse_seconds};
 
     #[test]
     fn timeout_draft_requires_an_integer_in_range() {
-        assert_eq!(parse_seconds("0"), Some(0));
-        assert_eq!(parse_seconds("3600"), Some(3_600));
-        for invalid in ["", "-1", "3601", "2.5", "1e2"] {
-            assert_eq!(parse_seconds(invalid), None, "{invalid}");
+        for (policy, maximum, beyond) in [
+            (Timeout::ReadIdle, "3600", "3601"),
+            (Timeout::ResponseHeaders, "86400", "86401"),
+        ] {
+            assert_eq!(parse_seconds("0", policy), Some(0));
+            assert_eq!(parse_seconds(maximum, policy), Some(policy.max_seconds()));
+            for invalid in ["", "-1", beyond, "2.5", "1e2"] {
+                assert_eq!(parse_seconds(invalid, policy), None, "{invalid}");
+            }
         }
+        assert_eq!(
+            Timeout::ResponseHeaders.display_seconds(0),
+            "继承网关默认值"
+        );
+        assert_eq!(Timeout::ReadIdle.display_seconds(0), "关闭");
     }
 }

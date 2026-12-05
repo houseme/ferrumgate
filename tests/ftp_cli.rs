@@ -1056,6 +1056,170 @@ async fn directory_ftp_stages_loopback_settings_until_restart() -> Result<()> {
 }
 
 #[tokio::test]
+async fn directory_ftp_stages_single_root_access_without_replacing_credentials() -> Result<()> {
+    const ACCESS: &str = "/api/ftp/users/local/access";
+    const OTHER: &str = "/api/ftp/users/other/access";
+    const MOUNTED: &str = "/api/ftp/users/mounted/access";
+    const PASSWORD: &str = "Fixture-ftp-access$123";
+
+    let temporary = tempfile::tempdir()?;
+    let directory = temporary.path().join("private");
+    let share = temporary.path().join("share");
+    std::fs::create_dir(&share)?;
+    let store = ConfigStore::open(&directory)?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator", "passwordHash": bcrypt::hash("Admin-FTP-Fixture$123", 4)?,
+            "sessionSecret": "fixture-session-secret-for-ftp-access"
+        }),
+    )?;
+    let reserved = TcpListener::bind("127.0.0.1:0").await?;
+    let ftp = reserved.local_addr()?;
+    let password_hash = bcrypt::hash(PASSWORD, 4)?;
+    let mut saved = json!({"enable": true, "port": ftp.port(), "users": [
+        {"name": "local", "password": password_hash, "root": share},
+        {"name": "other", "password": password_hash, "root": share, "readOnly": true},
+        {"name": "mounted", "password": password_hash, "mounts": [{"name": "data", "path": share, "readOnly": true}]}
+    ]});
+    store.save("ftp", &saved)?;
+    let tokens = TokenManager::open(store.clone(), ["ftp".into()], Instant::now())?;
+    let issue = |level| {
+        tokens.create(
+            TokenInput {
+                name: format!("ftp-access-{level}"),
+                scopes: vec![format!("ftp:{level}")],
+                disabled: false,
+                expires_at: None,
+                group: None,
+            },
+            OffsetDateTime::now_utc(),
+        )
+    };
+    let (_, read) = issue("read")?;
+    let (_, write) = issue("write")?;
+    drop(tokens);
+    drop(reserved);
+
+    let login = || async {
+        let stream = timeout(DEADLINE, async {
+            loop {
+                if let Ok(stream) = TcpStream::connect(ftp).await {
+                    break stream;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        let mut control = BufReader::new(stream);
+        reply(&mut control, "220 ").await?;
+        send(&mut control, "USER local\r\n", "331 ").await?;
+        send(&mut control, &format!("PASS {PASSWORD}\r\n"), "230 ").await?;
+        Ok::<_, anyhow::Error>(control)
+    };
+    let (mut fgate, admin, _stderr) = start(&directory).await?;
+    let mut control = login().await?;
+    send(&mut control, "MKD before-policy\r\n", "257 ").await?;
+
+    assert_eq!(get(admin, ACCESS, None).await?.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        get(admin, MOUNTED, Some(&read)).await?.0,
+        StatusCode::CONFLICT
+    );
+    let (status, headers, body) = http(admin, Method::GET, ACCESS, Some(&read), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    let view: Value = serde_json::from_slice(&body)?;
+    let first_revision = view["revision"].as_str().context("FTP access revision")?;
+    assert_eq!(
+        view,
+        json!({"savedReadOnly": false, "loadedReadOnly": false, "revision": first_revision})
+    );
+    let candidate = json!({"readOnly": true, "revision": first_revision});
+    assert_eq!(
+        http(admin, Method::PUT, ACCESS, Some(&read), Some(&candidate))
+            .await?
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        http(admin, Method::PUT, OTHER, Some(&write), Some(&candidate))
+            .await?
+            .0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    for (input, expected) in [
+        (
+            json!({"readOnly": true, "revision": "invalid"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"readOnly": true, "revision": first_revision, "password": "foreign field"}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(
+            http(admin, Method::PUT, ACCESS, Some(&write), Some(&input))
+                .await?
+                .0,
+            expected
+        );
+    }
+    // A different account's draft changes the exact saved settings under the old revision.
+    saved["users"][1]["remark"] = json!("concurrent policy-independent edit");
+    store.save("ftp", &saved)?;
+    let externally_saved = store.load_raw("ftp")?;
+    assert_eq!(
+        http(admin, Method::PUT, ACCESS, Some(&write), Some(&candidate))
+            .await?
+            .0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(store.load_raw("ftp")?, externally_saved);
+    let (_, body) = get(admin, ACCESS, Some(&read)).await?;
+    let refreshed: Value = serde_json::from_slice(&body)?;
+    let candidate = json!({"readOnly": true, "revision": refreshed["revision"]});
+    let (status, headers, body) =
+        http(admin, Method::PUT, ACCESS, Some(&write), Some(&candidate)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"readOnly": true})
+    );
+
+    let (_, body) = get(admin, ACCESS, Some(&read)).await?;
+    let staged: Value = serde_json::from_slice(&body)?;
+    assert_eq!(staged["savedReadOnly"], true);
+    assert_eq!(staged["loadedReadOnly"], false);
+    let saved_draft = store.load_raw("ftp")?.context("staged FTP access policy")?;
+    let persisted: Value = serde_json::from_slice(&saved_draft)?;
+    saved["users"][0]["readOnly"] = json!(true);
+    assert_eq!(persisted, saved);
+    let same_policy = json!({"readOnly": true, "revision": staged["revision"]});
+    let (status, headers, _) =
+        http(admin, Method::PUT, ACCESS, Some(&write), Some(&same_policy)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(store.load_raw("ftp")?, Some(saved_draft));
+    send(&mut control, "MKD before-restart\r\n", "257 ").await?;
+    drop(control);
+    fgate.kill().await?;
+
+    let (mut fgate, admin, _stderr) = start(&directory).await?;
+    let (_, body) = get(admin, ACCESS, Some(&read)).await?;
+    let loaded: Value = serde_json::from_slice(&body)?;
+    assert_eq!(loaded["savedReadOnly"], true);
+    assert_eq!(loaded["loadedReadOnly"], true);
+    let mut control = login().await?;
+    send(&mut control, "PWD\r\n", "257 ").await?;
+    send(&mut control, "MKD denied\r\n", "550 ").await?;
+    assert!(!share.join("denied").exists());
+    fgate.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn directory_ftp_stages_control_limits_and_timeouts_until_restart() -> Result<()> {
     const SETTINGS: &str = "/api/ftp/settings";
     const PREVIEW: &str = "/api/ftp/settings/preview";

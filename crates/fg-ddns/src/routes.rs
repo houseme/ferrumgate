@@ -26,6 +26,8 @@
 //! | PUT | `/api/ddns/tasks/{key}` | `Task` | replaced `TaskView` (`********`/empty secret values keep the stored ones) |
 //! | DELETE | `/api/ddns/tasks/{key}` | — | `{"removed":1}` — managed staging only supports unused, disabled task drafts |
 //! | PUT | `/api/ddns/tasks/{key}/enable` | `{"enable":bool}` | `{"ok":true}` |
+//! | GET | `/api/ddns/tasks/{key}/enable-conditional` | — | saved activation, offline enable eligibility, and opaque revision |
+//! | PUT | `/api/ddns/tasks/{key}/enable-conditional` | `{"enable":bool,"revision":string}` | revision-bound activation for the next restart |
 //! | PUT | `/api/ddns/tasks/{key}/metadata` | `{"name"?:string,"remark"?:string,"expected"?:{"name":string,"remark":string}}` (name or remark required) | `{"ok":true}` — managed staging for the next restart, or `409` when expected metadata differs |
 //! | PUT | `/api/ddns/tasks-order` | `{"keys":[…]}` full ordered list | `{"ok":true}` |
 //! | PUT | `/api/ddns/tasks-enable` | `{"keys":[…],"enable":bool}` | `{"changed":N}` |
@@ -104,7 +106,9 @@ use crate::{
     validate::{self, Problem, merge_credentials},
 };
 
+mod activation;
 mod credentials;
+mod revision;
 
 /// Writes the whole [`FileConfig`] to `ddns.json`.
 pub type PersistFn = Arc<dyn Fn(&FileConfig) -> anyhow::Result<()> + Send + Sync>;
@@ -153,6 +157,7 @@ pub(crate) fn mount_admin(
 ) -> ApiRouter {
     let worker = Arc::new(Semaphore::new(1));
     let router = credentials::mount(router, store.clone(), worker.clone());
+    let router = activation::mount(router, store.clone(), worker.clone());
     let read_store = store.clone();
     let read_worker = worker.clone();
     let settings_store = store.clone();
@@ -1336,6 +1341,15 @@ fn stage_task_enable(
         validate_staged_task(config.settings, task)?;
     }
 
+    save_task_enable(store, raw, index, enable)
+}
+
+fn save_task_enable(
+    store: &ConfigStore,
+    raw: &[u8],
+    index: usize,
+    enable: bool,
+) -> Result<bool, ApiError> {
     update_managed_document(store, raw, |document| {
         let entry = document
             .get_mut("tasks")

@@ -22,6 +22,8 @@ struct Rule {
     op: Option<Comparison>,
     threshold: Option<f64>,
     duration_minutes: u32,
+    #[serde(default)]
+    recovery_minutes: u32,
     min_requests: u32,
 }
 
@@ -139,6 +141,10 @@ fn rule_summary(rules: &[Rule], requested: RwSignal<usize>) -> AnyView {
             let level = rule.level.label();
             let condition = rule.condition();
             let duration = format!("{} 分钟", rule.duration_minutes);
+            let recovery = match rule.recovery_minutes {
+                0 => "立即".to_owned(),
+                minutes => format!("{minutes} 分钟"),
+            };
             let minimum_requests = rule
                 .minimum_requests()
                 .map_or_else(|| "—".to_owned(), |minimum| format!("{minimum} 次"));
@@ -146,7 +152,8 @@ fn rule_summary(rules: &[Rule], requested: RwSignal<usize>) -> AnyView {
             view! {
                 <tr>
                     <th scope="row">{metric}</th><td>{level}</td>
-                    <td>{condition}</td><td>{duration}</td><td>{minimum_requests}</td>
+                    <td>{condition}</td><td>{duration}</td><td>{recovery}</td>
+                    <td>{minimum_requests}</td>
                     <td><span class="module-status" class:enabled=enabled>
                         {if enabled { "已启用" } else { "已停用" }}
                     </span></td>
@@ -164,6 +171,7 @@ fn rule_summary(rules: &[Rule], requested: RwSignal<usize>) -> AnyView {
             <table aria-label="性能告警策略">
                 <thead><tr><th scope="col">"指标"</th><th scope="col">"级别"</th>
                     <th scope="col">"触发条件"</th><th scope="col">"持续时间"</th>
+                    <th scope="col">"恢复等待"</th>
                     <th scope="col">"最低请求数"</th>
                     <th scope="col">"配置状态"</th></tr></thead>
                 <tbody>{rows}</tbody>
@@ -195,7 +203,7 @@ mod tests {
         let rules: Vec<Rule> = serde_json::from_str(
             r#"[
                 {"name":"fixture-private-policy","enable":false,"metric":"site5xx","level":"warn",
-                 "op":">","threshold":91,"durationMinutes":8,"minRequests":37,
+                 "op":">","threshold":91,"durationMinutes":8,"recoveryMinutes":3,"minRequests":37,
                  "sites":["fixture-private-site"],"remark":"fixture-private-remark"},
                 {"enable":true,"metric":"hostCpu","level":"error","durationMinutes":2,"minRequests":20}
             ]"#,
@@ -205,9 +213,11 @@ mod tests {
         assert_eq!(rules[0].metric.labels().0, "站点 5xx 比例");
         assert_eq!(rules[0].level.label(), "警告");
         assert_eq!(rules[0].duration_minutes, 8);
+        assert_eq!(rules[0].recovery_minutes, 3);
         assert_eq!(rules[0].condition(), "> 91%");
         assert_eq!(rules[0].minimum_requests(), Some(37));
         assert_eq!(rules[1].minimum_requests(), None);
+        assert_eq!(rules[1].recovery_minutes, 0);
         assert_eq!(rules[1].condition(), "未知条件");
     }
 
@@ -236,6 +246,7 @@ mod tests {
             op: Some(Comparison::AtLeast),
             threshold: Some(f64::INFINITY),
             duration_minutes: 1,
+            recovery_minutes: 0,
             min_requests: 0,
         };
         assert_eq!(rule.condition(), "未知条件");

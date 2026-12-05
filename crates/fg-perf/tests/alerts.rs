@@ -152,9 +152,61 @@ fn alert_recovered_on_clear() {
 }
 
 #[test]
+fn recovery_wait_restarts_after_a_breach_or_missing_reading() {
+    let mut evaluator = Evaluator::new();
+    let mut rule = host_cpu_rule("aaaa00000031", 90.0, 1);
+    rule.recovery_minutes = 1;
+    let rules = [rule];
+
+    evaluator.evaluate(&rules, &cpu_readings(Some(95.0)), at(0));
+    assert!(matches!(
+        evaluator
+            .evaluate(&rules, &cpu_readings(Some(95.0)), at(60))
+            .as_slice(),
+        [AlertEvent::Fired { .. }]
+    ));
+
+    for (second, cpu) in [
+        (65, Some(80.0)),
+        (124, Some(80.0)),
+        (125, Some(95.0)),
+        (130, Some(80.0)),
+        (189, None),
+        (190, Some(80.0)),
+        (249, Some(80.0)),
+    ] {
+        assert!(
+            evaluator
+                .evaluate(&rules, &cpu_readings(cpu), at(second))
+                .is_empty(),
+            "unexpected event at {second}s"
+        );
+        assert_eq!(
+            evaluator.active()[0].state,
+            AlertState::Firing { since: at(60) }
+        );
+    }
+    assert_eq!(
+        evaluator.evaluate(&rules, &cpu_readings(Some(80.0)), at(250)),
+        [AlertEvent::Recovered {
+            rule: "aaaa00000031".to_owned(),
+            object: None,
+            reason: RecoverReason::ConditionCleared,
+        }]
+    );
+    assert!(
+        evaluator
+            .evaluate(&rules, &cpu_readings(Some(80.0)), at(255))
+            .is_empty()
+    );
+}
+
+#[test]
 fn alert_recovered_on_insufficient_requests() {
     let mut evaluator = Evaluator::new();
-    let rules = vec![site_5xx_rule("aaaa00000004", vec![], 20)];
+    let mut rule = site_5xx_rule("aaaa00000004", vec![], 20);
+    rule.recovery_minutes = 1;
+    let rules = [rule];
 
     let mut readings = Readings::default();
     readings.sites.insert(

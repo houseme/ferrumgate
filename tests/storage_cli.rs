@@ -3357,6 +3357,74 @@ async fn check_managed_copies(
     assert_eq!(std::fs::read(&target)?, b"sentinel");
     assert_eq!(std::fs::read(mount.join("visible.txt"))?, b"0123456789");
     std::fs::remove_file(target)?;
+
+    const DIGEST: &str = "/api/storage/files/writable/sha256";
+    let source = mount.join("guarded-source.txt");
+    let destination = mount.join("guarded-copy.txt");
+    std::fs::write(&source, b"first")?;
+    let (status, _, body) = request(
+        admin,
+        Method::POST,
+        DIGEST,
+        Some(writer),
+        None,
+        Some(r#"{"path":"guarded-source.txt"}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let first = serde_json::from_slice::<Value>(&body)?;
+    let payload = |digest: &str| {
+        json!({"from":"guarded-source.txt", "to":"guarded-copy.txt", "expectedSha256":digest})
+            .to_string()
+    };
+    let expected = first["sha256"].as_str().context("observed checksum")?;
+    std::fs::write(&source, b"other")?;
+    for (digest, expected_status) in [
+        ("bad-digest", StatusCode::BAD_REQUEST),
+        (expected, StatusCode::CONFLICT),
+    ] {
+        let (status, _, body) = request(
+            admin,
+            Method::POST,
+            COPY,
+            Some(writer),
+            None,
+            Some(&payload(digest)),
+        )
+        .await?;
+        assert_eq!(status, expected_status, "{body:?}");
+        assert!(!destination.exists());
+        wait_for_upload_staging(config, 0).await?;
+    }
+    std::fs::write(&source, b"first")?;
+    let (status, _, body) = request(
+        admin,
+        Method::POST,
+        COPY,
+        Some(writer),
+        None,
+        Some(&payload(expected)),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"from":"guarded-source.txt", "to":"guarded-copy.txt", "size":5})
+    );
+    assert_eq!(std::fs::read(&destination)?, b"first");
+    let (status, _, _) = request(
+        admin,
+        Method::POST,
+        COPY,
+        Some(writer),
+        None,
+        Some(&payload(expected)),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(std::fs::read(&destination)?, b"first");
+    std::fs::remove_file(destination)?;
+    std::fs::remove_file(source)?;
     wait_for_upload_staging(config, 0).await?;
     Ok(())
 }

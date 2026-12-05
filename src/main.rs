@@ -62,6 +62,9 @@ struct RunOptions {
     /// Apply declarative configuration (defaults to FERRUMGATE_APPLY_DIR).
     #[arg(long)]
     apply: Option<PathBuf>,
+    /// Require the SHA-256 reported by `plan-apply` before applying declarative files.
+    #[arg(long, value_name = "SHA256")]
+    expect_apply_plan: Option<String>,
     /// Also serve management over this Unix socket for the fnOS gateway.
     #[arg(long)]
     gateway_socket: Option<PathBuf>,
@@ -108,6 +111,15 @@ enum Command {
         /// Also validate the management UI entry page under this gateway prefix.
         #[arg(long, requires = "admin_ui_dir", value_parser = fg_admin::gateway::normalize_prefix)]
         gateway_prefix: Option<String>,
+    },
+    /// Preview declarative configuration changes as JSON without writing either directory.
+    PlanApply {
+        /// Destination configuration directory to compare against.
+        #[arg(short = 'c', long)]
+        config_dir: PathBuf,
+        /// Directory containing the proposed declarative JSON files.
+        #[arg(long)]
+        apply: PathBuf,
     },
     /// Verify a local release artifact against a signed checksum manifest.
     VerifyRelease(release_verify::VerifyReleaseArgs),
@@ -331,6 +343,14 @@ async fn run_cli(
                     directory.context("API documentation requires an output directory")?;
                 bootstrap::export_api_docs(&directory, &modules, all_modules, check)
             }
+        }
+        Command::PlanApply { config_dir, apply } => {
+            let plan = tokio::task::spawn_blocking(move || {
+                fg_config::apply::plan_config_dir(&config_dir, &apply)
+            })
+            .await??;
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+            Ok(())
         }
         Command::Check {
             config,
@@ -562,6 +582,16 @@ async fn run_cli(
             let apply_dir = options
                 .apply
                 .or_else(|| std::env::var_os("FERRUMGATE_APPLY_DIR").map(PathBuf::from));
+            if let Some(expected) = &options.expect_apply_plan {
+                ensure!(
+                    apply_dir.is_some(),
+                    "--expect-apply-plan requires --apply or FERRUMGATE_APPLY_DIR"
+                );
+                ensure!(
+                    expected.len() == 64 && expected.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                    "--expect-apply-plan must be a 64-digit hexadecimal SHA-256"
+                );
+            }
             let mut admin = bootstrap::AdminOptions::for_directory(
                 directory.clone(),
                 options.admin_listen,
@@ -572,6 +602,7 @@ async fn run_cli(
                 options.demo,
             );
             admin.admin_ui_dir = options.admin_ui_dir;
+            admin.expect_apply_plan = options.expect_apply_plan;
             serve(directory, options.log_level, None, admin, control).await
         }
         Command::Service { args } => service::run(args),

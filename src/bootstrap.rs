@@ -143,6 +143,8 @@ pub struct AdminOptions {
     /// Apply declarative `<name>.json` files from this directory at startup.
     #[arg(long = "apply", env = "FERRUMGATE_APPLY_DIR", requires = "admin_dir")]
     apply_dir: Option<PathBuf>,
+    #[arg(skip)]
+    pub(crate) expect_apply_plan: Option<String>,
     /// Run in read-only demo mode for visitors.
     #[arg(long)]
     demo: bool,
@@ -215,6 +217,7 @@ pub async fn serve(
     let origin = options.admin_origin.clone();
     let setup_events = events.clone();
     let apply_dir = options.apply_dir.take();
+    let expect_apply_plan = options.expect_apply_plan.take();
     let guarded_http_listener =
         cfg!(unix) && !demo && options.admin_listen.is_none() && apply_dir.is_none();
     let data_config = config.clone();
@@ -271,8 +274,10 @@ pub async fn serve(
         // Declarative files state the operator's intent: apply them before
         // any configuration, account or settings is read.
         if let Some(apply_dir) = &apply_dir {
-            let report = fg_config::apply::apply_config_dir(&store, apply_dir)
-                .context("apply declarative configuration")?;
+            let report = match expect_apply_plan.as_deref() {
+                Some(expected) => fg_config::apply::apply_config_dir_with_plan(&store, apply_dir, expected),
+                None => fg_config::apply::apply_config_dir(&store, apply_dir),
+            }.context("apply declarative configuration")?;
             tracing::info!(
                 target: "fgate::bootstrap",
                 applied = report.applied,

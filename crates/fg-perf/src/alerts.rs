@@ -13,6 +13,8 @@
 //!    latency cannot be judged (fewer requests than the rule's minimum,
 //!    or a window shorter than [`limits::WINDOW_MIN`]) a firing alert is
 //!    recovered with the `InsufficientRequests` reason.
+//!    With a positive recovery duration, clear readings must persist
+//!    for that duration. Missing readings or a breach reset the clear timer.
 //! 3. a site (or backend) that disappeared is dropped silently — no
 //!    recovery notification.
 //! 4. display-only edits (name, group, level, remark) keep the timing;
@@ -127,7 +129,7 @@ pub enum AlertEvent {
 pub enum RuleChange {
     /// Name, group, level or remark only — no state is dropped.
     NonSemantic,
-    /// Metric, operator, threshold, duration, sites or minimum requests.
+    /// Metric, operator, threshold, firing or recovery duration, sites or minimum requests.
     Semantic,
     /// The rule was disabled (or an edit landed while it is disabled).
     Disabled,
@@ -168,6 +170,7 @@ struct Fingerprint {
     op: CmpOp,
     threshold_bits: u64,
     duration_minutes: u32,
+    recovery_minutes: u32,
     sites: Vec<String>,
     min_requests: u32,
 }
@@ -182,6 +185,7 @@ impl Fingerprint {
             op: rule.op,
             threshold_bits: rule.threshold.to_bits(),
             duration_minutes: rule.duration_minutes,
+            recovery_minutes: rule.recovery_minutes,
             sites,
             min_requests: rule.min_requests,
         }
@@ -192,6 +196,24 @@ impl Fingerprint {
 struct RuleStates {
     states: BTreeMap<Option<String>, AlertState>,
     last: BTreeMap<Option<String>, f64>,
+    clear_since: BTreeMap<Option<String>, SystemTime>,
+}
+
+impl RuleStates {
+    fn clear_window_elapsed(&mut self, judged: &Judged, now: SystemTime, window: Duration) -> bool {
+        if !judged.value.is_some_and(f64::is_finite) {
+            self.clear_since.remove(&judged.object);
+            return false;
+        }
+        let since = self.clear_since.entry(judged.object.clone()).or_insert(now);
+        match now.duration_since(*since) {
+            Ok(elapsed) => elapsed >= window,
+            Err(_) => {
+                *since = now;
+                false
+            }
+        }
+    }
 }
 
 /// The alert engine: rule fingerprints plus per-object states. States
@@ -269,6 +291,10 @@ impl Evaluator {
                 judged.iter().map(|judged| judged.object.clone()).collect();
             entry.states.retain(|object, _| present.contains(object));
             entry.last.retain(|object, _| present.contains(object));
+            entry
+                .clear_since
+                .retain(|object, _| present.contains(object));
+            let recovery_window = rule.recovery_window();
             for judged in judged {
                 let current = entry
                     .states
@@ -300,12 +326,22 @@ impl Evaluator {
                             current
                         }
                     }
-                    (AlertState::Firing { .. }, Outcome::Met(_)) => current,
+                    (AlertState::Firing { .. }, Outcome::Met(_)) => {
+                        entry.clear_since.remove(&judged.object);
+                        current
+                    }
                     (AlertState::Pending { .. }, Outcome::NotMet | Outcome::Insufficient) => {
                         // A single dip restarts the timing (WP-69 §3.3).
                         AlertState::Normal
                     }
+                    (AlertState::Firing { .. }, Outcome::NotMet)
+                        if !recovery_window.is_zero()
+                            && !entry.clear_window_elapsed(&judged, now, recovery_window) =>
+                    {
+                        current
+                    }
                     (AlertState::Firing { .. }, Outcome::NotMet) => {
+                        entry.clear_since.remove(&judged.object);
                         events.push(AlertEvent::Recovered {
                             rule: rule.key.clone(),
                             object: judged.object.clone(),
@@ -314,6 +350,7 @@ impl Evaluator {
                         AlertState::Normal
                     }
                     (AlertState::Firing { .. }, Outcome::Insufficient) => {
+                        entry.clear_since.remove(&judged.object);
                         events.push(AlertEvent::Recovered {
                             rule: rule.key.clone(),
                             object: judged.object.clone(),
@@ -371,6 +408,7 @@ impl Evaluator {
         for entry in self.per_rule.values_mut() {
             entry.states.retain(|object, _| !gone(object));
             entry.last.retain(|object, _| !gone(object));
+            entry.clear_since.retain(|object, _| !gone(object));
         }
     }
 

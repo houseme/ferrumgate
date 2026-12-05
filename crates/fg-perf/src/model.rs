@@ -83,6 +83,9 @@ pub struct AlertRule {
     /// 1..=1440 minutes of continuously met condition before alerting;
     /// a single dip resets the timer (`0` normalizes to the default).
     pub duration_minutes: u32,
+    /// Minutes of confirmed clear readings before recovery. Zero recovers immediately.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub recovery_minutes: u32,
     /// Site scope for site/backend metrics; empty means every site.
     pub sites: Vec<String>,
     /// Minimum requests in the ~60 s window before the 5xx ratio and
@@ -103,6 +106,7 @@ impl Default for AlertRule {
             op: CmpOp::Gt,
             threshold: 0.0,
             duration_minutes: limits::DEFAULT_DURATION_MINUTES,
+            recovery_minutes: 0,
             sites: Vec::new(),
             min_requests: limits::DEFAULT_MIN_REQUESTS,
             level: Level::Warn,
@@ -117,6 +121,11 @@ impl AlertRule {
         Duration::from_secs(u64::from(self.duration_minutes) * 60)
     }
 
+    /// How long the condition must stay clear before recovering.
+    pub fn recovery_window(&self) -> Duration {
+        Duration::from_secs(u64::from(self.recovery_minutes) * 60)
+    }
+
     /// Effective minimum request threshold (`0` normalizes to 20).
     pub fn effective_min_requests(&self) -> u32 {
         if self.min_requests == 0 {
@@ -125,6 +134,10 @@ impl AlertRule {
             self.min_requests
         }
     }
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// The alertable metrics (WP-69 §3.2). Percent metrics are 0–100, RSS is
@@ -342,6 +355,13 @@ mod tests {
         assert_eq!(rule.op, CmpOp::Gt);
         assert!(rule.enable, "rules default to enabled");
         assert_eq!(rule.duration_minutes, limits::DEFAULT_DURATION_MINUTES);
+        assert_eq!(rule.recovery_minutes, 0);
+        assert!(
+            serde_json::to_value(rule)
+                .unwrap()
+                .get("recoveryMinutes")
+                .is_none()
+        );
         assert_eq!(rule.min_requests, limits::DEFAULT_MIN_REQUESTS);
         assert_eq!(rule.level, Level::Warn);
         // Unknown fields are refused (conventions §2).
@@ -363,6 +383,7 @@ mod tests {
             op: CmpOp::Le,
             threshold: 12.5,
             duration_minutes: 30,
+            recovery_minutes: 2,
             sites: vec!["blog".to_owned()],
             min_requests: 50,
             level: Level::Error,
@@ -371,6 +392,7 @@ mod tests {
         let text = serde_json::to_string(&rule).expect("serialize");
         for field in [
             "\"durationMinutes\":30",
+            "\"recoveryMinutes\":2",
             "\"minRequests\":50",
             "\"siteLatencyP95\"",
             "\"level\":\"error\"",

@@ -788,6 +788,61 @@ async fn rules_crud_batch_and_alert_recovery_flow() {
 }
 
 #[tokio::test]
+async fn recovery_window_is_validated_persisted_and_used_by_the_sampler() {
+    let h = harness().await;
+    let mut rule = json!({
+        "name": "Sustained CPU recovery",
+        "metric": "hostCpu",
+        "op": ">",
+        "threshold": 90,
+        "durationMinutes": 1,
+        "recoveryMinutes": 1441
+    });
+    let path = "/api/perf/rules";
+    let (status, problems) = h.send("POST", path, Some(rule.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(problems["problems"][0]["field"], "rules[0].recoveryMinutes");
+    assert_eq!(h.send("GET", path, None).await.1, json!([]));
+
+    rule["recoveryMinutes"] = json!(1);
+    let (status, saved) = h.send("POST", path, Some(rule)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["recoveryMinutes"], 1);
+    assert_eq!(h.send("GET", path, None).await.1, json!([saved]));
+    let raw = ConfigStore::open(h._dir.path())
+        .unwrap()
+        .load_raw("perf")
+        .unwrap()
+        .unwrap();
+    let raw: fg_perf::FileConfig = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(raw.rules.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&raw.rules[0]).unwrap()["recoveryMinutes"],
+        1
+    );
+
+    h.service.sample_once().await;
+    h.clock.fetch_add(60, Ordering::SeqCst);
+    h.service.sample_once().await;
+    assert_eq!(h.service.firing_count(), 1);
+
+    *h.sysstat.cpu.lock().unwrap() = Some(80.0);
+    h.service.sample_once().await;
+    h.clock.fetch_add(59, Ordering::SeqCst);
+    h.service.sample_once().await;
+    assert_eq!(h.service.firing_count(), 1);
+    assert_eq!(
+        h.send("GET", "/api/perf/alerts", None).await.1[0]["state"],
+        "firing"
+    );
+
+    h.clock.fetch_add(1, Ordering::SeqCst);
+    h.service.sample_once().await;
+    assert_eq!(h.service.firing_count(), 0);
+    assert_eq!(h.send("GET", "/api/perf/alerts", None).await.1, json!([]));
+}
+
+#[tokio::test]
 async fn rules_enforce_max_limit_200() {
     let h = harness().await;
     // Seed 200 rules directly into config, then verify 201st via POST returns 400.

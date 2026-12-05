@@ -628,7 +628,7 @@ impl StorageManager {
         path: &str,
         cancelled: &tokio_util::sync::CancellationToken,
     ) -> Result<(u64, String), FsError> {
-        use std::{fmt::Write as _, io::Read, os::unix::fs::MetadataExt};
+        use std::{io::Read, os::unix::fs::MetadataExt};
 
         use sha2::{Digest, Sha256};
 
@@ -691,11 +691,7 @@ impl StorageManager {
         if size != initial.len() || local_file_revision(&current) != local_file_revision(&initial) {
             return Err(FsError::SourceChanged);
         }
-        let mut encoded = String::with_capacity(64);
-        for byte in hasher.finalize() {
-            write!(encoded, "{byte:02x}").expect("writing to a String cannot fail");
-        }
-        Ok((size, encoded))
+        Ok((size, encode_sha256(&hasher.finalize())))
     }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
@@ -704,20 +700,28 @@ impl StorageManager {
         key: &str,
         from: &str,
         to: &str,
+        expected_sha256: Option<&str>,
         cancelled: &tokio_util::sync::CancellationToken,
     ) -> Result<u64, FsError> {
-        use std::{io::Read, os::unix::fs::MetadataExt};
+        use std::{io::Read, os::unix::fs::MetadataExt, time::Instant};
+
+        use sha2::{Digest, Sha256};
 
         use crate::{fs::local::map_dir_error, model::limits};
 
         let io_error = |error: std::io::Error| FsError::Backend(error.to_string());
-        let check_cancelled = || {
+        let deadline =
+            expected_sha256.map(|_| Instant::now() + limits::MANAGED_VERIFIED_COPY_DEADLINE);
+        let check_progress = || {
             if cancelled.is_cancelled() {
                 return Err(FsError::Backend("copy cancelled".into()));
             }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(FsError::CopyTimedOut);
+            }
             Ok(())
         };
-        check_cancelled()?;
+        check_progress()?;
         let root = self.open_writable_local_root(key)?;
         let store = self
             .store
@@ -743,8 +747,9 @@ impl StorageManager {
             .map_err(local_upload_error)?;
         let mut buffer = vec![0; limits::STREAM_CHUNK_BYTES];
         let mut size = 0;
+        let mut verification = expected_sha256.map(|expected| (expected, Sha256::new()));
         loop {
-            check_cancelled()?;
+            check_progress()?;
             let count = source.read(&mut buffer).map_err(io_error)?;
             if count == 0 {
                 break;
@@ -757,6 +762,9 @@ impl StorageManager {
                 return Err(FsError::SourceChanged);
             }
             staged.write_all(&buffer[..count]).map_err(io_error)?;
+            if let Some((_, hasher)) = &mut verification {
+                hasher.update(&buffer[..count]);
+            }
         }
 
         // Reopen the source path after copying to detect replacement as well as
@@ -772,10 +780,14 @@ impl StorageManager {
             .into_std()
             .metadata()
             .map_err(io_error)?;
-        if size != initial.len() || local_file_revision(&current) != local_file_revision(&initial) {
+        if size != initial.len()
+            || local_file_revision(&current) != local_file_revision(&initial)
+            || verification
+                .is_some_and(|(expected, hasher)| expected != encode_sha256(&hasher.finalize()))
+        {
             return Err(FsError::SourceChanged);
         }
-        check_cancelled()?;
+        check_progress()?;
         staged.publish().map_err(local_upload_error)?;
         Ok(size)
     }
@@ -1057,6 +1069,17 @@ fn local_file_revision(meta: &std::fs::Metadata) -> (u64, u64, u64, u64, i64, i6
         meta.ctime(),
         meta.ctime_nsec(),
     )
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn encode_sha256(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut encoded = String::with_capacity(64);
+    for byte in bytes {
+        write!(encoded, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    encoded
 }
 
 #[cfg(unix)]

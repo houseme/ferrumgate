@@ -20,6 +20,10 @@ mod upgrade;
 const LAYOUT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Args)]
+#[cfg_attr(
+    any(target_os = "linux", target_os = "macos"),
+    command(group(clap::ArgGroup::new("upgrade_mode").args(["prepare_upgrade", "verify_upgrade"])))
+)]
 pub(super) struct VerifyReleaseArgs {
     /// The local release artifact to verify.
     #[arg(required_unless_present = "directory", conflicts_with = "directory")]
@@ -60,13 +64,22 @@ pub(super) struct VerifyReleaseArgs {
         value_name = "DIR"
     )]
     prepare_upgrade: Option<PathBuf>,
-    /// Current local executable to include as the rollback copy.
+    /// Recheck an offline upgrade bundle against the signed artifact and current executable.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[arg(long, requires = "prepare_upgrade", value_name = "PATH")]
+    #[arg(
+        long,
+        requires_all = ["expect_target", "inspect_layout", "current_binary", "expected_current_sha256"],
+        conflicts_with_all = ["directory", "prepare_binary"],
+        value_name = "DIR"
+    )]
+    verify_upgrade: Option<PathBuf>,
+    /// Current local executable to use as the reference for the rollback copy.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[arg(long, requires = "upgrade_mode", value_name = "PATH")]
     current_binary: Option<PathBuf>,
     /// Independently recorded SHA-256 of the current executable.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[arg(long, requires = "prepare_upgrade", value_name = "DIGEST", value_parser = upgrade::parse_sha256)]
+    #[arg(long, requires = "upgrade_mode", value_name = "DIGEST", value_parser = upgrade::parse_sha256)]
     expected_current_sha256: Option<String>,
     /// Emit one JSON document after all selected artifacts are verified.
     #[arg(long)]
@@ -160,11 +173,21 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
             .or(args.prepare_upgrade.as_deref())
             .map(BinaryCandidate::new)
             .transpose()?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let mut verified_executable = args
+            .verify_upgrade
+            .as_ref()
+            .map(|_| tempfile::tempfile())
+            .transpose()
+            .context("create a private executable snapshot")?;
         let layout = read_regular(path, |file, metadata| {
             let size = metadata.len();
             if args.inspect_layout {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
-                let destination = candidate.as_mut().map(|candidate| &mut candidate.file);
+                let destination = candidate
+                    .as_mut()
+                    .map(|candidate| &mut candidate.file)
+                    .or(verified_executable.as_mut());
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 let destination = None;
                 return inspect_verified_layout(file, size, entry, destination).map(Some);
@@ -173,34 +196,56 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
             Ok(None)
         })?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(directory) = args
+            .prepare_upgrade
+            .as_ref()
+            .or(args.verify_upgrade.as_ref())
+        {
+            let size = layout
+                .as_ref()
+                .context("missing release layout")?
+                .binary_bytes;
+            let source = upgrade::UpgradeSource {
+                signing_key_id: &key_id,
+                target: args
+                    .expect_target
+                    .as_deref()
+                    .context("missing release target")?,
+                archive: entry,
+                current: args
+                    .current_binary
+                    .as_deref()
+                    .context("missing current binary")?,
+                expected_current_sha256: args
+                    .expected_current_sha256
+                    .as_deref()
+                    .context("missing current binary SHA-256")?,
+            };
+            let (action, receipt) = if let Some(candidate) = candidate {
+                (
+                    "Prepared verified",
+                    upgrade::publish(candidate, size, &source)?,
+                )
+            } else {
+                let mut extracted = verified_executable.context("missing executable snapshot")?;
+                (
+                    "Verified",
+                    upgrade::verify(directory, &mut extracted, size, &source)?,
+                )
+            };
+            if args.json {
+                println!("{receipt}");
+            } else {
+                println!("{action} upgrade bundle {directory:?}");
+            }
+            return Ok(());
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(candidate) = candidate {
             let size = layout
                 .as_ref()
                 .context("missing release layout")?
                 .binary_bytes;
-            if let Some(directory) = args.prepare_upgrade {
-                let receipt = upgrade::publish(
-                    candidate,
-                    size,
-                    &key_id,
-                    args.expect_target
-                        .as_deref()
-                        .context("missing release target")?,
-                    entry,
-                    args.current_binary
-                        .as_deref()
-                        .context("missing current binary")?,
-                    args.expected_current_sha256
-                        .as_deref()
-                        .context("missing current binary SHA-256")?,
-                )?;
-                if args.json {
-                    println!("{receipt}");
-                } else {
-                    println!("Prepared verified upgrade bundle {directory:?}");
-                }
-                return Ok(());
-            }
             candidate.publish(size)?;
         }
         let digest = &entry.sha256;
@@ -484,24 +529,30 @@ fn verify_digest(file: &mut File, size: u64, entry: &ChecksumEntry) -> Result<()
 }
 
 #[cfg(unix)]
+fn same_stat_revision(before: &rustix::fs::Stat, after: &rustix::fs::Stat) -> bool {
+    (before.st_dev, before.st_ino, before.st_size) == (after.st_dev, after.st_ino, after.st_size)
+        && (before.st_mode, before.st_uid, before.st_nlink)
+            == (after.st_mode, after.st_uid, after.st_nlink)
+        && (
+            before.st_mtime,
+            before.st_mtime_nsec,
+            before.st_ctime,
+            before.st_ctime_nsec,
+        ) == (
+            after.st_mtime,
+            after.st_mtime_nsec,
+            after.st_ctime,
+            after.st_ctime_nsec,
+        )
+}
+
+#[cfg(unix)]
 fn verify_directory(directory: &Path, entries: &[ChecksumEntry]) -> Result<()> {
     use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, Stat};
 
     fn same_file(before: &Stat, after: &Stat) -> bool {
         FileType::from_raw_mode(after.st_mode) == FileType::RegularFile
-            && (before.st_dev, before.st_ino, before.st_size)
-                == (after.st_dev, after.st_ino, after.st_size)
-            && (
-                before.st_mtime,
-                before.st_mtime_nsec,
-                before.st_ctime,
-                before.st_ctime_nsec,
-            ) == (
-                after.st_mtime,
-                after.st_mtime_nsec,
-                after.st_ctime,
-                after.st_ctime_nsec,
-            )
+            && same_stat_revision(before, after)
     }
 
     let initial =

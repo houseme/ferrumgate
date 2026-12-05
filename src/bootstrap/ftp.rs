@@ -15,6 +15,8 @@ use fg_ftp::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
+mod user_access;
+
 const SETTINGS_PATH: &str = "/api/ftp/settings";
 
 pub(super) fn prepare(
@@ -38,7 +40,7 @@ pub(super) fn prepare(
 pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
     let state = module.routes_state();
     let workers = Arc::new(Semaphore::new(2));
-    router
+    user_access::mount(router, state.clone(), workers.clone())
         .route(
             Method::GET,
             SETTINGS_PATH,

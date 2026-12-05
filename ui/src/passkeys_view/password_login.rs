@@ -51,7 +51,7 @@ pub(super) async fn verify_disable() -> Result<Passkey, &'static str> {
     if before.role != Role::Admin || before.requires_password_change() {
         return Err(SESSION_CHANGED);
     }
-    let id = webauthn::sign_in().await?;
+    let id = webauthn::sign_in().await.map_err(|notice| notice.0)?;
     let after = api::session().await.map_err(|_| SESSION_CHANGED)?;
     if after.role != Role::Admin
         || after.requires_password_change()

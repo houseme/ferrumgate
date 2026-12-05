@@ -41,6 +41,8 @@ const COMPOSE_SERVICES: &str = "/api/docker/compose/projects/alpha/services";
 const COMPOSE_SERVICES_ROUTE: &str = "/api/docker/compose/projects/{name}/services";
 const COMPOSE_VOLUMES: &str = "/api/docker/compose/projects/alpha/volumes";
 const COMPOSE_VOLUMES_ROUTE: &str = "/api/docker/compose/projects/{name}/volumes";
+const COMPOSE_NETWORKS: &str = "/api/docker/compose/projects/alpha/networks";
+const COMPOSE_NETWORKS_ROUTE: &str = "/api/docker/compose/projects/{name}/networks";
 const IMAGES: &str = "/api/docker/images";
 const IMAGE_DETAIL_ROUTE: &str = "/api/docker/images/{id}";
 const IMAGE_HISTORY_ROUTE: &str = "/api/docker/images/{id}/history";
@@ -168,6 +170,52 @@ fn compose_volumes_fixture(mode: usize) -> (StatusCode, Bytes) {
     (
         StatusCode::OK,
         Bytes::from(serde_json::to_vec(&payload).unwrap()),
+    )
+}
+
+fn compose_networks_fixture(mode: usize) -> (StatusCode, Bytes) {
+    let network = |name: &str, project: &str| {
+        json!({
+            "Name": name, "Driver":"bridge", "Scope":"local", "Internal":true,
+            "Id":"engine-private-id", "Options":{"private":"engine-private-option"},
+            "IPAM":{"Config":[{"Subnet":"192.0.2.0/24"}]},
+            "Containers":{"engine-private-container":{"IPv4Address":"192.0.2.2/24"}},
+            "Labels":{
+                "com.docker.compose.project":project, "com.docker.compose.network":"private",
+                "example":"engine-private-label",
+            },
+        })
+    };
+    let owned = network("alpha_private", "alpha");
+    let rows = match mode {
+        1 => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Bytes::from_static(b"engine-private-error"),
+            );
+        }
+        2 => return (StatusCode::OK, Bytes::from(vec![b' '; 4 * 1024 * 1024 + 1])),
+        3 => vec![network("shadow", "beta"); 1001],
+        4 => vec![network("../engine-private-path", "alpha")],
+        5 => vec![network("engine-private-unowned", "alpha-shadow")],
+        6 => vec![owned.clone(), owned],
+        7 => (0..129)
+            .map(|n| network(&format!("net{n}"), "alpha"))
+            .collect(),
+        _ => vec![
+            owned,
+            json!({"Name":"alpha_mesh","Driver":"engine-private/vendor:1","Scope":"engine-private-scope","Internal":false,"Labels":{
+                "com.docker.compose.project":"alpha","com.docker.compose.network":"_mesh"
+            }}),
+            network("engine-private-foreign", "alpha-shadow"),
+            json!({"Name":"engine-private-external","Driver":"bridge","Scope":"local","Internal":false,"Labels":{
+                "com.docker.compose.project":"alpha"
+            }}),
+        ],
+    };
+    (
+        StatusCode::OK,
+        Bytes::from(serde_json::to_vec(&rows).unwrap()),
     )
 }
 
@@ -884,6 +932,10 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
                                     }"#)),
                                 }
                             }
+                            "/networks" if req.uri().query().is_some() => {
+                                assert_eq!(req.uri().query(), Some("filters=%7B%22label%22%3A%5B%22com.docker.compose.project%3Dalpha%22%2C%22com.docker.compose.network%22%5D%7D"));
+                                compose_networks_fixture(container_mode.load(Ordering::Relaxed))
+                            }
                             "/networks" => {
                                 assert!(req.uri().query().is_none());
                                 match container_mode.load(Ordering::Relaxed) {
@@ -1026,6 +1078,7 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         COMPOSE_PROJECTS,
         COMPOSE_SERVICES,
         COMPOSE_VOLUMES,
+        COMPOSE_NETWORKS,
         IMAGES,
         VOLUMES,
         NETWORKS,
@@ -1064,7 +1117,7 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         }
     }
     for name in ["Alpha", "alpha%2Fshadow", "alpha%3Dshadow", "_alpha"] {
-        for resource in ["services", "volumes"] {
+        for resource in ["services", "volumes", "networks"] {
             let path = format!("{COMPOSE_PROJECTS}/{name}/{resource}");
             assert_eq!(
                 call(address, Method::GET, &path, Some(&reader)).await?.0,
@@ -1102,6 +1155,7 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         COMPOSE_PROJECTS,
         COMPOSE_SERVICES_ROUTE,
         COMPOSE_VOLUMES_ROUTE,
+        COMPOSE_NETWORKS_ROUTE,
         IMAGES,
         IMAGE_DETAIL_ROUTE,
         IMAGE_HISTORY_ROUTE,
@@ -1118,6 +1172,11 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
     assert_eq!(
         document["paths"][COMPOSE_VOLUMES_ROUTE]["get"]["responses"]["200"]["content"]["application/json"]
             ["schema"]["properties"]["volumes"]["maxItems"],
+        128
+    );
+    assert_eq!(
+        document["paths"][COMPOSE_NETWORKS_ROUTE]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["properties"]["networks"]["maxItems"],
         128
     );
     assert!(document["paths"][IMAGE_DETAIL_ROUTE]["delete"].is_null());
@@ -1228,6 +1287,35 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
     assert_eq!(
         serde_json::from_slice::<Value>(&body)?,
         json!({"project":"alpha","volumes":[]})
+    );
+    container_mode.store(0, Ordering::Relaxed);
+
+    let networks_query = format!("{COMPOSE_NETWORKS}?filters=ignored");
+    let (status, body) = call(address, Method::GET, &networks_query, Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"project":"alpha","networks":[
+            {"name":"alpha_mesh","networkKey":"_mesh","driver":null,"scope":null,"internal":false},
+            {"name":"alpha_private","networkKey":"private","driver":"bridge","scope":"local","internal":true},
+        ]})
+    );
+    for mode in [1, 2, 3, 4, 6, 7] {
+        container_mode.store(mode, Ordering::Relaxed);
+        let (status, body) = call(address, Method::GET, COMPOSE_NETWORKS, Some(&reader)).await?;
+        assert_eq!(
+            status,
+            StatusCode::BAD_GATEWAY,
+            "Compose network fixture mode {mode}"
+        );
+        assert!(!String::from_utf8_lossy(&body).contains("engine-private"));
+    }
+    container_mode.store(5, Ordering::Relaxed);
+    let (status, body) = call(address, Method::GET, COMPOSE_NETWORKS, Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"project":"alpha","networks":[]})
     );
     container_mode.store(0, Ordering::Relaxed);
 

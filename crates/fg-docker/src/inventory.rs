@@ -49,7 +49,9 @@ const MAX_VISIBLE_EVENTS: usize = 32;
 const MAX_RESOURCE_LIST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESOURCE_LIST_ITEMS: usize = 1_000;
 const MAX_COMPOSE_VOLUMES: usize = 128;
+const MAX_COMPOSE_NETWORKS: usize = 128;
 const COMPOSE_VOLUME_LABEL: &str = "com.docker.compose.volume";
+const COMPOSE_NETWORK_LABEL: &str = "com.docker.compose.network";
 const MAX_ACTION_ALLOWED_IDS: usize = 64;
 
 /// The request-driven Docker inventory does not run Docker workers.
@@ -436,6 +438,49 @@ struct InventoryNetwork {
     internal: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct EngineComposeNetwork {
+    name: String,
+    driver: String,
+    scope: String,
+    internal: bool,
+    labels: Option<ComposeNetworkLabels>,
+}
+
+#[derive(Deserialize)]
+struct ComposeNetworkLabels {
+    #[serde(rename = "com.docker.compose.project")]
+    project: Option<String>,
+    #[serde(rename = "com.docker.compose.network")]
+    network: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct ComposeNetworkInventory {
+    project: String,
+    #[schemars(length(max = "MAX_COMPOSE_NETWORKS"))]
+    networks: Vec<ComposeNetwork>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct ComposeNetwork {
+    name: String,
+    network_key: String,
+    driver: Option<String>,
+    scope: Option<ComposeNetworkScope>,
+    internal: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum ComposeNetworkScope {
+    Local,
+    Swarm,
+    Global,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all(deserialize = "PascalCase"))]
 struct ImageHistoryEntry {
@@ -633,6 +678,13 @@ fn valid_compose_resource_name(name: &str) -> bool {
     !name.starts_with('/') && valid_container_name(name)
 }
 
+fn valid_compose_resource_key(key: &str) -> bool {
+    (1..=255).contains(&key.len())
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
 fn normalize_container_id(id: &str) -> Result<String, ApiError> {
     if !valid_container_id(id) {
         return Err(ApiError::new(
@@ -712,6 +764,7 @@ impl Inventory {
         let compose_services = self.clone();
         let compose_stats = self.clone();
         let compose_volumes = self.clone();
+        let compose_networks = self.clone();
         let images = self.clone();
         let image = self.clone();
         let image_history = self.clone();
@@ -794,6 +847,20 @@ impl Inventory {
                     .error_response(StatusCode::GATEWAY_TIMEOUT, "Docker inventory timed out"),
                 move |Path(name): Path<String>| async move {
                     compose_volumes.compose_volumes(&name).await.map(Json)
+                },
+            )
+            .modeled_route(
+                Method::GET,
+                "/api/docker/compose/projects/{name}/networks",
+                "List bounded networks labeled for one local Compose project",
+                RouteModels::default()
+                    .response::<ComposeNetworkInventory>()
+                    .error_response(StatusCode::BAD_REQUEST, "Invalid Compose project name")
+                    .error_response(StatusCode::BAD_GATEWAY, "Docker inventory unavailable")
+                    .error_response(StatusCode::SERVICE_UNAVAILABLE, "Docker inventory is busy")
+                    .error_response(StatusCode::GATEWAY_TIMEOUT, "Docker inventory timed out"),
+                move |Path(name): Path<String>| async move {
+                    compose_networks.compose_networks(&name).await.map(Json)
                 },
             )
             .modeled_route(
@@ -1636,12 +1703,8 @@ impl Inventory {
                 let Some(volume_key) = labels.volume else {
                     continue;
                 };
-                let valid_key = (1..=255).contains(&volume_key.len())
-                    && volume_key.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
-                    });
                 if !valid_compose_resource_name(&volume.name)
-                    || !valid_key
+                    || !valid_compose_resource_key(&volume_key)
                     || matching.len() == MAX_COMPOSE_VOLUMES
                 {
                     return Err(DockerError::Protocol(
@@ -1664,6 +1727,79 @@ impl Inventory {
                         volume_key,
                         driver,
                     })
+                    .collect(),
+            })
+        })
+        .await
+    }
+
+    async fn compose_networks(&self, project: &str) -> Result<ComposeNetworkInventory, ApiError> {
+        validate_compose_project_name(project)
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid Compose project name"))?;
+        let filters = serde_json::json!({
+            "label": [format!("{COMPOSE_PROJECT_LABEL}={project}"), COMPOSE_NETWORK_LABEL]
+        });
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("filters", &filters.to_string())
+            .finish();
+        let path = format!("/networks?{query}");
+        self.read(async {
+            let networks: Vec<EngineComposeNetwork> = self
+                .client
+                .inventory_json(&path, MAX_RESOURCE_LIST_BYTES)
+                .await?;
+            if networks.len() > MAX_RESOURCE_LIST_ITEMS {
+                return Err(DockerError::Protocol("Too many Docker networks".into()));
+            }
+
+            let mut matching = BTreeMap::new();
+            for network in networks {
+                let Some(labels) = network.labels else {
+                    continue;
+                };
+                if labels.project.as_deref() != Some(project) {
+                    continue;
+                }
+                let Some(network_key) = labels.network else {
+                    continue;
+                };
+                if !valid_compose_resource_name(&network.name)
+                    || !valid_compose_resource_key(&network_key)
+                    || matching.len() == MAX_COMPOSE_NETWORKS
+                {
+                    return Err(DockerError::Protocol(
+                        "Invalid or excessive Compose networks".into(),
+                    ));
+                }
+                let driver = valid_compose_resource_name(&network.driver).then_some(network.driver);
+                let scope = match network.scope.as_str() {
+                    "local" => Some(ComposeNetworkScope::Local),
+                    "swarm" => Some(ComposeNetworkScope::Swarm),
+                    "global" => Some(ComposeNetworkScope::Global),
+                    _ => None,
+                };
+                if matching
+                    .insert(network.name, (network_key, driver, scope, network.internal))
+                    .is_some()
+                {
+                    return Err(DockerError::Protocol(
+                        "Duplicate Compose network name".into(),
+                    ));
+                }
+            }
+            Ok(ComposeNetworkInventory {
+                project: project.to_owned(),
+                networks: matching
+                    .into_iter()
+                    .map(
+                        |(name, (network_key, driver, scope, internal))| ComposeNetwork {
+                            name,
+                            network_key,
+                            driver,
+                            scope,
+                            internal,
+                        },
+                    )
                     .collect(),
             })
         })

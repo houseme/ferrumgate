@@ -116,6 +116,15 @@ pub fn validate(config: &FileConfig) -> Vec<Problem> {
                 ),
             });
         }
+        if rule.recovery_minutes > limits::DURATION_MAX_MINUTES {
+            problems.push(Problem {
+                field: format!("{prefix}recoveryMinutes"),
+                reason: format!(
+                    "the recovery duration must be 0..={} minutes",
+                    limits::DURATION_MAX_MINUTES
+                ),
+            });
+        }
         if !rule.threshold.is_finite() {
             problems.push(Problem {
                 field: format!("{prefix}threshold"),
@@ -165,6 +174,7 @@ pub fn semantic_eq(a: &AlertRule, b: &AlertRule) -> bool {
         && a.op == b.op
         && a.threshold.to_bits() == b.threshold.to_bits()
         && a.duration_minutes == b.duration_minutes
+        && a.recovery_minutes == b.recovery_minutes
         && a.min_requests == b.min_requests
         && same_sites
 }

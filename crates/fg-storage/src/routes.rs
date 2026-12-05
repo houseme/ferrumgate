@@ -29,7 +29,7 @@
 //! - `POST /api/storage/{mounts,files}/{key}/upload?path=...` (constant-memory streaming)
 //! - `POST /api/storage/{mounts,files}/{key}/mkdir`
 //! - `POST /api/storage/{mounts,files}/{key}/rename`
-//! - `POST /api/storage/files/{key}/copy` (managed local files, create only)
+//! - `POST /api/storage/files/{key}/copy` (create only, optional `expectedSha256`)
 //! - `DELETE /api/storage/mounts/{key}/delete` & `DELETE /api/storage/files/{key}`
 
 use std::{
@@ -241,7 +241,7 @@ pub(crate) fn mount_admin(
             else {
                 return bad_request("WebDAV range reads require valid names and a single range in JSON");
             };
-            if range.expected_revision.as_deref().is_some_and(|revision| !valid_webdav_revision(revision)) {
+            if range.expected_revision.as_deref().is_some_and(|revision| !valid_sha256(revision)) {
                 return bad_request("invalid WebDAV file revision");
             }
             let Some(end) = range.offset.checked_add(range.length).filter(|_| range.length != 0) else {
@@ -339,7 +339,7 @@ pub(crate) fn mount_admin(
             let Some(file) = WebDavTarget::new(name.to_owned(), Some(ancestors), None, None) else {
                 return bad_request("invalid WebDAV streaming path");
             };
-            if query.expected_size == 0 || !valid_webdav_revision(&query.expected_revision) {
+            if query.expected_size == 0 || !valid_sha256(&query.expected_revision) {
                 return bad_request("invalid WebDAV file size or revision");
             }
             if query.expected_size > STREAM_FILE_LIMIT {
@@ -586,11 +586,13 @@ pub(crate) fn mount_admin(
                     "Copy a confined local file without replacing its destination",
                     limits::MAX_MANAGED_RENAME_BODY_BYTES,
                     RouteModels::default()
-                        .request::<FilePathPair>()
+                        .request::<LocalCopyRequest>()
                         .response::<LocalCopyReceipt>()
-                        .response_status(StatusCode::CREATED),
+                        .response_status(StatusCode::CREATED)
+                        .error_response(StatusCode::CONFLICT, "Destination exists or source did not match the observed content")
+                        .error_response(StatusCode::GATEWAY_TIMEOUT, "Verified copy exceeded its 30-second deadline before publication"),
                     move |path: Result<Path<String>, PathRejection>,
-                          ApiJson(input): ApiJson<FilePathPair>| {
+                          ApiJson(input): ApiJson<LocalCopyRequest>| {
                         managed_copy(copy, copy_budget, path, input)
                     },
                 )
@@ -981,7 +983,7 @@ struct WebDavStreamQuery {
     expected_revision: String,
 }
 
-fn valid_webdav_revision(revision: &str) -> bool {
+fn valid_sha256(revision: &str) -> bool {
     revision.len() == 64
         && revision
             .bytes()
@@ -1507,6 +1509,17 @@ async fn managed_rename(
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LocalCopyRequest {
+    from: String,
+    to: String,
+    /// Require the staged bytes to match this observed SHA-256 before publication.
+    #[schemars(length(min = 64, max = 64), regex(pattern = "^[0-9a-f]{64}$"))]
+    expected_sha256: Option<String>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 #[derive(schemars::JsonSchema, serde::Serialize)]
 struct LocalCopyReceipt {
     from: String,
@@ -1519,7 +1532,7 @@ async fn managed_copy(
     manager: Arc<StorageManager>,
     budget: Arc<Semaphore>,
     path: Result<Path<String>, PathRejection>,
-    input: FilePathPair,
+    input: LocalCopyRequest,
 ) -> Response {
     use tokio_util::sync::CancellationToken;
 
@@ -1532,7 +1545,18 @@ async fn managed_copy(
     {
         return bad_request("copy path exceeds 4096 bytes");
     }
-    let FilePathPair { from, to } = match input.normalize() {
+    if input
+        .expected_sha256
+        .as_deref()
+        .is_some_and(|digest| !valid_sha256(digest))
+    {
+        return bad_request("expectedSha256 must be 64 lowercase hexadecimal characters");
+    }
+    let paths = FilePathPair {
+        from: input.from,
+        to: input.to,
+    };
+    let FilePathPair { from, to } = match paths.normalize() {
         Ok(paths) => paths,
         Err(response) => return response,
     };
@@ -1547,7 +1571,13 @@ async fn managed_copy(
     let _cancel_on_drop = cancelled.clone().drop_guard();
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let size = manager.copy_local_file(&key, &from, &to, &cancelled)?;
+        let size = manager.copy_local_file(
+            &key,
+            &from,
+            &to,
+            input.expected_sha256.as_deref(),
+            &cancelled,
+        )?;
         Ok::<_, FsError>(LocalCopyReceipt { from, to, size })
     })
     .await
@@ -2964,6 +2994,10 @@ fn fs_error_response(err: FsError) -> Response {
             .into_response(),
         FsError::SourceChanged => {
             fg_admin::ApiError::new(StatusCode::CONFLICT, "copy source changed").into_response()
+        }
+        FsError::CopyTimedOut => {
+            fg_admin::ApiError::new(StatusCode::GATEWAY_TIMEOUT, "verified copy timed out")
+                .into_response()
         }
         FsError::NotADirectory(msg) => bad_request(&format!("not a directory: {msg}")),
         FsError::IsADirectory(msg) => bad_request(&format!("is a directory: {msg}")),

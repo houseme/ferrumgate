@@ -92,6 +92,178 @@ async fn directory_site_timeouts_preserve_inheritance_and_validate_staging() -> 
 }
 
 #[tokio::test]
+async fn upstream_response_header_deadline_is_conditional_and_can_restore_inheritance() -> Result<()>
+{
+    const SITE: &str = "/api/webservice/listeners/edge/sites/primary/upstream-response-headers";
+    const SIBLING: &str = "/api/webservice/listeners/edge/sites/sibling/upstream-response-headers";
+    const BODY_IDLE: &str = "/api/webservice/listeners/edge/sites/primary/upstream-read-idle";
+    let origin = common::Origin::spawn(|stream| {
+        common::serve_http(stream, |_| async {
+            tokio::time::sleep(Duration::from_millis(1_400)).await;
+            common::response("delayed headers")
+        })
+    })
+    .await?;
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let tokens = TokenManager::open(store.clone(), ["webservice".into()], Instant::now())?;
+    let read = token(&tokens, "read")?;
+    let write = token(&tokens, "write")?;
+    drop(tokens);
+    let port = free_tcp_ports(1)?[0];
+    let endpoint = format!("http://{}", origin.addr);
+    let mut config = json!({
+        "settings": {"enable":true,"responseHeaderTimeoutMs":4000},
+        "listeners":[{"key":"edge","enable":true,"listenIp":"127.0.0.1","port":port,"sites":[
+            {"key":"primary","domains":["primary.test"],"siteType":"proxy","targets":[endpoint],"upstreamIdleReadSecs":7},
+            {"key":"sibling","domains":["sibling.test"],"siteType":"proxy","targets":[endpoint]}
+        ]}]
+    });
+    store.save("webservice", &config)?;
+    let (child, mut logs, address) = start(directory.path()).await?;
+    let mut admin = http_client(connect(address).await?).await?;
+    let (status, _, saved) = api(&mut admin, Method::GET, SITE, Some(&read), Value::Null).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["seconds"], 0);
+    let revision = saved["revision"]
+        .as_str()
+        .context("response header deadline revision")?;
+    let idle_revision = api(&mut admin, Method::GET, BODY_IDLE, Some(&read), Value::Null)
+        .await?
+        .2["revision"]
+        .clone();
+    let before = store.load_raw("webservice")?;
+    for (path, access, candidate, status) in [
+        (
+            SITE,
+            &read,
+            json!({"seconds":1,"revision":revision}),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            SITE,
+            &write,
+            json!({"seconds":86_401,"revision":revision}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            SITE,
+            &write,
+            json!({"seconds":1,"revision":idle_revision}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            SIBLING,
+            &write,
+            json!({"seconds":1,"revision":revision}),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let mut client = http_client(connect(address).await?).await?;
+        let (actual, activated, _) =
+            api(&mut client, Method::PUT, path, Some(access), candidate).await?;
+        assert_eq!(actual, status, "PUT {path}");
+        assert!(!activated);
+        assert_eq!(store.load_raw("webservice")?, before);
+    }
+    let (status, activated, _) = api(
+        &mut admin,
+        Method::PUT,
+        SITE,
+        Some(&write),
+        json!({"seconds":0,"revision":revision}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!activated);
+    assert_eq!(store.load_raw("webservice")?, before);
+
+    let (status, activated, receipt) = api(
+        &mut admin,
+        Method::PUT,
+        SITE,
+        Some(&write),
+        json!({"seconds":1,"revision":revision}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(activated);
+    assert_eq!(receipt, json!({"seconds":1}));
+    config["listeners"][0]["sites"][0]["timeoutsResponseSecs"] = json!(1);
+    let saved_config: fg_gateway::web::FileConfig = serde_json::from_slice(
+        &store
+            .load_raw("webservice")?
+            .context("saved Web configuration")?,
+    )?;
+    assert_eq!(saved_config, serde_json::from_value(config)?);
+
+    let request = async |host: &str| -> Result<(u16, Bytes)> {
+        let mut client = http_client(connect(([127, 0, 0, 1], port).into()).await?).await?;
+        get(&mut client, host, "/").await
+    };
+    assert_eq!(
+        request("primary.test").await?.0,
+        200,
+        "saved override must await reload"
+    );
+    let pid = child.id().context("fgate PID")?;
+    let reload = async |logs: &mut tokio::io::Lines<BufReader<ChildStderr>>| -> Result<()> {
+        assert!(
+            Command::new("kill")
+                .args(["-HUP", &pid.to_string()])
+                .status()
+                .await?
+                .success()
+        );
+        timeout(DEADLINE, async {
+            while let Some(line) = logs.next_line().await? {
+                if line.contains("configuration reloaded") {
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("gateway exited before loading Web configuration")
+        })
+        .await?
+    };
+    reload(&mut logs).await?;
+    let (primary, sibling) = tokio::try_join!(request("primary.test"), request("sibling.test"))?;
+    assert_eq!(primary.0, 504);
+    assert_eq!(sibling.0, 200);
+    assert_eq!(sibling.1, "delayed headers");
+
+    let before = store.load_raw("webservice")?;
+    let (stale, activated, _) = api(
+        &mut admin,
+        Method::PUT,
+        SITE,
+        Some(&write),
+        json!({"seconds":0,"revision":revision}),
+    )
+    .await?;
+    assert_eq!(stale, StatusCode::CONFLICT);
+    assert!(!activated);
+    assert_eq!(store.load_raw("webservice")?, before);
+    let observed = api(&mut admin, Method::GET, SITE, Some(&read), Value::Null)
+        .await?
+        .2;
+    assert_eq!(observed["seconds"], 1);
+    let (status, activated, receipt) = api(
+        &mut admin,
+        Method::PUT,
+        SITE,
+        Some(&write),
+        json!({"seconds":0,"revision":observed["revision"]}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(activated);
+    assert_eq!(receipt, json!({"seconds":0}));
+    reload(&mut logs).await?;
+    assert_eq!(request("primary.test").await?.0, 200);
+    Ok(())
+}
+
+#[tokio::test]
 async fn upstream_read_idle_is_conditional_and_resets_only_the_stalled_h2_stream() -> Result<()> {
     const SITE: &str = "/api/webservice/listeners/edge/sites/primary/upstream-read-idle";
     const SIBLING: &str = "/api/webservice/listeners/edge/sites/sibling/upstream-read-idle";

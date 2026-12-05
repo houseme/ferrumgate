@@ -19,11 +19,13 @@ const PROJECTS_PATH: &str = "api/docker/compose/projects";
 const PROJECTS_NOT_FOUND: &str = "此实例未提供 Compose 项目清单接口。";
 const SERVICES_NOT_FOUND: &str = "Compose 项目不存在，或服务快照接口不可用。";
 const VOLUMES_NOT_FOUND: &str = "Compose 项目卷接口不可用。";
+const NETWORKS_NOT_FOUND: &str = "Compose 项目网络接口不可用。";
 const STATS_NOT_FOUND: &str = "容器或统计接口不存在。";
 const SERIES_NOT_FOUND: &str = "副本已离开当前 Compose 服务，或短时采样接口不可用。";
 // The Engine inventory endpoints accept at most this many input containers.
 const MAX_CONTAINERS: usize = 1_000;
 const MAX_VOLUMES: usize = 128;
+const MAX_NETWORKS: usize = 128;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -154,6 +156,7 @@ struct Selection {
     name: String,
     snapshot: Load<Vec<Service>>,
     volumes: Option<Load<VolumeSnapshot>>,
+    networks: Option<Load<NetworkSnapshot>>,
 }
 
 #[derive(Deserialize)]
@@ -176,12 +179,8 @@ impl VolumeSnapshot {
         if self.project != name
             || self.volumes.len() > MAX_VOLUMES
             || self.volumes.iter().any(|volume| {
-                let valid_key = (1..=255).contains(&volume.volume_key.len())
-                    && volume.volume_key.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
-                    });
                 !valid_resource_name(&volume.name)
-                    || !valid_key
+                    || !valid_resource_key(&volume.volume_key)
                     || !volume.driver.as_deref().is_none_or(valid_resource_name)
                     || !names.insert(&volume.name)
             })
@@ -190,6 +189,65 @@ impl VolumeSnapshot {
         }
         Ok(self)
     }
+}
+
+#[derive(Deserialize)]
+struct NetworkSnapshot {
+    project: String,
+    networks: Vec<ComposeNetwork>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ComposeNetwork {
+    name: String,
+    network_key: String,
+    driver: Option<String>,
+    scope: Option<NetworkScope>,
+    internal: bool,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum NetworkScope {
+    Local,
+    Swarm,
+    Global,
+}
+
+impl NetworkScope {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Local => "本地",
+            Self::Swarm => "Swarm",
+            Self::Global => "全局",
+        }
+    }
+}
+
+impl NetworkSnapshot {
+    fn checked(self, name: &str) -> Result<Self, Error> {
+        let mut names = BTreeSet::new();
+        if self.project != name
+            || self.networks.len() > MAX_NETWORKS
+            || self.networks.iter().any(|network| {
+                !valid_resource_name(&network.name)
+                    || !valid_resource_key(&network.network_key)
+                    || !network.driver.as_deref().is_none_or(valid_resource_name)
+                    || !names.insert(&network.name)
+            })
+        {
+            return Err(Error::BadResponse);
+        }
+        Ok(self)
+    }
+}
+
+fn valid_resource_key(key: &str) -> bool {
+    (1..=255).contains(&key.len())
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -405,6 +463,7 @@ pub(super) fn ComposeInventory() -> impl IntoView {
                 name: name.clone(),
                 snapshot: Load::Pending,
                 volumes: None,
+                networks: None,
             }));
         });
         spawn_local(async move {
@@ -467,6 +526,50 @@ pub(super) fn ComposeInventory() -> impl IntoView {
                                 item.volumes = Some(match result {
                                     Ok(snapshot) => Load::Ready(snapshot),
                                     Err(error) => Load::Failed(notice(error, VOLUMES_NOT_FOUND)),
+                                });
+                            }
+                        });
+                    }
+                }
+                let _ = busy.try_set(false);
+            });
+        });
+    });
+    let load_networks = Callback::new(move |name: String| {
+        if !can_select.get_untracked()
+            || !valid_project_name(&name)
+            || !selected.with_untracked(|item| item.as_ref().is_some_and(|item| item.name == name))
+        {
+            return;
+        }
+        let path = format!("{PROJECTS_PATH}/{name}/networks");
+        batch(|| {
+            busy.set(true);
+            selected.update(|item| {
+                if let Some(item) = item {
+                    item.networks = Some(Load::Pending);
+                }
+            });
+        });
+        spawn_local(async move {
+            let result = api::get::<NetworkSnapshot>(&path)
+                .await
+                .and_then(|snapshot| snapshot.checked(&name));
+            batch(|| {
+                match result {
+                    Err(error @ Error::Http(401 | 403)) => {
+                        let _ = selected.try_set(None);
+                        let _ = replica.try_set(None);
+                        finish_inventory_read(projects, read, Err(error), PROJECTS_NOT_FOUND);
+                    }
+                    result => {
+                        let _ = selected.try_update(|selection| {
+                            if let Some(item) = selection
+                                && item.name == name
+                            {
+                                item.networks = Some(match result {
+                                    Ok(snapshot) => Load::Ready(snapshot),
+                                    Err(error) => Load::Failed(notice(error, NETWORKS_NOT_FOUND)),
                                 });
                             }
                         });
@@ -614,6 +717,7 @@ pub(super) fn ComposeInventory() -> impl IntoView {
             {move || selected.with(|selection| selection.as_ref().map(|item| {
                 let name = item.name.clone();
                 let volume_project = name.clone();
+                let network_project = name.clone();
                 let title = format!("Compose 服务 · {name}");
                 let content = match &item.snapshot {
                     Load::Pending => view! { <p role="status">"正在读取 Compose 服务…"</p> }.into_any(),
@@ -626,6 +730,12 @@ pub(super) fn ComposeInventory() -> impl IntoView {
                     Load::Failed(reason) => view! { <p role="status">{*reason}</p> }.into_any(),
                     Load::Ready(snapshot) => volume_table(&snapshot.volumes),
                 });
+                let network_action = if item.networks.is_none() { "读取项目网络" } else { "刷新项目网络" };
+                let networks = item.networks.as_ref().map(|state| match state {
+                    Load::Pending => view! { <p role="status">"正在读取项目网络…"</p> }.into_any(),
+                    Load::Failed(reason) => view! { <p role="status">{*reason}</p> }.into_any(),
+                    Load::Ready(snapshot) => network_table(&snapshot.networks),
+                });
                 view! {
                     <section class="perf-card-body" aria-labelledby="docker-compose-services-heading">
                         <h3 id="docker-compose-services-heading">{title}</h3>
@@ -634,6 +744,8 @@ pub(super) fn ComposeInventory() -> impl IntoView {
                                 on:click=move |_| select.run(name.clone())>"刷新服务"</button>
                             <button type="button" class="quiet" disabled=move || !can_select.get()
                                 on:click=move |_| load_volumes.run(volume_project.clone())>{volume_action}</button>
+                            <button type="button" class="quiet" disabled=move || !can_select.get()
+                                on:click=move |_| load_networks.run(network_project.clone())>{network_action}</button>
                             <button type="button" class="quiet"
                                 on:click=move |_| batch(|| {
                                     cancel_series();
@@ -643,6 +755,7 @@ pub(super) fn ComposeInventory() -> impl IntoView {
                         </div>
                         {content}
                         {volumes}
+                        {networks}
                     </section>
                 }
             }))}
@@ -712,6 +825,38 @@ fn volume_table(volumes: &[ComposeVolume]) -> AnyView {
                 <caption>"Compose 项目卷"</caption>
                 <thead><tr><th scope="col">"卷键"</th><th scope="col">"名称"</th>
                     <th scope="col">"驱动"</th></tr></thead>
+                <tbody>{rows}</tbody>
+            </table>
+        </div>
+    }
+    .into_any()
+}
+
+fn network_table(networks: &[ComposeNetwork]) -> AnyView {
+    if networks.is_empty() {
+        return view! { <p class="list-empty" role="status">"该项目暂无带 Compose 标记的网络。"</p> }
+            .into_any();
+    }
+    let rows = networks
+        .iter()
+        .map(|network| {
+            view! {
+                <tr><th scope="row">{network.network_key.clone()}</th>
+                    <td>{network.name.clone()}</td>
+                    <td>{network.driver.clone().unwrap_or_else(|| "未报告".into())}</td>
+                    <td>{network.scope.map_or("未报告", NetworkScope::label)}</td>
+                    <td>{if network.internal { "是" } else { "否" }}</td>
+                </tr>
+            }
+        })
+        .collect_view();
+    view! {
+        <div class="table-scroll">
+            <table>
+                <caption>"Compose 项目网络"</caption>
+                <thead><tr><th scope="col">"网络键"</th><th scope="col">"名称"</th>
+                    <th scope="col">"驱动"</th><th scope="col">"范围"</th>
+                    <th scope="col">"内部网络"</th></tr></thead>
                 <tbody>{rows}</tbody>
             </table>
         </div>
@@ -915,6 +1060,29 @@ mod tests {
     }
 
     #[test]
+    fn network_snapshot_requires_the_selected_project_and_unique_safe_rows() {
+        let network = json!({
+            "name":"alpha_private", "networkKey":"_private", "driver":"bridge",
+            "scope":"local", "internal":true
+        });
+        let check = |project: &str, rows: Vec<Value>| {
+            serde_json::from_value::<NetworkSnapshot>(json!({"project":project,"networks":rows}))
+                .map_err(|_| Error::BadResponse)?
+                .checked("alpha")
+        };
+        assert!(check("alpha", vec![network.clone()]).is_ok());
+        assert!(check("alpha-shadow", vec![network.clone()]).is_err());
+        assert!(check("alpha", vec![network.clone(), network.clone()]).is_err());
+        let mut invalid = network.clone();
+        invalid["scope"] = json!("unexpected/private");
+        assert!(check("alpha", vec![invalid]).is_err());
+        let mut invalid = network.clone();
+        invalid["networkKey"] = json!("../private");
+        assert!(check("alpha", vec![invalid]).is_err());
+        assert!(check("alpha", vec![network; MAX_NETWORKS + 1]).is_err());
+    }
+
+    #[test]
     fn service_requests_accept_only_the_production_project_name_grammar() {
         assert_eq!(
             services_path("a_2-z"),
@@ -987,6 +1155,7 @@ mod tests {
             name: "alpha".into(),
             snapshot: Load::Ready(service_snapshot(rows).unwrap()),
             volumes: None,
+            networks: None,
         };
         let target = ReplicaTarget {
             project: "alpha".into(),

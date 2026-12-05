@@ -1341,6 +1341,7 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
         check_certificate().await?;
 
         let rotation_path = format!("{entry_path}/rotation");
+        let preview_path = format!("{rotation_path}/preview");
         let read_rotation = async || -> Result<Value> {
             let (status, headers, response) = call_with_headers(
                 admin,
@@ -1412,6 +1413,18 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
         )
         .await?;
         assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(
+            call_with_body(
+                admin,
+                Method::POST,
+                &preview_path,
+                writer_scope,
+                guarded.to_string().into()
+            )
+            .await?
+            .0,
+            StatusCode::PRECONDITION_FAILED
+        );
         guarded["revision"] = read_rotation().await?["revision"].clone();
         let mut wrong_san = guarded.clone();
         wrong_san["certPem"] = activation_cert.pem().into();
@@ -1455,6 +1468,62 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
             assert_eq!(status, expected);
             assert!(!std::str::from_utf8(&body)?.contains("-----BEGIN"));
         }
+        for (token, body, expected) in [
+            (None, &guarded, StatusCode::UNAUTHORIZED),
+            (Some(read.as_str()), &guarded, StatusCode::FORBIDDEN),
+            (writer_scope, &wrong_key, StatusCode::BAD_REQUEST),
+            (writer_scope, &wrong_san, StatusCode::CONFLICT),
+        ] {
+            let (status, response) = call_with_body(
+                admin,
+                Method::POST,
+                &preview_path,
+                token,
+                body.to_string().into(),
+            )
+            .await?;
+            assert_eq!(status, expected);
+            assert!(!std::str::from_utf8(&response)?.contains("-----BEGIN"));
+        }
+        let (status, headers, response) = call_with_headers(
+            admin,
+            Method::POST,
+            &preview_path,
+            writer_scope,
+            guarded.to_string().into(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+        assert!(!std::str::from_utf8(&response)?.contains("-----BEGIN"));
+        let preview: Value = serde_json::from_slice(&response)?;
+        let info = fg_gateway::certs::info::CertInfo::parse(&staged_cert.pem())?;
+        let expiry = info
+            .not_after
+            .context("fixture expiration")?
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        assert_eq!(preview["fingerprint"], info.fingerprint);
+        assert_eq!(preview["notAfterUnix"], expiry);
+        assert_eq!(preview["names"], json!(info.dns_names));
+        assert_eq!(preview["nameCount"], info.dns_names.len());
+        assert_eq!(preview["receipt"].as_str().map(str::len), Some(43));
+        guarded["previewReceipt"] = preview["receipt"].clone();
+        let mut substituted = guarded.clone();
+        substituted["issuerPem"] = staged_cert.pem().into();
+        assert_eq!(
+            call_with_body(
+                admin,
+                Method::PUT,
+                &rotation_path,
+                writer_scope,
+                substituted.to_string().into()
+            )
+            .await?
+            .0,
+            StatusCode::PRECONDITION_FAILED
+        );
         assert!(store.load_raw("ssl")?.as_deref() == Some(changed_raw.as_slice()));
         assert_eq!(store.versions("ssl")?.len(), versions_before);
 
@@ -1498,6 +1567,22 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
         assert_eq!(current["fingerprint"], fingerprint(&staged_cert.pem())?);
         assert_ne!(current["revision"], guarded["revision"]);
         guarded["revision"] = current["revision"].clone();
+        assert_eq!(
+            call_with_body(
+                admin,
+                Method::PUT,
+                &rotation_path,
+                writer_scope,
+                guarded.to_string().into()
+            )
+            .await?
+            .0,
+            StatusCode::PRECONDITION_FAILED
+        );
+        guarded
+            .as_object_mut()
+            .context("rotation request")?
+            .remove("previewReceipt");
         let (status, headers, _) = call_with_headers(
             admin,
             Method::PUT,
