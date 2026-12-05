@@ -43,6 +43,10 @@ const COMPOSE_VOLUMES: &str = "/api/docker/compose/projects/alpha/volumes";
 const COMPOSE_VOLUMES_ROUTE: &str = "/api/docker/compose/projects/{name}/volumes";
 const COMPOSE_NETWORKS: &str = "/api/docker/compose/projects/alpha/networks";
 const COMPOSE_NETWORKS_ROUTE: &str = "/api/docker/compose/projects/{name}/networks";
+const COMPOSE_TOPOLOGY: &str = "/api/docker/compose/projects/alpha/topology";
+const COMPOSE_TOPOLOGY_ROUTE: &str = "/api/docker/compose/projects/{name}/topology";
+const PRIVATE_NETWORK_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const MESH_NETWORK_ID: &str = "w2p076iuhyope13pmzbcnawn1";
 const IMAGES: &str = "/api/docker/images";
 const IMAGE_DETAIL_ROUTE: &str = "/api/docker/images/{id}";
 const IMAGE_HISTORY_ROUTE: &str = "/api/docker/images/{id}/history";
@@ -64,6 +68,9 @@ const SECOND_CONTAINER_ID: &str =
 const THIRD_CONTAINER_ID: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 
 fn compose_services_fixture(mode: usize) -> (StatusCode, Bytes) {
+    if (20..=24).contains(&mode) {
+        return compose_topology_containers_fixture(mode);
+    }
     let running = json!({
         "Id":CONTAINER_ID,"State":"running","Command":"engine-private-command",
         "ImageID":format!("sha256:{}", IMAGE_ID[7..].to_ascii_uppercase()),
@@ -119,6 +126,73 @@ fn compose_services_fixture(mode: usize) -> (StatusCode, Bytes) {
             json!({"Id":CONTAINER_ID,"State":"running","Labels":{
                 "com.docker.compose.project":"alpha-shadow","com.docker.compose.service":"engine-private-service",
             }}),
+        ],
+    };
+    (
+        StatusCode::OK,
+        Bytes::from(serde_json::to_vec(&rows).unwrap()),
+    )
+}
+
+fn compose_topology_containers_fixture(mode: usize) -> (StatusCode, Bytes) {
+    let replica = |id: &str, project: &str, service: &str, state: &str, network_id: &str| {
+        json!({
+            "Id": id, "State": state, "Command":"engine-private-process",
+            "Labels":{"com.docker.compose.project":project,"com.docker.compose.service":service,
+                      "private":"engine-private-label"},
+            "NetworkSettings":{"Networks":{
+                "alpha_private":{"NetworkID":network_id,"IPAddress":"192.0.2.10"},
+                "engine-private-external":{"NetworkID":MESH_NETWORK_ID,"IPAddress":"192.0.2.11"}
+            }}
+        })
+    };
+    let first = replica(CONTAINER_ID, "alpha", "web", "running", PRIVATE_NETWORK_ID);
+    let rows = match mode {
+        21 => vec![first.clone(), first],
+        23 => {
+            let mut row = first;
+            row["NetworkSettings"]["Networks"] = serde_json::to_value(
+                (0..4097)
+                    .map(|n| (format!("network{n}"), json!({})))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+            )
+            .unwrap();
+            vec![row]
+        }
+        24 => (0..257)
+            .map(|n| {
+                replica(
+                    &format!("{n:064x}"),
+                    "alpha",
+                    &format!("service{n}"),
+                    "running",
+                    PRIVATE_NETWORK_ID,
+                )
+            })
+            .collect(),
+        _ => vec![
+            first,
+            replica(
+                SECOND_CONTAINER_ID,
+                "alpha",
+                "web",
+                "exited",
+                PRIVATE_NETWORK_ID,
+            ),
+            replica(
+                THIRD_CONTAINER_ID,
+                "alpha",
+                "engine-private-stale",
+                "running",
+                MESH_NETWORK_ID,
+            ),
+            replica(
+                &"d".repeat(64),
+                "alpha-shadow",
+                "engine-private-foreign",
+                "running",
+                PRIVATE_NETWORK_ID,
+            ),
         ],
     };
     (
@@ -186,7 +260,8 @@ fn compose_networks_fixture(mode: usize) -> (StatusCode, Bytes) {
             },
         })
     };
-    let owned = network("alpha_private", "alpha");
+    let mut owned = network("alpha_private", "alpha");
+    owned["Id"] = json!(PRIVATE_NETWORK_ID);
     let rows = match mode {
         1 => {
             return (
@@ -202,9 +277,16 @@ fn compose_networks_fixture(mode: usize) -> (StatusCode, Bytes) {
         7 => (0..129)
             .map(|n| network(&format!("net{n}"), "alpha"))
             .collect(),
+        22 => vec![
+            owned.clone(),
+            json!({
+                "Id":PRIVATE_NETWORK_ID,"Name":"alpha_other","Driver":"bridge","Scope":"local","Internal":true,
+                "Labels":{"com.docker.compose.project":"alpha","com.docker.compose.network":"other"}
+            }),
+        ],
         _ => vec![
             owned,
-            json!({"Name":"alpha_mesh","Driver":"engine-private/vendor:1","Scope":"engine-private-scope","Internal":false,"Labels":{
+            json!({"Id":MESH_NETWORK_ID,"Name":"alpha_mesh","Driver":"engine-private/vendor:1","Scope":"engine-private-scope","Internal":false,"Labels":{
                 "com.docker.compose.project":"alpha","com.docker.compose.network":"_mesh"
             }}),
             network("engine-private-foreign", "alpha-shadow"),
@@ -1079,6 +1161,7 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         COMPOSE_SERVICES,
         COMPOSE_VOLUMES,
         COMPOSE_NETWORKS,
+        COMPOSE_TOPOLOGY,
         IMAGES,
         VOLUMES,
         NETWORKS,
@@ -1117,7 +1200,7 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         }
     }
     for name in ["Alpha", "alpha%2Fshadow", "alpha%3Dshadow", "_alpha"] {
-        for resource in ["services", "volumes", "networks"] {
+        for resource in ["services", "volumes", "networks", "topology"] {
             let path = format!("{COMPOSE_PROJECTS}/{name}/{resource}");
             assert_eq!(
                 call(address, Method::GET, &path, Some(&reader)).await?.0,
@@ -1156,6 +1239,7 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         COMPOSE_SERVICES_ROUTE,
         COMPOSE_VOLUMES_ROUTE,
         COMPOSE_NETWORKS_ROUTE,
+        COMPOSE_TOPOLOGY_ROUTE,
         IMAGES,
         IMAGE_DETAIL_ROUTE,
         IMAGE_HISTORY_ROUTE,
@@ -1317,6 +1401,29 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         serde_json::from_slice::<Value>(&body)?,
         json!({"project":"alpha","networks":[]})
     );
+    container_mode.store(20, Ordering::Relaxed);
+    let path = format!("{COMPOSE_TOPOLOGY}?filters=ignored");
+    let (status, body) = call(address, Method::GET, &path, Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"project":"alpha","networks":[
+            {"name":"alpha_mesh","networkKey":"_mesh","services":[]},
+            {"name":"alpha_private","networkKey":"private","services":[
+                {"name":"web","containerCount":2,"runningContainers":1}
+            ]},
+        ]})
+    );
+    for mode in [21, 22, 23, 24] {
+        container_mode.store(mode, Ordering::Relaxed);
+        let (status, body) = call(address, Method::GET, COMPOSE_TOPOLOGY, Some(&reader)).await?;
+        assert_eq!(
+            status,
+            StatusCode::BAD_GATEWAY,
+            "topology fixture mode {mode}"
+        );
+        assert!(!String::from_utf8_lossy(&body).contains("engine-private"));
+    }
     container_mode.store(0, Ordering::Relaxed);
 
     let (status, info) = call(address, Method::GET, "/api/docker/info", Some(&reader)).await?;

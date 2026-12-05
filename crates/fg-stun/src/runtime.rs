@@ -123,13 +123,19 @@ pub struct EntryStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GatewayMapping {
     Waiting,
-    Retrying,
+    Retrying {
+        backend: &'static str,
+        endpoint: SocketAddr,
+        next_attempt: Instant,
+    },
     Confirmed {
+        backend: &'static str,
         endpoint: SocketAddr,
         external_port: u16,
         /// A permanent mapping has no deadline. Use monotonic time when
         /// deciding if a lease is still valid, and wall time for display.
         expiry: Option<(Instant, SystemTime)>,
+        next_attempt: Option<Instant>,
         renewal_failed: bool,
     },
     Stopped,
@@ -931,6 +937,7 @@ async fn port_mapping_loop(
 ) {
     let target = mapping_target(rule, local);
     let use_upnp = rule.upnp;
+    let backend = if use_upnp { "upnp" } else { "natpmp" };
     let mut applied: Option<MappingResult> = None;
     let mut built_for: Option<SocketAddr> = None;
     let mut next_attempt = Instant::now();
@@ -982,45 +989,55 @@ async fn port_mapping_loop(
                 Ok(result) => {
                     let confirmed = Instant::now();
                     let lifetime = Duration::from_secs(u64::from(result.lease_secs));
+                    next_attempt = confirmed + lifetime / 2;
                     mapping = GatewayMapping::Confirmed {
+                        backend: result.backend,
                         endpoint: public,
                         external_port: result.external_port,
                         expiry: (!result.permanent)
                             .then(|| (confirmed + lifetime, SystemTime::now() + lifetime)),
+                        next_attempt: (!result.permanent).then_some(next_attempt),
                         renewal_failed: false,
                     };
                     publish_mapping(mapping);
-                    next_attempt = confirmed + lifetime / 2;
                     applied = Some(result);
                 }
                 Err(upnp::UpnpError::Cancelled) => break,
                 Err(error) => {
                     tracing::warn!(module = "stun", rule = %rule.name, %error, "端口映射失败，稍后重试");
                     let now = Instant::now();
-                    let retry = match &mut mapping {
+                    next_attempt = match &mut mapping {
                         GatewayMapping::Confirmed {
                             expiry,
+                            next_attempt: scheduled,
                             renewal_failed,
                             ..
                         } => {
                             *renewal_failed = true;
                             // Leave another chance to renew before expiry, with
                             // a minimum delay to avoid pounding a failing gateway.
-                            expiry
+                            let delay = expiry
                                 .and_then(|(deadline, _)| deadline.checked_duration_since(now))
                                 .map(|remaining| {
                                     (remaining / 2)
                                         .clamp(GATEWAY_MAPPING_RETRY_MIN, GATEWAY_MAPPING_RETRY_MAX)
                                 })
-                                .unwrap_or(GATEWAY_MAPPING_RETRY_MAX)
+                                .unwrap_or(GATEWAY_MAPPING_RETRY_MAX);
+                            let retry = now + delay;
+                            *scheduled = Some(retry);
+                            retry
                         }
                         _ => {
-                            mapping = GatewayMapping::Retrying;
-                            GATEWAY_MAPPING_RETRY_MAX
+                            let retry = now + GATEWAY_MAPPING_RETRY_MAX;
+                            mapping = GatewayMapping::Retrying {
+                                backend,
+                                endpoint: public,
+                                next_attempt: retry,
+                            };
+                            retry
                         }
                     };
                     publish_mapping(mapping);
-                    next_attempt = now + retry;
                 }
             }
         }

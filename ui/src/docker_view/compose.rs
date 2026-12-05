@@ -20,12 +20,14 @@ const PROJECTS_NOT_FOUND: &str = "此实例未提供 Compose 项目清单接口�
 const SERVICES_NOT_FOUND: &str = "Compose 项目不存在，或服务快照接口不可用。";
 const VOLUMES_NOT_FOUND: &str = "Compose 项目卷接口不可用。";
 const NETWORKS_NOT_FOUND: &str = "Compose 项目网络接口不可用。";
+const TOPOLOGY_NOT_FOUND: &str = "Compose 服务网络关联接口不可用。";
 const STATS_NOT_FOUND: &str = "容器或统计接口不存在。";
 const SERIES_NOT_FOUND: &str = "副本已离开当前 Compose 服务，或短时采样接口不可用。";
 // The Engine inventory endpoints accept at most this many input containers.
 const MAX_CONTAINERS: usize = 1_000;
 const MAX_VOLUMES: usize = 128;
 const MAX_NETWORKS: usize = 128;
+const MAX_TOPOLOGY_LINKS: usize = 256;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -157,6 +159,7 @@ struct Selection {
     snapshot: Load<Vec<Service>>,
     volumes: Option<Load<VolumeSnapshot>>,
     networks: Option<Load<NetworkSnapshot>>,
+    topology: Option<Load<TopologySnapshot>>,
 }
 
 #[derive(Deserialize)]
@@ -238,6 +241,59 @@ impl NetworkSnapshot {
             })
         {
             return Err(Error::BadResponse);
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Deserialize)]
+struct TopologySnapshot {
+    project: String,
+    networks: Vec<TopologyNetwork>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TopologyNetwork {
+    name: String,
+    network_key: String,
+    services: Vec<TopologyService>,
+}
+
+#[derive(Deserialize)]
+struct TopologyService {
+    name: String,
+    #[serde(flatten)]
+    counts: Counts,
+}
+
+impl TopologySnapshot {
+    fn checked(self, project: &str) -> Result<Self, Error> {
+        if self.project != project
+            || self.networks.len() > MAX_NETWORKS
+            || self
+                .networks
+                .iter()
+                .map(|network| network.services.len())
+                .sum::<usize>()
+                > MAX_TOPOLOGY_LINKS
+        {
+            return Err(Error::BadResponse);
+        }
+        let mut names = BTreeSet::new();
+        for network in &self.networks {
+            let mut services = BTreeSet::new();
+            if !valid_resource_name(&network.name)
+                || !valid_resource_key(&network.network_key)
+                || !names.insert(&network.name)
+                || network.services.iter().any(|service| {
+                    !valid_resource_name(&service.name)
+                        || !service.counts.valid()
+                        || !services.insert(&service.name)
+                })
+            {
+                return Err(Error::BadResponse);
+            }
         }
         Ok(self)
     }
@@ -464,6 +520,7 @@ pub(super) fn ComposeInventory() -> impl IntoView {
                 snapshot: Load::Pending,
                 volumes: None,
                 networks: None,
+                topology: None,
             }));
         });
         spawn_local(async move {
@@ -570,6 +627,50 @@ pub(super) fn ComposeInventory() -> impl IntoView {
                                 item.networks = Some(match result {
                                     Ok(snapshot) => Load::Ready(snapshot),
                                     Err(error) => Load::Failed(notice(error, NETWORKS_NOT_FOUND)),
+                                });
+                            }
+                        });
+                    }
+                }
+                let _ = busy.try_set(false);
+            });
+        });
+    });
+    let load_topology = Callback::new(move |name: String| {
+        if !can_select.get_untracked()
+            || !valid_project_name(&name)
+            || !selected.with_untracked(|item| item.as_ref().is_some_and(|item| item.name == name))
+        {
+            return;
+        }
+        let path = format!("{PROJECTS_PATH}/{name}/topology");
+        batch(|| {
+            busy.set(true);
+            selected.update(|item| {
+                if let Some(item) = item {
+                    item.topology = Some(Load::Pending);
+                }
+            });
+        });
+        spawn_local(async move {
+            let result = api::get::<TopologySnapshot>(&path)
+                .await
+                .and_then(|snapshot| snapshot.checked(&name));
+            batch(|| {
+                match result {
+                    Err(error @ Error::Http(401 | 403)) => {
+                        let _ = selected.try_set(None);
+                        let _ = replica.try_set(None);
+                        finish_inventory_read(projects, read, Err(error), PROJECTS_NOT_FOUND);
+                    }
+                    result => {
+                        let _ = selected.try_update(|selection| {
+                            if let Some(item) = selection
+                                && item.name == name
+                            {
+                                item.topology = Some(match result {
+                                    Ok(snapshot) => Load::Ready(snapshot),
+                                    Err(error) => Load::Failed(notice(error, TOPOLOGY_NOT_FOUND)),
                                 });
                             }
                         });
@@ -718,6 +819,7 @@ pub(super) fn ComposeInventory() -> impl IntoView {
                 let name = item.name.clone();
                 let volume_project = name.clone();
                 let network_project = name.clone();
+                let topology_project = name.clone();
                 let title = format!("Compose 服务 · {name}");
                 let content = match &item.snapshot {
                     Load::Pending => view! { <p role="status">"正在读取 Compose 服务…"</p> }.into_any(),
@@ -736,6 +838,12 @@ pub(super) fn ComposeInventory() -> impl IntoView {
                     Load::Failed(reason) => view! { <p role="status">{*reason}</p> }.into_any(),
                     Load::Ready(snapshot) => network_table(&snapshot.networks),
                 });
+                let topology_action = if item.topology.is_none() { "读取服务网络关联" } else { "刷新服务网络关联" };
+                let topology = item.topology.as_ref().map(|state| match state {
+                    Load::Pending => view! { <p role="status">"正在读取服务网络关联…"</p> }.into_any(),
+                    Load::Failed(reason) => view! { <p role="status">{*reason}</p> }.into_any(),
+                    Load::Ready(snapshot) => topology_table(&snapshot.networks),
+                });
                 view! {
                     <section class="perf-card-body" aria-labelledby="docker-compose-services-heading">
                         <h3 id="docker-compose-services-heading">{title}</h3>
@@ -746,6 +854,8 @@ pub(super) fn ComposeInventory() -> impl IntoView {
                                 on:click=move |_| load_volumes.run(volume_project.clone())>{volume_action}</button>
                             <button type="button" class="quiet" disabled=move || !can_select.get()
                                 on:click=move |_| load_networks.run(network_project.clone())>{network_action}</button>
+                            <button type="button" class="quiet" disabled=move || !can_select.get()
+                                on:click=move |_| load_topology.run(topology_project.clone())>{topology_action}</button>
                             <button type="button" class="quiet"
                                 on:click=move |_| batch(|| {
                                     cancel_series();
@@ -756,6 +866,7 @@ pub(super) fn ComposeInventory() -> impl IntoView {
                         {content}
                         {volumes}
                         {networks}
+                        {topology}
                     </section>
                 }
             }))}
@@ -857,6 +968,36 @@ fn network_table(networks: &[ComposeNetwork]) -> AnyView {
                 <thead><tr><th scope="col">"网络键"</th><th scope="col">"名称"</th>
                     <th scope="col">"驱动"</th><th scope="col">"范围"</th>
                     <th scope="col">"内部网络"</th></tr></thead>
+                <tbody>{rows}</tbody>
+            </table>
+        </div>
+    }
+    .into_any()
+}
+
+fn topology_table(networks: &[TopologyNetwork]) -> AnyView {
+    if networks.is_empty() {
+        return view! { <p class="list-empty" role="status">"该项目暂无可核对的自有网络。"</p> }
+            .into_any();
+    }
+    let rows = networks.iter().map(|network| {
+        let services = if network.services.is_empty() {
+            view! { <span>"无已观测服务"</span> }.into_any()
+        } else {
+            let items = network.services.iter().map(|service| {
+                let label = format!("{}（运行 {}/{}）", service.name, service.counts.running_containers, service.counts.container_count);
+                view! { <li>{label}</li> }
+            }).collect_view();
+            view! { <ul>{items}</ul> }.into_any()
+        };
+        view! { <tr><th scope="row">{network.network_key.clone()}</th><td>{network.name.clone()}</td><td>{services}</td></tr> }
+    }).collect_view();
+    view! {
+        <div class="table-scroll">
+            <table>
+                <caption>"Compose 自有网络的服务关联"</caption>
+                <thead><tr><th scope="col">"网络键"</th><th scope="col">"名称"</th>
+                    <th scope="col">"已观测服务"</th></tr></thead>
                 <tbody>{rows}</tbody>
             </table>
         </div>
@@ -1045,6 +1186,29 @@ mod tests {
     use serde_json::{Value, json};
 
     #[test]
+    fn topology_requires_the_selected_project_and_consistent_unique_services() {
+        let response = |project: &str, services: Vec<Value>| {
+            serde_json::from_value::<TopologySnapshot>(json!({
+                "project": project,
+                "networks":[{"name":"alpha_private","networkKey":"private","services":services}]
+            }))
+            .unwrap()
+            .checked("alpha")
+        };
+        let service = json!({"name":"web","containerCount":2,"runningContainers":1});
+        assert!(response("alpha", vec![service.clone()]).is_ok());
+        assert!(response("alpha-shadow", vec![service.clone()]).is_err());
+        assert!(response("alpha", vec![service.clone(), service]).is_err());
+        assert!(
+            response(
+                "alpha",
+                vec![json!({"name":"web","containerCount":1,"runningContainers":2})]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn volume_snapshot_requires_the_selected_project_and_unique_safe_rows() {
         let volume = json!({"name":"alpha_data","volumeKey":"_data","driver":null});
         let check = |project: &str, rows: Vec<Value>| {
@@ -1156,6 +1320,7 @@ mod tests {
             snapshot: Load::Ready(service_snapshot(rows).unwrap()),
             volumes: None,
             networks: None,
+            topology: None,
         };
         let target = ReplicaTarget {
             project: "alpha".into(),

@@ -132,6 +132,10 @@ impl Writes {
                 StatusCode::PRECONDITION_FAILED,
                 "API token update candidate no longer matches",
             ),
+            Some(TokenChangeError::RevocationPrecondition) => ApiError::new(
+                StatusCode::PRECONDITION_FAILED,
+                "API token revocation candidate no longer matches",
+            ),
             None => ApiError::internal(),
         })
     }
@@ -272,11 +276,24 @@ pub(super) fn mount(
             Method::DELETE,
             "/api/tokens/{id}",
             "Delete an API token",
-            RouteModels::default().response::<OkResponse>(),
-            move |Path(id): Path<String>| async move {
+            RouteModels {
+                parameters: vec![serde_json::json!({
+                    "name":"If-Match", "in":"header", "required":false,
+                    "description":"Strong updateRevision from the management token view. A stale, removed, or legacy candidate returns 412.",
+                    "schema":{"type":"string", "pattern":"^\"[0-9a-f]{64}\"$"}
+                })],
+                ..RouteModels::default()
+                    .response::<OkResponse>()
+                    .error_response(StatusCode::PRECONDITION_FAILED, "API token revocation candidate no longer matches")
+            },
+            move |Path(id): Path<String>, headers: HeaderMap| async move {
+                let revision = strong_revision(&headers, "invalid API token revocation revision")?.map(str::to_owned);
                 writes
                     .run(move |tokens| {
-                        tokens.delete(&id)?;
+                        match revision.as_deref() {
+                            Some(revision) => tokens.delete_if_revision(&id, revision)?,
+                            None => tokens.delete(&id)?,
+                        }
                         Ok(OkResponse { ok: true })
                     })
                     .await

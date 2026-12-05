@@ -2,6 +2,7 @@ use std::{
     borrow::Cow,
     io::{self, Write},
     sync::Arc,
+    time::Duration,
 };
 
 use axum::{
@@ -13,8 +14,8 @@ use axum::{
 };
 use fg_logging::{Entry, Export, Filter, Format, Level, LogHandle, Module};
 use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use serde::{Deserialize, Deserializer, Serialize};
+use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     task::spawn_blocking,
@@ -139,8 +140,79 @@ impl ApiRouter {
                 );
             }
         }
-        self
+        self.modeled_route(
+            Method::GET,
+            "/api/logs/window",
+            "Read the UTC timestamp bounds for one retained system log source",
+            RouteModels::default()
+                .query::<LogWindowQuery>()
+                .response::<LogWindow>()
+                .response_header("Cache-Control", "Do not cache retained log bounds")
+                .error_response(StatusCode::BAD_REQUEST, "Invalid source identifier")
+                .error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Log workers are busy or the scan timed out",
+                ),
+            move |query: Result<Query<LogWindowQuery>, QueryRejection>| {
+                log_window(logs, queries, query)
+            },
+        )
     }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct LogWindowQuery {
+    /// Exact source identifier in the system log.
+    #[schemars(regex(pattern = "^[A-Za-z0-9_.:-]{1,256}$"))]
+    source: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct LogWindow {
+    earliest: Option<String>,
+    latest: Option<String>,
+}
+
+async fn log_window(
+    logs: LogHandle,
+    budget: Arc<Semaphore>,
+    query: Result<Query<LogWindowQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Query(LogWindowQuery { source }) = query.map_err(|_| INVALID)?;
+    if !(1..=256).contains(&source.len())
+        || !source
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte))
+    {
+        return Err(INVALID);
+    }
+    let (worker, _request) = oneshot::channel::<()>();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        blocking(budget, move || {
+            let window = match logs.source_window(Module::System, &source, || worker.is_closed())? {
+                Some((earliest, latest)) => {
+                    let utc = |time: OffsetDateTime| {
+                        time.to_offset(UtcOffset::UTC)
+                            .format(&Rfc3339)
+                            .map_err(io::Error::other)
+                    };
+                    LogWindow {
+                        earliest: Some(utc(earliest)?),
+                        latest: Some(utc(latest)?),
+                    }
+                }
+                None => LogWindow {
+                    earliest: None,
+                    latest: None,
+                },
+            };
+            Ok(([(header::CACHE_CONTROL, "no-store")], Json(window)).into_response())
+        }),
+    )
+    .await
+    .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "log window scan timed out"))?
 }
 
 #[derive(Deserialize, JsonSchema, Default)]

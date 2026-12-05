@@ -29,6 +29,7 @@
 | GET | `/api/portforward/logs/sources` | List observed log sources | portforward:read |
 | GET | `/api/portforward/logs/export` | Export retained log entries | portforward:read |
 | DELETE | `/api/portforward/logs` | Clear retained module logs | portforward:write |
+| GET | `/api/logs/window` | Read the UTC timestamp bounds for one retained system log source | logs:read |
 | GET | `/api/tokens` | List API tokens | !denied |
 | GET | `/api/tokens/scopes` | List available token scope domains | !denied |
 | POST | `/api/tokens` | Create an API token | !denied |
@@ -70,6 +71,8 @@
 | PUT | `/api/webservice/listeners/{listener}/sites/{site}/upstream-read-idle` | Conditionally save the upstream response body idle timeout of a proxy site | webservice:write |
 | GET | `/api/webservice/listeners/{listener}/sites/{site}/upstream-response-headers` | Read the saved upstream response header timeout and site revision | webservice:read |
 | PUT | `/api/webservice/listeners/{listener}/sites/{site}/upstream-response-headers` | Conditionally save the upstream response header timeout of a proxy site | webservice:write |
+| GET | `/api/webservice/listeners/{listener}/sites/{site}/upstream-balancing` | Read saved balancing policy and redacted proxy backend rows | webservice:read |
+| PUT | `/api/webservice/listeners/{listener}/sites/{site}/upstream-balancing` | Conditionally save the balancing policy of existing proxy backends | webservice:write |
 | POST | `/api/webservice/loginpage/preview` | Preview site login appearance without saving | webservice:write |
 | GET | `/api/webservice/listeners` | List configured Web listeners | webservice:read |
 | POST | `/api/webservice/listeners` | Create a Web listener | webservice:write |

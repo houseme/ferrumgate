@@ -629,6 +629,14 @@ async fn natpmp_renews_the_granted_port_before_its_short_lease_expires() -> Resu
     let (mut fgate, admin) = start(directory.path()).await?;
     let initial = await_gateway_mapping(admin, &bearer, "active").await?;
     assert_eq!(initial["externalPort"], GRANTED_PORT);
+    let remaining = initial["leaseRemainingMs"]
+        .as_u64()
+        .context("observed lease duration")?;
+    let next_attempt = initial["nextAttemptInMs"]
+        .as_u64()
+        .context("observed renewal schedule")?;
+    assert!((1..=u64::from(LEASE_SECS) * 1_000).contains(&remaining));
+    assert!((1..remaining).contains(&next_attempt));
     let (port, lifetime, started) = timeout(DEADLINE, received.recv())
         .await?
         .context("initial mapping")?;
@@ -640,6 +648,16 @@ async fn natpmp_renews_the_granted_port_before_its_short_lease_expires() -> Resu
         .context("gateway should expose the temporary renewal failure")?;
     assert_eq!(retrying["expiresAt"], initial["expiresAt"]);
     assert_eq!(retrying["externalPort"], GRANTED_PORT);
+    assert!(
+        retrying["leaseRemainingMs"]
+            .as_u64()
+            .is_some_and(|ms| ms < remaining)
+    );
+    assert!(
+        retrying["nextAttemptInMs"]
+            .as_u64()
+            .is_some_and(|ms| ms <= u64::from(LEASE_SECS) * 500)
+    );
     let renewed = await_gateway_mapping(admin, &bearer, "active")
         .await
         .context("gateway should recover during the original lease")?;

@@ -1,0 +1,168 @@
+use std::collections::BTreeMap;
+
+use super::*;
+
+const SITE: &str = "/api/webservice/listeners/edge/sites/primary/upstream-balancing";
+const SIBLING: &str = "/api/webservice/listeners/edge/sites/sibling/upstream-balancing";
+
+async fn distribution(address: SocketAddr) -> Result<BTreeMap<Bytes, usize>> {
+    let mut web = http_client(connect(address).await?).await?;
+    let mut counts = BTreeMap::new();
+    for _ in 0..4 {
+        let (status, body) = get(&mut web, "balance.test", "/").await?;
+        assert_eq!(status, 200);
+        *counts.entry(body).or_default() += 1;
+    }
+    Ok(counts)
+}
+
+#[tokio::test]
+async fn upstream_balancing_preserves_addresses_and_applies_only_after_reload() -> Result<()> {
+    let a = common::Origin::spawn(|stream| {
+        common::serve_http(stream, |_| async { common::response("first") })
+    })
+    .await?;
+    let b = common::Origin::spawn(|stream| {
+        common::serve_http(stream, |_| async { common::response("second") })
+    })
+    .await?;
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let tokens = TokenManager::open(store.clone(), ["webservice".into()], Instant::now())?;
+    let read = token(&tokens, "read")?;
+    let write = token(&tokens, "write")?;
+    drop(tokens);
+    let port = free_tcp_ports(1)?[0];
+    let web_address = ([127, 0, 0, 1], port).into();
+    let config = json!({"settings":{"enable":true},"listeners":[{
+        "key":"edge","enable":true,"listenIp":"127.0.0.1","port":port,"sites":[
+            {"key":"primary","domains":["balance.test"],"siteType":"proxy","targets":[
+                format!("http://fixture:local-only@{}/", a.addr), b.addr.to_string()
+            ]},
+            {"key":"sibling","domains":["sibling.test"],"siteType":"proxy","targets":[
+                format!("http://{}", b.addr)
+            ]}
+        ]
+    }]});
+    store.save("webservice", &config)?;
+    let before = store.load_raw("webservice")?;
+    let (child, mut logs, address) = start(directory.path()).await?;
+    let read_saved = async |path: &str| {
+        let mut admin = http_client(connect(address).await?).await?;
+        api(&mut admin, Method::GET, path, Some(&read), Value::Null).await
+    };
+    let (status, _, saved) = read_saved(SITE).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["policy"], "round_robin");
+    assert_eq!(
+        saved["backends"],
+        json!([
+            {"address":format!("http://{}", a.addr),"weight":1,"backup":false},
+            {"address":format!("http://{}", b.addr),"weight":1,"backup":false}
+        ])
+    );
+    assert!(!saved.to_string().contains("local-only"));
+    let revision = saved["revision"]
+        .as_str()
+        .context("saved balancing revision")?;
+    let change = json!({"policy":"round_robin","backends":[
+        {"weight":3,"backup":true},{"weight":1,"backup":false}
+    ],"revision":revision});
+    let submit = async |path: &str, credential: &str, input| {
+        // A permission rejection can close a connection with an unread request body.
+        let mut admin = http_client(connect(address).await?).await?;
+        api(&mut admin, Method::PUT, path, Some(credential), input).await
+    };
+    let unchanged = json!({"policy":"round_robin","backends":[
+        {"weight":1,"backup":false},{"weight":1,"backup":false}
+    ],"revision":revision});
+    let (status, activated, receipt) = submit(SITE, &write, unchanged).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!activated);
+    assert_eq!(receipt, json!({"changed":false}));
+    assert_eq!(store.load_raw("webservice")?, before);
+    assert_eq!(
+        submit(SITE, &read, change.clone()).await?.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        submit(SIBLING, &write, change.clone()).await?.0,
+        StatusCode::CONFLICT
+    );
+    let mut out_of_range = change.clone();
+    out_of_range["backends"][0]["weight"] = json!(101);
+    assert_eq!(
+        submit(SITE, &write, out_of_range).await?.0,
+        StatusCode::BAD_REQUEST
+    );
+    let mut no_primary = change.clone();
+    no_primary["backends"][1]["backup"] = json!(true);
+    assert_eq!(
+        submit(SITE, &write, no_primary).await?.0,
+        StatusCode::BAD_REQUEST
+    );
+    let mut wrong_count = change.clone();
+    wrong_count["backends"] = json!([{"weight":1,"backup":false}]);
+    assert_eq!(
+        submit(SITE, &write, wrong_count).await?.0,
+        StatusCode::BAD_REQUEST
+    );
+    let mut injected = change.clone();
+    injected["backends"][0]["address"] = json!(format!("http://{}", b.addr));
+    assert_eq!(
+        submit(SITE, &write, injected).await?.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(store.load_raw("webservice")?, before);
+    let (status, activated, _) = submit(SITE, &write, change.clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(activated);
+    assert_eq!(submit(SITE, &write, change).await?.0, StatusCode::CONFLICT);
+    let (_, _, updated) = read_saved(SITE).await?;
+    assert_eq!(updated["backends"][0]["backup"], true);
+    let updated_file: Value = serde_json::from_slice(
+        &store
+            .load_raw("webservice")?
+            .context("updated Web configuration")?,
+    )?;
+    assert_eq!(
+        updated_file["listeners"][0]["sites"][0]["targets"],
+        json!([
+            format!("http://fixture:local-only@{}/ weight=3 backup", a.addr),
+            b.addr.to_string()
+        ])
+    );
+    assert_eq!(
+        updated_file["listeners"][0]["sites"][1]["targets"],
+        config["listeners"][0]["sites"][1]["targets"]
+    );
+    assert_eq!(
+        distribution(web_address).await?,
+        BTreeMap::from([
+            (Bytes::from_static(b"first"), 2),
+            (Bytes::from_static(b"second"), 2)
+        ])
+    );
+
+    assert!(
+        Command::new("kill")
+            .args(["-HUP", &child.id().context("fgate PID")?.to_string()])
+            .status()
+            .await?
+            .success()
+    );
+    timeout(DEADLINE, async {
+        while let Some(line) = logs.next_line().await? {
+            if line.contains("configuration reloaded") {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+        anyhow::bail!("gateway exited before new balancing settings loaded")
+    })
+    .await??;
+    assert_eq!(
+        distribution(web_address).await?,
+        BTreeMap::from([(Bytes::from_static(b"second"), 4)])
+    );
+    Ok(())
+}

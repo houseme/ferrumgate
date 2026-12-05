@@ -10,24 +10,28 @@
 //! - 定位：`POST /dns/retrieveByNameType/{zone}/{type}[/{sub}]`；返回空时再
 //!   `POST /dns/retrieve/{zone}` 列出整个域名按名称核对一次（该接口偶有查
 //!   不到已有记录的情况，直接创建会报「记录已存在」并每轮重试，issue #99）。
-//! - 更新：`POST /dns/editByNameType/...`（content/ttl）；创建：
+//! - 更新：`POST /dns/edit/{zone}/{id}`。同名记录有多个值时，只更新与期望值
+//!   匹配的唯一记录，无法确定目标时报错；创建：
 //!   `POST /dns/create/{zone}`（name/type/content/ttl）。两次查询都没找到却
 //!   提示同值记录已存在时按「无需更新」处理。
 //! - TTL：最小 600；请求 TTL 为 0 时用 600。
-//! - TXT：create 新增（TTL 600）；retrieveByNameType 后按值（去引号）
+//! - TXT：create 新增（TTL 600）；共用同名同类型查询，按值（去引号）
 //!   `POST /dns/delete/{zone}/{id}`。
 //! - 删除（DEL）：定位后逐条 `POST /dns/delete/{zone}/{id}`。
+//!
+//! 记录字段及按 ID 更新契约见 <https://porkbun.com/api/json/v3/spec>。
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use hyper::{Method, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
 use serde_json::{Value, json};
 
 use crate::http::{HttpFail, OutboundHttp};
 use crate::{
-    Credentials, Meta, ProviderError, ProviderErrorKind, Record, RemoteRecord, UpsertAction, msg,
-    simple, txt,
+    Credentials, Meta, ProviderError, ProviderErrorKind, Record, RecordType, RemoteRecord,
+    UpsertAction, delete::same_value, msg, record, simple, txt,
 };
 
 /// Porkbun 最小 TTL 为 600。
@@ -52,23 +56,31 @@ struct PorkbunResp {
     status: String,
     #[serde(default)]
     message: String,
-    #[serde(default)]
-    records: Vec<PorkbunRecord>,
+    records: Option<Vec<PorkbunRecord>>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 struct PorkbunRecord {
-    #[serde(default)]
-    id: String,
+    #[serde(deserialize_with = "deserialize_record_id")]
+    id: u64,
     /// 读取时返回完整域名（FQDN），写入时只传主机记录。
-    #[serde(default)]
     name: String,
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type")]
     typ: String,
-    #[serde(default)]
     content: String,
-    #[serde(default)]
     ttl: String,
+}
+
+fn parse_record_id(value: &str) -> Option<u64> {
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok().filter(|id| *id != 0)
+}
+
+fn deserialize_record_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    parse_record_id(&String::deserialize(deserializer)?)
+        .ok_or_else(|| de::Error::custom("invalid numeric Porkbun record ID"))
 }
 
 impl Porkbun {
@@ -128,7 +140,16 @@ impl Porkbun {
                 return Err(ProviderError::from_http(META.name, fail));
             }
         };
-        let resp: PorkbunResp = simple::json(META.name, &reply.body)?;
+        let resp: PorkbunResp = serde_json::from_slice(&reply.body).map_err(|error| {
+            ProviderError::parse(
+                META.name,
+                format!(
+                    "invalid Porkbun response at line {} column {}",
+                    error.line(),
+                    error.column()
+                ),
+            )
+        })?;
         if resp.status != "SUCCESS" {
             return Err(ProviderError::new(
                 META.name,
@@ -141,72 +162,99 @@ impl Porkbun {
     }
 
     /// Porkbun 接口使用的主机记录：根域名为空串，统一小写。
-    fn sub_for(rec: &Record) -> String {
-        let sub = rec.sub.trim().to_ascii_lowercase();
-        if sub == "@" { String::new() } else { sub }
-    }
-
-    /// retrieveByNameType / editByNameType 等接口的路径后缀：/{zone}/{type}[/{sub}]。
-    fn name_type_path(rec: &Record) -> String {
-        let mut path = format!("/{}/{}", rec.zone, rec.typ.as_str());
-        let sub = Self::sub_for(rec);
-        if !sub.is_empty() {
-            path = format!("{}/{}", path, simple::path_escape(&sub));
-        }
-        path
-    }
-
-    /// 查询同名同类型的记录；retrieveByNameType 返回空时再列出整个域名的
-    /// 记录按名称核对一次（issue #99）。
-    async fn find(&self, rec: &Record) -> Result<Vec<PorkbunRecord>, ProviderError> {
-        let path = format!("/dns/retrieveByNameType{}", Self::name_type_path(rec));
-        let cur = self.post(&path, &[]).await?;
-        if !cur.records.is_empty() {
-            return Ok(cur.records);
-        }
-        let all = self
-            .post(&format!("/dns/retrieve/{}", rec.zone), &[])
-            .await?;
-        let sub = Self::sub_for(rec);
-        let fqdn = if sub.is_empty() {
-            rec.zone.to_ascii_lowercase()
+    fn sub_for(sub: &str) -> String {
+        let sub = record::owner_rr(sub.trim());
+        if sub == "@" {
+            String::new()
         } else {
-            format!("{sub}.{}", rec.zone).to_ascii_lowercase()
+            sub.to_ascii_lowercase()
+        }
+    }
+
+    async fn inventory(&self, path: &str) -> Result<Vec<PorkbunRecord>, ProviderError> {
+        let records = self.post(path, &[]).await?.records.ok_or_else(|| {
+            ProviderError::parse(META.name, "Porkbun DNS listing omitted records")
+        })?;
+        let mut ids = HashSet::with_capacity(records.len());
+        if records.iter().any(|row| !ids.insert(row.id)) {
+            return Err(ProviderError::parse(
+                META.name,
+                "Porkbun DNS listing contains duplicate record IDs",
+            ));
+        }
+        Ok(records)
+    }
+
+    /// 先按名称查询，再用完整清单核对服务商遗漏的记录（issue #99）。
+    async fn find(
+        &self,
+        zone: &str,
+        typ: RecordType,
+        sub: &str,
+    ) -> Result<Vec<PorkbunRecord>, ProviderError> {
+        let zone_path = simple::path_escape(zone);
+        let mut path = format!("/dns/retrieveByNameType/{zone_path}/{}", typ.as_str());
+        if !sub.is_empty() {
+            path = format!("{path}/{}", simple::path_escape(sub));
+        }
+        let fqdn = record::owner_fqdn(zone.trim_end_matches('.'), sub);
+        let matches = |row: &PorkbunRecord| {
+            row.typ.eq_ignore_ascii_case(typ.as_str())
+                && row.name.trim_end_matches('.').eq_ignore_ascii_case(&fqdn)
         };
-        Ok(all
-            .records
+        let records = self.inventory(&path).await?;
+        if !records.iter().all(matches) {
+            return Err(ProviderError::parse(
+                META.name,
+                "Porkbun DNS lookup returned a different owner or record type",
+            ));
+        }
+        if !records.is_empty() {
+            return Ok(records);
+        }
+        Ok(self
+            .inventory(&format!("/dns/retrieve/{zone_path}"))
+            .await?
             .into_iter()
-            .filter(|r| {
-                r.typ.eq_ignore_ascii_case(rec.typ.as_str())
-                    && r.name.trim_end_matches('.').eq_ignore_ascii_case(&fqdn)
-            })
+            .filter(matches)
             .collect())
     }
 
     pub async fn upsert(&self, rec: &Record) -> Result<UpsertAction, ProviderError> {
-        let recs = self.find(rec).await?;
+        let sub = Self::sub_for(&rec.sub);
+        let recs = self.find(&rec.zone, rec.typ, &sub).await?;
         let ttl = rec.ttl.max(MIN_TTL);
-        if let Some(cur) = recs.first() {
-            // IPv6 可能以不同写法返回，按地址比较。
-            if crate::delete::same_value(rec.typ, &cur.content, &rec.value)
-                && (rec.ttl == 0 || cur.ttl == ttl.to_string())
-            {
+        let zone_path = simple::path_escape(&rec.zone);
+        if !recs.is_empty() {
+            let value_matches = |row: &PorkbunRecord| same_value(rec.typ, &row.content, &rec.value);
+            if recs.iter().any(|row| {
+                value_matches(row) && (rec.ttl == 0 || row.ttl.parse::<u32>().ok() == Some(ttl))
+            }) {
                 return Ok(UpsertAction::Unchanged);
             }
-            self.post(
-                &format!("/dns/editByNameType{}", Self::name_type_path(rec)),
-                &[
-                    ("content", json!(rec.value)),
-                    ("ttl", json!(ttl.to_string())),
-                ],
-            )
-            .await?;
+            let target = if let [only] = recs.as_slice() {
+                only
+            } else {
+                let mut matching = recs.iter().filter(|row| value_matches(row));
+                let (Some(target), None) = (matching.next(), matching.next()) else {
+                    return Err(ProviderError::invalid_input(
+                        META.name,
+                        "Porkbun DNS upsert has no unique record to update",
+                    ));
+                };
+                target
+            };
+            let mut changes = vec![("ttl", json!(ttl))];
+            if !value_matches(target) {
+                changes.push(("content", json!(rec.value)));
+            }
+            self.post(&format!("/dns/edit/{zone_path}/{}", target.id), &changes)
+                .await?;
             return Ok(UpsertAction::Updated);
         }
-        let sub = Self::sub_for(rec);
         let created = self
             .post(
-                &format!("/dns/create/{}", rec.zone),
+                &format!("/dns/create/{zone_path}"),
                 &[
                     ("name", json!(sub)),
                     ("type", json!(rec.typ.as_str())),
@@ -227,9 +275,9 @@ impl Porkbun {
 
     pub async fn add_txt(&self, zone: &str, sub: &str, value: &str) -> Result<(), ProviderError> {
         self.post(
-            &format!("/dns/create/{zone}"),
+            &format!("/dns/create/{}", simple::path_escape(zone)),
             &[
-                ("name", json!(sub)),
+                ("name", json!(Self::sub_for(sub))),
                 ("type", json!("TXT")),
                 ("content", json!(value)),
                 ("ttl", json!(txt::TXT_TTL.to_string())),
@@ -245,28 +293,33 @@ impl Porkbun {
         sub: &str,
         value: &str,
     ) -> Result<(), ProviderError> {
-        let path = format!(
-            "/dns/retrieveByNameType/{zone}/TXT/{}",
-            simple::path_escape(sub)
-        );
-        let cur = self.post(&path, &[]).await?;
-        for r in &cur.records {
-            // 服务商返回的 TXT 值可能带引号。
-            if txt::unquote(&r.content) == value {
-                self.post(&format!("/dns/delete/{zone}/{}", r.id), &[])
-                    .await?;
-                return Ok(());
-            }
+        let records = self
+            .find(zone, RecordType::TXT, &Self::sub_for(sub))
+            .await?;
+        // 服务商返回的 TXT 值可能带引号。
+        let mut matching = records
+            .iter()
+            .filter(|row| txt::unquote(&row.content) == value);
+        let Some(target) = matching.next() else {
+            return Ok(());
+        };
+        if matching.next().is_some() {
+            return Err(ProviderError::invalid_input(
+                META.name,
+                "Porkbun TXT cleanup has no unique record to delete",
+            ));
         }
-        Ok(())
+        self.remove_id(zone, target.id).await
     }
 
     pub async fn find_records(&self, rec: &Record) -> Result<Vec<RemoteRecord>, ProviderError> {
-        let recs = self.find(rec).await?;
+        let recs = self
+            .find(&rec.zone, rec.typ, &Self::sub_for(&rec.sub))
+            .await?;
         Ok(recs
             .into_iter()
             .map(|r| RemoteRecord {
-                id: r.id,
+                id: r.id.to_string(),
                 scope: rec.zone.clone(),
                 values: vec![r.content],
                 ttl: r.ttl.parse().unwrap_or(0),
@@ -279,9 +332,21 @@ impl Porkbun {
         rec: &Record,
         remote: &RemoteRecord,
     ) -> Result<(), ProviderError> {
-        self.post(&format!("/dns/delete/{}/{}", rec.zone, remote.id), &[])
-            .await?;
-        Ok(())
+        let id = parse_record_id(&remote.id)
+            .filter(|_| remote.scope == rec.zone)
+            .ok_or_else(|| {
+                ProviderError::invalid_input(META.name, "invalid Porkbun deletion target")
+            })?;
+        self.remove_id(&rec.zone, id).await
+    }
+
+    async fn remove_id(&self, zone: &str, id: u64) -> Result<(), ProviderError> {
+        self.post(
+            &format!("/dns/delete/{}/{id}", simple::path_escape(zone)),
+            &[],
+        )
+        .await
+        .map(drop)
     }
 }
 

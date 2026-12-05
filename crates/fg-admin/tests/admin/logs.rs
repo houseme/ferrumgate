@@ -17,6 +17,84 @@ fn log_principal(headers: &HeaderMap) -> Option<Principal> {
 }
 
 #[tokio::test]
+async fn log_source_window_summarizes_one_retained_snapshot_without_records() -> Result<()> {
+    const PATH: &str = "/api/logs/window";
+    const VIEWER: [(&str, &str); 1] = [("x-test-id", "viewer")];
+    let directory = tempfile::tempdir()?;
+    let row = |seq, source, time| {
+        json!({"seq":seq,"time":time,"source":source,"level":"info",
+            "message":"fixture body","fields":{"token":"fixture-token"}})
+        .to_string()
+            + "\n"
+    };
+    fs::write(
+        directory.path().join("gately.log.1"),
+        row(1, "fg_core::auth", "2026-12-02T05:00:00+01:00")
+            + &row(2, "other", "2026-12-01T00:00:00Z"),
+    )?;
+    fs::write(
+        directory.path().join("gately.log"),
+        row(3, "fg_core::auth", "2026-12-02T01:00:00.000000001Z")
+            + &row(4, "fg_core::auth", "2026-12-02T03:00:00Z")
+            + &row(5, "other", "2026-12-03T00:00:00Z"),
+    )?;
+    let logs = Logs::start(
+        Options {
+            directory: Some(directory.path().to_owned()),
+            lines: 1,
+            ..Options::default()
+        },
+        std::io::sink(),
+    )?;
+    let server = Server::start(
+        ApiRouter::new(log_principal)
+            .with_logs(logs.handle())
+            .finish()
+            .router,
+    )
+    .await?;
+    let query = format!("{PATH}?source=fg_core%3A%3Aauth");
+    for (identity, expected) in [
+        (&[][..], StatusCode::UNAUTHORIZED),
+        (&READ[..], StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            server.call("GET", &query, identity, Body::empty()).await?.0,
+            expected
+        );
+    }
+    let (status, headers, window) = server.call("GET", &query, &VIEWER, Body::empty()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(
+        window,
+        json!({"earliest":"2026-12-02T01:00:00.000000001Z","latest":"2026-12-02T04:00:00Z"})
+    );
+    let (status, _, window) = server
+        .call(
+            "GET",
+            &format!("{PATH}?source=FG_CORE%3A%3AAUTH"),
+            &ROOT,
+            Body::empty(),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(window, json!({"earliest":null,"latest":null}));
+    for query in [
+        PATH.to_owned(),
+        format!("{PATH}?source=bad%2Fsource"),
+        format!("{PATH}?source={}", "x".repeat(257)),
+    ] {
+        assert_eq!(
+            server.call("GET", &query, &ROOT, Body::empty()).await?.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    logs.shutdown(Duration::from_secs(3))?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn exact_log_level_selects_the_retained_source_before_the_limit() -> Result<()> {
     const PATH: &str = "/api/logs";
     const HAS_MORE: &str = "x-ferrumgate-logs-has-more";

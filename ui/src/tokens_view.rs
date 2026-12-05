@@ -31,6 +31,7 @@ struct TokenRow {
     expires_at: Option<String>,
     last_used_at: Option<String>,
     rotation_revision: Option<String>,
+    update_revision: Option<String>,
 }
 
 impl TokenRow {
@@ -102,9 +103,17 @@ impl TokenList {
 
     fn revocation(&self, id: &str) -> Option<revoke::Target> {
         let row = self.unique_token(id)?;
+        let revision = match (row.legacy, row.update_revision.as_deref()) {
+            (Some(true), None) => None,
+            (Some(false), Some(revision)) if issuance::lower_hex(revision, 64) => {
+                Some(revision.to_owned())
+            }
+            _ => return None,
+        };
         Some(revoke::Target {
             id: id.to_owned(),
             name: row.name.as_ref()?.clone(),
+            revision,
         })
     }
 }
@@ -349,9 +358,9 @@ pub fn TokensView() -> impl IntoView {
             result
                 .as_ref()
                 .and_then(|list| list.as_ref().ok())
-                .and_then(|list| list.unique_token(&target.id))
-                .and_then(|row| row.name.as_deref())
-                == Some(target.name.as_str())
+                .and_then(|list| list.revocation(&target.id))
+                .as_ref()
+                == Some(&target)
         });
         if !same_target {
             issue_state.set(issuance::State::Failed(
@@ -688,7 +697,7 @@ fn token_table(
             let revoke = row
                 .id
                 .as_ref()
-                .filter(|id| row.name.is_some() && tokens.unique_token(id).is_some())
+                .filter(|id| tokens.revocation(id).is_some())
                 .map(|id| {
                     let id = id.clone();
                     let label = format!("撤销令牌 · {name}");
@@ -894,11 +903,15 @@ mod tests {
     }
 
     #[test]
-    fn revocation_uses_only_a_unique_valid_token_id_and_visible_name() {
+    fn revocation_checks_identity_and_requires_a_generated_token_revision() {
+        let revision = "a".repeat(64);
         let mut rows: Vec<TokenRow> = serde_json::from_value(serde_json::json!([
-            {"id":"aaaaaaaabbbb","name":"临时监控","scopes":["status:read"],"disabled":false,"expired":false},
+            {"id":"aaaaaaaabbbb","name":"临时监控","scopes":["status:read"],"disabled":false,"expired":false,"legacy":false,"updateRevision":revision},
             {"id":"aaaaaaaa%2Fb","name":"无效标识","scopes":["status:read"],"disabled":false,"expired":false},
             {"id":"aaaaaaaaaaaa","name":" ","scopes":["status:read"],"disabled":false,"expired":false},
+            {"id":"bbbbbbbbbbbb","name":"旧式令牌","scopes":["status:read"],"disabled":false,"expired":false,"legacy":true},
+            {"id":"cccccccccccc","name":"缺少修订","scopes":["status:read"],"disabled":false,"expired":false,"legacy":false},
+            {"id":"dddddddddddd","name":"无效修订","scopes":["status:read"],"disabled":false,"expired":false,"legacy":false,"updateRevision":"*"},
             {"id":"aaaaaaaabbbb","name":"重复项","scopes":["status:read"],"disabled":true,"expired":true}
         ])).unwrap();
         let duplicate = rows.pop().unwrap();
@@ -906,8 +919,12 @@ mod tests {
         let target = list.revocation("aaaaaaaabbbb").unwrap();
         assert_eq!(target.id, "aaaaaaaabbbb");
         assert_eq!(target.name, "临时监控");
+        assert_eq!(target.revision.as_deref(), Some(revision.as_str()));
         assert!(list.revocation("aaaaaaaa%2Fb").is_none());
         assert!(list.revocation("aaaaaaaaaaaa").is_none());
+        assert_eq!(list.revocation("bbbbbbbbbbbb").unwrap().revision, None);
+        assert!(list.revocation("cccccccccccc").is_none());
+        assert!(list.revocation("dddddddddddd").is_none());
         list.rows.push(duplicate);
         assert!(list.revocation("aaaaaaaabbbb").is_none());
     }

@@ -218,6 +218,12 @@ async fn token_management_routes_preserve_scope_and_secret_boundaries() -> Resul
         time::OffsetDateTime::now_utc(),
         Some("192.0.2.4".parse()?),
     )?;
+    let (_, _, before_rotation) = server.call("GET", path, &auth, Body::empty()).await?;
+    let alpha_before_rotation = before_rotation
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == alpha_id))
+        .and_then(|row| row["updateRevision"].as_str())
+        .context("observed token revision before rotation")?;
     let regenerate = format!("{path}/{alpha_id}/regenerate");
     let (status, headers, rotated) = server
         .call("POST", &regenerate, &auth, Body::empty())
@@ -345,6 +351,60 @@ async fn token_management_routes_preserve_scope_and_secret_boundaries() -> Resul
         tokens
             .authenticate(new_secret, time::OffsetDateTime::now_utc(), None)
             .is_ok()
+    );
+
+    let alpha_path = format!("{path}/{alpha_id}");
+    let stale_alpha = format!("\"{alpha_before_rotation}\"");
+    let condition = ("if-match", stale_alpha.as_str());
+    for (headers, expected) in [
+        (&[condition][..], StatusCode::UNAUTHORIZED),
+        (&[viewer_auth[0], condition][..], StatusCode::FORBIDDEN),
+        (&[token_auth[0], condition][..], StatusCode::FORBIDDEN),
+        (
+            &[auth[0], condition, condition][..],
+            StatusCode::BAD_REQUEST,
+        ),
+        (&[auth[0], ("if-match", "*")][..], StatusCode::BAD_REQUEST),
+        (&[auth[0], condition][..], StatusCode::PRECONDITION_FAILED),
+    ] {
+        assert_eq!(
+            server
+                .call("DELETE", &alpha_path, headers, Body::empty())
+                .await?
+                .0,
+            expected
+        );
+    }
+    assert!(
+        tokens
+            .authenticate(fresh, time::OffsetDateTime::now_utc(), None)
+            .is_ok()
+    );
+    let (_, _, now) = server.call("GET", path, &auth, Body::empty()).await?;
+    let alpha_revision = now
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == alpha_id))
+        .and_then(|row| row["updateRevision"].as_str())
+        .context("observed token revision after rotation")?;
+    let fresh_alpha = format!("\"{alpha_revision}\"");
+    let authorized = [auth[0], ("if-match", fresh_alpha.as_str())];
+    assert_eq!(
+        server
+            .call("DELETE", &alpha_path, &authorized, Body::empty())
+            .await?
+            .0,
+        StatusCode::OK
+    );
+    assert!(matches!(
+        tokens.authenticate(fresh, time::OffsetDateTime::now_utc(), None),
+        Err(TokenError::Invalid)
+    ));
+    assert_eq!(
+        server
+            .call("DELETE", &alpha_path, &authorized, Body::empty())
+            .await?
+            .0,
+        StatusCode::PRECONDITION_FAILED
     );
     Ok(())
 }

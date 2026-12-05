@@ -22,7 +22,7 @@ const LAYOUT_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Args)]
 #[cfg_attr(
     any(target_os = "linux", target_os = "macos"),
-    command(group(clap::ArgGroup::new("upgrade_mode").args(["prepare_upgrade", "verify_upgrade"])))
+    command(group(clap::ArgGroup::new("upgrade_mode").args(["prepare_upgrade", "verify_upgrade", "activate_upgrade"])))
 )]
 pub(super) struct VerifyReleaseArgs {
     /// The local release artifact to verify.
@@ -64,7 +64,7 @@ pub(super) struct VerifyReleaseArgs {
         value_name = "DIR"
     )]
     prepare_upgrade: Option<PathBuf>,
-    /// Recheck an offline upgrade bundle against the signed artifact and current executable.
+    /// Recheck the candidate, rollback, and receipt against the signed artifact and current executable.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[arg(
         long,
@@ -73,6 +73,15 @@ pub(super) struct VerifyReleaseArgs {
         value_name = "DIR"
     )]
     verify_upgrade: Option<PathBuf>,
+    /// Recheck the handoff and publish DIR/fgate for offline activation without overwriting.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[arg(
+        long,
+        requires_all = ["expect_target", "inspect_layout", "current_binary", "expected_current_sha256"],
+        conflicts_with_all = ["directory", "prepare_binary"],
+        value_name = "DIR"
+    )]
+    activate_upgrade: Option<PathBuf>,
     /// Current local executable to use as the reference for the rollback copy.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[arg(long, requires = "upgrade_mode", value_name = "PATH")]
@@ -177,6 +186,7 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
         let mut verified_executable = args
             .verify_upgrade
             .as_ref()
+            .or(args.activate_upgrade.as_ref())
             .map(|_| tempfile::tempfile())
             .transpose()
             .context("create a private executable snapshot")?;
@@ -200,6 +210,7 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
             .prepare_upgrade
             .as_ref()
             .or(args.verify_upgrade.as_ref())
+            .or(args.activate_upgrade.as_ref())
         {
             let size = layout
                 .as_ref()
@@ -228,10 +239,17 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
                 )
             } else {
                 let mut extracted = verified_executable.context("missing executable snapshot")?;
-                (
-                    "Verified",
-                    upgrade::verify(directory, &mut extracted, size, &source)?,
-                )
+                if args.activate_upgrade.is_some() {
+                    (
+                        "Activated offline",
+                        upgrade::activate(directory, &mut extracted, size, &source)?,
+                    )
+                } else {
+                    (
+                        "Verified",
+                        upgrade::verify(directory, &mut extracted, size, &source)?,
+                    )
+                }
             };
             if args.json {
                 println!("{receipt}");

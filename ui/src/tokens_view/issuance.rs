@@ -156,6 +156,7 @@ struct IssuedToken {
     expired: bool,
     legacy: bool,
     rotation_revision: Option<String>,
+    update_revision: Option<String>,
 }
 
 impl Issued {
@@ -218,6 +219,7 @@ impl Issued {
             expires_at: self.token.expires_at,
             last_used_at: None,
             rotation_revision: self.token.rotation_revision,
+            update_revision: self.token.update_revision,
         };
         (
             row,
@@ -231,7 +233,7 @@ impl Issued {
     }
 }
 
-fn lower_hex(value: &str, length: usize) -> bool {
+pub(super) fn lower_hex(value: &str, length: usize) -> bool {
     value.len() == length
         && value
             .bytes()

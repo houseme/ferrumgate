@@ -88,9 +88,20 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
             "put",
             "webservice:write",
         ),
+        (
+            "/api/webservice/listeners/{listener}/sites/{site}/upstream-balancing",
+            "get",
+            "webservice:read",
+        ),
+        (
+            "/api/webservice/listeners/{listener}/sites/{site}/upstream-balancing",
+            "put",
+            "webservice:write",
+        ),
         ("/api/status", "get", "status:read"),
         ("/api/system/info", "get", "status:read"),
         ("/api/logs", "get", "logs:read"),
+        ("/api/logs/window", "get", "logs:read"),
     ] {
         assert_eq!(spec["paths"][path][method]["x-required-scope"], scope);
         assert!(markdown.contains(path));
@@ -152,6 +163,19 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         })
         .context("missing audit module filter parameter")?;
     assert_eq!(module["required"], false);
+    let token_delete = &spec["paths"]["/api/tokens/{id}"]["delete"];
+    assert_eq!(token_delete["x-token-allowed"], false);
+    let revocation = token_delete["parameters"]
+        .as_array()
+        .and_then(|parameters| {
+            parameters
+                .iter()
+                .find(|parameter| parameter["name"] == "If-Match")
+        })
+        .context("missing token revocation revision header")?;
+    assert_eq!(revocation["in"], "header");
+    assert_eq!(revocation["required"], false);
+    assert!(token_delete["responses"]["412"].is_object());
     let forwarding = &spec["paths"]["/api/portforward/settings"]["get"];
     assert_eq!(forwarding["x-required-scope"], "portforward:read");
     assert_eq!(
@@ -199,6 +223,9 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         &response_headers["requestBody"]["content"]["application/json"]["schema"]["properties"];
     assert_eq!(policy["seconds"]["maximum"], 86_400);
     assert!(response_headers["responses"]["409"].is_object());
+    let balancing = &spec["paths"]["/api/webservice/listeners/{listener}/sites/{site}/upstream-balancing"]
+        ["put"];
+    assert_eq!(balancing["x-upload-max-bytes"], 4096);
     assert_eq!(
         spec["paths"]["/api/ssl/certs/{key}/rotation"]["put"]["x-upload-max-bytes"],
         4 * 1024 * 1024
@@ -412,6 +439,11 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
             "docker:read",
         ),
         (
+            "/api/docker/compose/projects/{name}/topology",
+            "get",
+            "docker:read",
+        ),
+        (
             "/api/ddns/tasks/{key}/credentials/conditional",
             "get",
             "ddns:read",
@@ -537,6 +569,12 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         &spec["paths"]["/api/docker/compose/projects/{name}/networks"]["get"]["responses"];
     assert_eq!(
         networks["200"]["content"]["application/json"]["schema"]["properties"]["networks"]["maxItems"],
+        128
+    );
+    let topology =
+        &spec["paths"]["/api/docker/compose/projects/{name}/topology"]["get"]["responses"];
+    assert_eq!(
+        topology["200"]["content"]["application/json"]["schema"]["properties"]["networks"]["maxItems"],
         128
     );
     let activation = &spec["paths"]["/api/ddns/tasks/{key}/enable-conditional"]["put"];
@@ -1264,6 +1302,7 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             ("backup", "/api/backup/status", "get", "backup:read"),
             ("backup", "/api/backup/settings", "put", "backup:write"),
             ("backup", "/api/backup/run", "post", "backup:write"),
+            ("backup", "/api/backup/run-async", "post", "backup:write"),
             ("notify", "/api/notify/channels", "get", "notify:read"),
             ("notify", "/api/notify/pending", "delete", "notify:write"),
             (
@@ -1302,6 +1341,12 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
         }
 
         let download = &spec["paths"]["/api/system/backup"]["get"];
+        if modules.contains(&"backup") {
+            let admission = &spec["paths"]["/api/backup/run-async"]["post"];
+            assert!(admission["requestBody"].is_null());
+            assert!(admission["responses"]["202"].is_object());
+            assert!(admission["responses"]["409"].is_object());
+        }
         let preflight = &spec["paths"]["/api/system/restore/preflight"]["post"];
         let upload_recheck = &spec["paths"]["/api/system/restore/preflight/recheck"]["post"];
         let recheck = &spec["paths"]["/api/backup/local/{name}/preflight/recheck"]["post"];
@@ -1531,6 +1576,18 @@ fn api_docs_exports_selected_file_service_routes() -> Result<()> {
             ("ftp", "/api/ftp/users/{name}/access", "get", "ftp:read"),
             ("ftp", "/api/ftp/users/{name}/access", "put", "ftp:write"),
             ("smb", "/api/smb/status", "get", "smb:read"),
+            (
+                "smb",
+                "/api/smb/users/{name}/shares/{share}/access",
+                "get",
+                "smb:read",
+            ),
+            (
+                "smb",
+                "/api/smb/users/{name}/shares/{share}/access",
+                "put",
+                "smb:write",
+            ),
             ("smb", "/api/smb/restart", "post", "smb:write"),
             ("smb", "/api/smb/settings/encryption", "get", "smb:read"),
             ("smb", "/api/smb/settings/encryption", "put", "smb:write"),
@@ -1569,6 +1626,9 @@ fn api_docs_exports_selected_file_service_routes() -> Result<()> {
             }
         }
         if selected.contains(&"smb") {
+            let access = &spec["paths"]["/api/smb/users/{name}/shares/{share}/access"]["put"];
+            assert_eq!(access["x-upload-max-bytes"], 1024);
+            assert!(access["responses"]["412"].is_object());
             let restart = &spec["paths"]["/api/smb/restart"]["post"];
             assert_eq!(restart["x-upload-max-bytes"], 1024);
             let schema = &restart["requestBody"]["content"]["application/json"]["schema"];

@@ -161,20 +161,78 @@ pub(super) fn verify(
     candidate_bytes: u64,
     source: &UpgradeSource<'_>,
 ) -> Result<String> {
-    let candidate_sha256 = bounded_sha256(extracted, candidate_bytes)?;
     // This snapshot was created by the verifier, so its owner is the expected
     // owner of the private handoff created under the same filesystem identity.
     let owner = extracted.metadata()?.uid();
+    let (path, directory) = open_bundle(path)?;
+    let candidate = Executable {
+        filename: CANDIDATE,
+        bytes: candidate_bytes,
+        sha256: bounded_sha256(extracted, candidate_bytes)?,
+    };
+    verify_bundle(&path, &directory, owner, &candidate, source)
+}
+
+pub(super) fn activate(
+    path: &Path,
+    extracted: &mut File,
+    candidate_bytes: u64,
+    source: &UpgradeSource<'_>,
+) -> Result<String> {
+    let owner = extracted.metadata()?.uid();
+    let (path, directory) = open_bundle(path)?;
+    let opened = fstat(&directory)?;
+    check_bundle_owner(&opened, owner)?;
+
+    let candidate = Executable {
+        filename: CANDIDATE,
+        bytes: candidate_bytes,
+        sha256: bounded_sha256(extracted, candidate_bytes)?,
+    };
+    let mut active = BinaryCandidate::new(&path.join("fgate"))?;
+    let parent = fstat(&active.parent)?;
+    ensure!(
+        (opened.st_dev, opened.st_ino) == (parent.st_dev, parent.st_ino),
+        "upgrade bundle moved before activation"
+    );
+    extracted.rewind()?;
+    ensure!(
+        io::copy(&mut extracted.take(candidate_bytes + 1), &mut active.file)? == candidate_bytes
+            && bounded_sha256(&mut active.file, candidate_bytes)? == candidate.sha256,
+        "staged active executable differs from the signed candidate"
+    );
+    let receipt = verify_bundle(&path, &directory, owner, &candidate, source)?;
+    active.publish(candidate_bytes)?;
+    Ok(receipt)
+}
+
+fn open_bundle(path: &Path) -> Result<(PathBuf, File)> {
     // Normalize trailing separators and `.` before applying the no-follow check.
     let path: PathBuf = path.components().collect();
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let directory = fs::open(&path, flags | OFlags::DIRECTORY, Mode::empty())
-        .context("open the upgrade bundle directory")?;
-    let initial = fstat(&directory)?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::DIRECTORY;
+    let directory =
+        fs::open(&path, flags, Mode::empty()).context("open the upgrade bundle directory")?;
+    Ok((path, File::from(directory)))
+}
+
+fn check_bundle_owner(stat: &fs::Stat, owner: u32) -> Result<()> {
     ensure!(
-        initial.st_uid == owner && initial.st_mode & 0o7777 == 0o700,
+        stat.st_uid == owner && stat.st_mode & 0o7777 == 0o700,
         "upgrade bundle must be a private directory owned by the verifier"
     );
+    Ok(())
+}
+
+fn verify_bundle(
+    path: &Path,
+    directory: &File,
+    owner: u32,
+    candidate: &Executable,
+    source: &UpgradeSource<'_>,
+) -> Result<String> {
+    let initial = fstat(directory)?;
+    check_bundle_owner(&initial, owner)?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
 
     read_regular(source.current, |current, metadata| {
         let bytes = current_executable_size(metadata)?;
@@ -182,16 +240,11 @@ pub(super) fn verify(
             bounded_sha256(current, bytes)? == source.expected_current_sha256,
             "current executable SHA-256 mismatch"
         );
-        let candidate = Executable {
-            filename: CANDIDATE,
-            bytes: candidate_bytes,
-            sha256: candidate_sha256,
-        };
-        let receipt = source.receipt(&candidate, bytes)?;
+        let receipt = source.receipt(candidate, bytes)?;
         let receipt_file = format!("{receipt}\n");
         let receipt_sha256 = sha256_reader(receipt_file.as_bytes())?;
         let expected = [
-            (CANDIDATE, candidate_bytes, candidate.sha256.as_str(), 0o700),
+            (CANDIDATE, candidate.bytes, candidate.sha256.as_str(), 0o700),
             (ROLLBACK, bytes, source.expected_current_sha256, 0o700),
             (
                 RECEIPT,
@@ -202,7 +255,7 @@ pub(super) fn verify(
         ];
 
         let entry = |name| {
-            statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)
+            statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
                 .with_context(|| format!("inspect upgrade bundle entry {name}"))
         };
         let mut verified = Vec::with_capacity(expected.len());
@@ -220,7 +273,7 @@ pub(super) fn verify(
                 "upgrade bundle entry {name} length mismatch"
             );
             let mut file = File::from(openat(
-                &directory,
+                directory,
                 name,
                 flags | OFlags::NONBLOCK | OFlags::NOCTTY,
                 Mode::empty(),
@@ -246,7 +299,7 @@ pub(super) fn verify(
             );
         }
         ensure!(
-            same_stat_revision(&initial, &fs::lstat(&path)?),
+            same_stat_revision(&initial, &fs::lstat(path)?),
             "upgrade bundle changed during verification"
         );
         Ok(receipt)

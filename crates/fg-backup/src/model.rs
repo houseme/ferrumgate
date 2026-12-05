@@ -308,6 +308,9 @@ impl BackupTrigger {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupRunResult {
+    /// Identifies the execution independently of its timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub ok: bool,
     pub trigger: BackupTrigger,
     pub started_at: String,
@@ -317,12 +320,23 @@ pub struct BackupRunResult {
     pub error: Option<String>,
 }
 
+/// Observation of the single backup occupying the runtime's execution slot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveBackupRun {
+    pub run_id: String,
+    pub trigger: BackupTrigger,
+    pub started_at: String,
+}
+
 /// Live status snapshot returned by `GET /api/backup/status`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupStatus {
     pub enabled: bool,
     pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run: Option<ActiveBackupRun>,
     pub target: BackupTarget,
     pub schedule: String,
     /// The armed scheduler deadline in UTC. Standalone managers can forecast it before starting.

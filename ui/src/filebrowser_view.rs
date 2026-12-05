@@ -1,5 +1,6 @@
 use leptos::prelude::*;
-use serde::{Deserialize, Deserializer, de::IgnoredAny};
+use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
+use std::num::NonZeroU32;
 
 use crate::{
     api::{self, Error},
@@ -25,6 +26,7 @@ struct Instance {
     enable: bool,
     running: bool,
     pid: Option<u32>,
+    since: Option<String>,
     #[serde(rename = "programPinConfigured")]
     program_pin_configured: Option<bool>,
     #[serde(rename = "runningProgramVerified")]
@@ -81,6 +83,70 @@ struct SelectedInstance {
     key: String,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct RestartRequest {
+    key: String,
+    observation: RestartObservation,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RestartObservation {
+    expected_pid: NonZeroU32,
+    expected_since: String,
+}
+
+#[derive(Deserialize)]
+struct RestartReceipt {
+    ok: bool,
+}
+
+struct InstancesRead {
+    snapshot: Result<InstanceList, Error>,
+    restart_notice: Option<&'static str>,
+}
+
+async fn read_instances(restart: Option<RestartRequest>) -> InstancesRead {
+    let outcome = if let Some(request) = &restart {
+        let path = format!("{INSTANCES_PATH}/{}/restart", request.key);
+        Some(api::post::<RestartReceipt>(&path, &request.observation).await)
+    } else {
+        None
+    };
+    let snapshot = api::get::<InstanceList>(INSTANCES_PATH).await;
+    let restart_notice = restart
+        .zip(outcome)
+        .map(|(request, outcome)| restart_notice(&request, outcome, snapshot.as_ref().ok()));
+    InstancesRead {
+        snapshot,
+        restart_notice,
+    }
+}
+
+fn restart_notice(
+    request: &RestartRequest,
+    outcome: Result<RestartReceipt, Error>,
+    readback: Option<&InstanceList>,
+) -> &'static str {
+    match outcome {
+        Ok(receipt) if receipt.ok => {
+            let replacement = readback
+                .and_then(|list| list.instances.iter().find(|row| row.key == request.key))
+                .and_then(Instance::restart_request);
+            if replacement.is_some_and(|current| current.observation != request.observation) {
+                "重启已完成，已读取到新的已校验进程。"
+            } else {
+                "重启已完成，请刷新核对当前进程。"
+            }
+        }
+        Err(Error::Http(401 | 403)) => "当前会话无权重启实例。",
+        Err(Error::Http(404 | 405)) => "实例当前未提供重启操作。",
+        Err(Error::Http(409)) => "实例观测已过期或运行程序未校验，请核对当前状态。",
+        Err(Error::Http(503)) => "实例操作繁忙，请核对当前状态。",
+        _ => "无法确认重启结果，请核对当前状态。",
+    }
+}
+
 fn valid_instance_key(key: &str) -> bool {
     !key.is_empty()
         && key.len() <= 64
@@ -111,6 +177,29 @@ fn failure_present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D
 }
 
 impl Instance {
+    fn restart_request(&self) -> Option<RestartRequest> {
+        if !valid_instance_key(&self.key)
+            || !self.running
+            || self.failed
+            || self.program_pin_configured != Some(true)
+            || self.running_program_verified != Some(true)
+        {
+            return None;
+        }
+        let expected_pid = NonZeroU32::new(self.pid?)?;
+        let expected_since = api::utc_timestamp(self.since.as_deref()?)?;
+        if expected_since < "1970" {
+            return None;
+        }
+        Some(RestartRequest {
+            key: self.key.clone(),
+            observation: RestartObservation {
+                expected_pid,
+                expected_since: expected_since.to_owned(),
+            },
+        })
+    }
+
     fn display_name(&self) -> String {
         let name: String = self
             .name
@@ -195,12 +284,13 @@ fn notice(error: &Error) -> &'static str {
 #[component]
 pub fn FileBrowserView(administrator: bool) -> impl IntoView {
     let instances =
-        Action::new_local(|_: &()| async { api::get::<InstanceList>(INSTANCES_PATH).await });
+        Action::new_local(|restart: &Option<RestartRequest>| read_instances(restart.clone()));
     let page = RwSignal::new(1_usize);
     let selected = RwSignal::new(None::<SelectedInstance>);
+    let review = RwSignal::new(None::<RestartRequest>);
     let editor = PolicyEditor::new();
     let busy = Memo::new(move |_| instances.pending().get() || editor.busy());
-    instances.dispatch(());
+    instances.dispatch(None);
 
     view! {
         <section class="overview configuration-view" aria-labelledby="filebrowser-heading">
@@ -211,17 +301,25 @@ pub fn FileBrowserView(administrator: bool) -> impl IntoView {
                         if !busy.get_untracked() {
                             editor.reset();
                             selected.set(None);
-                            instances.dispatch(());
+                            review.set(None);
+                            instances.dispatch(None);
                         }
                     }>"刷新实例"</button>
             </div>
+            {move || {
+                if instances.pending().get() {
+                    return None;
+                }
+                instances.value().with(|value| value.as_ref().and_then(|read| read.restart_notice))
+                    .map(|text| view! { <p class="configuration-message" role="status">{text}</p> })
+            }}
             <section class="module-panel configuration-panel" aria-label="实例列表"
                 aria-busy=move || if instances.pending().get() { "true" } else { "false" }>
                 {move || {
                     if instances.pending().get() {
                         return view! { <p class="list-empty" role="status">"正在读取实例…"</p> }.into_any();
                     }
-                    instances.value().with(|value| match value.as_ref() {
+                    instances.value().with(|value| match value.as_ref().map(|read| &read.snapshot) {
                         None => view! { <p class="list-empty" role="status">"正在读取实例…"</p> }.into_any(),
                         Some(Err(error)) => view! {
                             <p class="list-empty" role="status">{notice(error)}</p>
@@ -229,7 +327,7 @@ pub fn FileBrowserView(administrator: bool) -> impl IntoView {
                         Some(Ok(list)) if list.instances.is_empty() => view! {
                             <p class="list-empty" role="status">"暂无 File Browser 实例。"</p>
                         }.into_any(),
-                        Some(Ok(list)) => instance_table(&list.instances, page, selected, busy, editor).into_any(),
+                        Some(Ok(list)) => instance_table(&list.instances, page, selected, busy, editor, review).into_any(),
                     })
                 }}
             </section>
@@ -238,9 +336,16 @@ pub fn FileBrowserView(administrator: bool) -> impl IntoView {
                     return None;
                 }
                 instances.value().with(|value| {
-                    let list = value.as_ref()?.as_ref().ok()?;
-                    selected.with(|selection| selected_instance(&list.instances, page.get(), selection.as_ref()?)
-                        .map(|instance| instance_details(instance, editor, administrator)))
+                    let list = value.as_ref()?.snapshot.as_ref().ok()?;
+                    selected.with(|selection| {
+                        let instance = selected_instance(&list.instances, page.get(), selection.as_ref()?)?;
+                        let restart = administrator.then(|| instance.restart_request()).flatten()
+                            .map(|request| restart_controls(request, review, busy, move |request| {
+                                editor.reset();
+                                instances.dispatch(Some(request));
+                            }).into_any());
+                        Some(instance_details(instance, editor, administrator, restart))
+                    })
                 })
             }}
         </section>
@@ -253,6 +358,7 @@ fn instance_table(
     selected: RwSignal<Option<SelectedInstance>>,
     busy: Memo<bool>,
     editor: PolicyEditor,
+    review: RwSignal<Option<RestartRequest>>,
 ) -> impl IntoView + use<> {
     let window = paginate(instances, page.get(), DEFAULT_PAGE_SIZE);
     let current = window.number;
@@ -277,6 +383,7 @@ fn instance_table(
                         on:click=move |_| {
                             if !busy.get_untracked() {
                                 editor.reset();
+                                review.set(None);
                                 selected.set(Some(SelectedInstance { index, key: key.clone() }));
                             }
                         }>"查看详情"</button>
@@ -310,6 +417,7 @@ fn instance_table(
                     if !busy.get_untracked() {
                         editor.reset();
                         selected.set(None);
+                        review.set(None);
                         page.set(current.saturating_sub(1));
                     }
                 }>"上一页"</button>
@@ -318,6 +426,7 @@ fn instance_table(
                     if !busy.get_untracked() {
                         editor.reset();
                         selected.set(None);
+                        review.set(None);
                         page.set(current.saturating_add(1));
                     }
                 }>"下一页"</button>
@@ -325,10 +434,50 @@ fn instance_table(
     }
 }
 
+fn restart_controls(
+    request: RestartRequest,
+    review: RwSignal<Option<RestartRequest>>,
+    busy: Memo<bool>,
+    restart: impl Fn(RestartRequest) + 'static,
+) -> impl IntoView {
+    let observation = format!(
+        "PID {}，启动时间 {}",
+        request.observation.expected_pid, request.observation.expected_since
+    );
+    let request = StoredValue::new(request);
+    let reviewing = move || {
+        review.with(|selected| request.with_value(|request| selected.as_ref() == Some(request)))
+    };
+    view! {
+        <section aria-labelledby="filebrowser-restart-heading">
+            <h3 id="filebrowser-restart-heading">"重启已校验进程"</h3>
+            <button type="button" class="quiet" hidden=reviewing disabled=move || busy.get()
+                on:click=move |_| {
+                    if !busy.get_untracked() {
+                        review.set(Some(request.get_value()));
+                    }
+                }>"核对重启"</button>
+            <div hidden=move || !reviewing()>
+                <p>{observation} "。重启使用已加载的配置和已校验的程序副本。"</p>
+                <button type="button" disabled=move || busy.get()
+                    on:click=move |_| {
+                        if !busy.get_untracked() && reviewing() {
+                            review.set(None);
+                            restart(request.get_value());
+                        }
+                    }>"确认重启"</button>
+                <button type="button" class="quiet"
+                    on:click=move |_| review.set(None)>"取消"</button>
+            </div>
+        </section>
+    }
+}
+
 fn instance_details(
     instance: &Instance,
     editor: PolicyEditor,
     administrator: bool,
+    restart: Option<AnyView>,
 ) -> impl IntoView + use<> {
     let title = format!("运行与访问策略 · {}", instance.display_name());
     let configured = instance.configuration_label();
@@ -363,6 +512,7 @@ fn instance_details(
                 {auth.map(|mode| view! { <div><dt>"配置的认证方式"</dt><dd>{mode}</dd></div> })}
                 {web_dav.map(|status| view! { <div><dt>"加载的 WebDAV"</dt><dd>{status}</dd></div> })}
             </dl>
+            {restart}
             {editor.view(&instance.key, administrator)}
         </section>
     }
@@ -371,6 +521,68 @@ fn instance_details(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
+
+    fn restart_row() -> Value {
+        json!({
+            "key": "files_1", "name": "Files", "enable": false, "running": true,
+            "pid": 217, "since": "2026-12-04T08:09:10.123456789Z",
+            "programPinConfigured": true, "runningProgramVerified": true,
+        })
+    }
+
+    #[test]
+    fn restart_observation_requires_verified_running_process_and_exact_utc_start() {
+        let row: Instance = serde_json::from_value(restart_row()).unwrap();
+        let request = row.restart_request().expect("running verified process");
+        assert_eq!(request.key, "files_1");
+        assert_eq!(
+            serde_json::to_value(request.observation).unwrap(),
+            json!({"expectedPid": 217, "expectedSince": "2026-12-04T08:09:10.123456789Z"})
+        );
+
+        for (field, value) in [
+            ("key", json!("../files")),
+            ("running", json!(false)),
+            ("pid", json!(0)),
+            ("since", Value::Null),
+            ("since", json!("1969-12-31T23:59:59Z")),
+            ("since", json!("2026-12-04T08:09:10+08:00")),
+            ("since", json!("2026-02-30T08:09:10Z")),
+            ("programPinConfigured", Value::Null),
+            ("runningProgramVerified", json!(false)),
+            ("failed", json!("private diagnostic")),
+        ] {
+            let mut invalid = restart_row();
+            invalid[field] = value;
+            let row: Instance = serde_json::from_value(invalid).unwrap();
+            assert!(row.restart_request().is_none(), "invalid {field}");
+        }
+    }
+
+    #[test]
+    fn restart_readback_requires_new_verified_observation_for_the_same_instance() {
+        let row: Instance = serde_json::from_value(restart_row()).unwrap();
+        let request = row.restart_request().expect("restart observation");
+        let observed = |row| {
+            let response: InstanceList =
+                serde_json::from_value(json!({"instances": [row]})).unwrap();
+            restart_notice(&request, Ok(RestartReceipt { ok: true }), Some(&response))
+        };
+        assert_eq!(observed(restart_row()), "重启已完成，请刷新核对当前进程。");
+        let mut replacement = restart_row();
+        replacement["since"] = json!("2026-12-04T08:10:10Z");
+        assert_eq!(
+            observed(replacement.clone()),
+            "重启已完成，已读取到新的已校验进程。"
+        );
+        replacement["key"] = json!("files_2");
+        assert_eq!(observed(replacement), "重启已完成，请刷新核对当前进程。");
+        assert_eq!(
+            restart_notice(&request, Err(Error::Http(409)), None),
+            "实例观测已过期或运行程序未校验，请核对当前状态。"
+        );
+    }
 
     #[test]
     fn instance_list_keeps_configuration_state_and_projects_runtime_failure() {
@@ -514,6 +726,7 @@ mod tests {
                 enable: true,
                 running: true,
                 pid: None,
+                since: None,
                 program_pin_configured: None,
                 running_program_verified: None,
                 failed: false,

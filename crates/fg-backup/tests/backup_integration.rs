@@ -163,6 +163,58 @@ fn seed_config_dir(store: &ConfigStore) {
         .unwrap();
 }
 
+#[tokio::test]
+async fn admitted_manual_backup_owns_execution_without_a_waiter() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ConfigStore::open(directory.path()).unwrap();
+    seed_config_dir(&store);
+    let manager = Arc::new(
+        BackupManager::load(
+            store,
+            Deps {
+                clock: Some(StepClock::new(fixed_time()).as_fn()),
+                ..Deps::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    // On this single-threaded runtime the spawned task has not attempted I/O yet.
+    let admitted = manager.start_manual_backup().unwrap();
+    let observed = manager.status();
+    assert!(observed.running);
+    assert_eq!(observed.active_run, Some(admitted.clone()));
+    assert!(matches!(
+        manager.start_manual_backup(),
+        Err(fg_backup::ManagerError::Conflict(_))
+    ));
+
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = manager.status();
+            if !status.running {
+                assert!(status.active_run.is_none());
+                break status.last_run.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.run_id.as_deref(), Some(admitted.run_id.as_str()));
+    assert_eq!(result.started_at, admitted.started_at);
+    assert_eq!(result.trigger, admitted.trigger);
+    assert!(result.ok);
+    assert_eq!(manager.list_backups().await.unwrap().len(), 1);
+
+    manager.cancellation_token().cancel();
+    assert!(matches!(
+        manager.start_manual_backup(),
+        Err(fg_backup::ManagerError::Conflict(_))
+    ));
+    assert_eq!(manager.status().last_run, Some(result));
+}
+
 // ---------------------------------------------------------------------------
 // 1. Plain & encrypted backup roundtrip + exclusion of non-config artifacts
 // ---------------------------------------------------------------------------

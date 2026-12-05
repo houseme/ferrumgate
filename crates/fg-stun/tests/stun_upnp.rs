@@ -1210,24 +1210,45 @@ async fn configured_natpmp_releases_the_lease_before_resuming_outbound() -> anyh
     assert!(runtime.mapped_endpoint("ch1").is_some());
     assert_eq!(active["backend"], "natpmp");
     assert!(active["expiresAt"].is_string());
+    let remaining = active["leaseRemainingMs"]
+        .as_u64()
+        .expect("remaining lease");
+    let until_renewal = active["nextAttemptInMs"]
+        .as_u64()
+        .expect("renewal schedule");
+    assert!((1..=4_000).contains(&remaining));
+    assert!((1..=2_000).contains(&until_renewal));
+    assert!(until_renewal < remaining);
     assert_eq!(
         active["externalPort"].as_u64(),
         gateway.mappings().first().map(|(_, port)| u64::from(*port))
     );
     gateway.state.lock().expect("gateway state").reject_mapping = true;
-    assert_eq!(
-        lease_status("renewalRetry").await?["expiresAt"],
-        active["expiresAt"]
+    let retry = lease_status("renewalRetry").await?;
+    assert_eq!(retry["expiresAt"], active["expiresAt"]);
+    assert!(
+        retry["leaseRemainingMs"]
+            .as_u64()
+            .is_some_and(|ms| ms < remaining)
+    );
+    assert!(
+        retry["nextAttemptInMs"]
+            .as_u64()
+            .is_some_and(|ms| ms <= 2_000)
     );
     let expired = lease_status("expired").await?;
     assert_eq!(expired["expiresAt"], active["expiresAt"]);
     assert!(expired["externalPort"].is_null());
+    assert!(expired.get("leaseRemainingMs").is_none());
     restrict(true);
     assert!(
         wait_until(|| gateway.mappings().is_empty() && runtime.mapped_endpoint("ch1").is_none())
             .await
     );
-    assert!(lease_status("stopped").await?["expiresAt"].is_null());
+    let stopped = lease_status("stopped").await?;
+    assert!(stopped["expiresAt"].is_null());
+    assert!(stopped.get("leaseRemainingMs").is_none());
+    assert!(stopped.get("nextAttemptInMs").is_none());
     gateway.state.lock().expect("gateway state").reject_mapping = false;
     restrict(false);
     assert!(lease_status("active").await?["externalPort"].is_number());

@@ -183,7 +183,7 @@ async fn list_backups(manager: Arc<BackupManager>) -> Response {
 }
 
 async fn run_backup(manager: Arc<BackupManager>) -> Response {
-    match manager.run_backup_now().await {
+    match manager.run_managed_backup().await {
         Ok(res) => json_no_store(StatusCode::OK, res),
         Err(err) => manager_error_response(err),
     }

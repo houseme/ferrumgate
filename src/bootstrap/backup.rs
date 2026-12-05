@@ -7,9 +7,7 @@ use axum::{
     Json,
     http::{HeaderMap, HeaderValue, Method, StatusCode},
 };
-#[cfg(unix)]
-use fg_admin::RouteModels;
-use fg_admin::{ApiError, ApiJson, ApiRouter, SettingsState};
+use fg_admin::{ApiError, ApiJson, ApiRouter, RouteModels, SettingsState};
 use fg_backup::{ManagerError, Module, model::LocalSettingsUpdate};
 #[cfg(unix)]
 use fg_backup::{
@@ -25,6 +23,14 @@ use fg_core::events::EventBus;
 use serde_json::json;
 
 const SETTINGS_PATH: &str = "/api/backup/settings";
+
+#[derive(schemars::JsonSchema, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ManualRunReceipt {
+    /// Opaque identifier also reported by backup status while this run is active or latest.
+    run_id: String,
+    started_at: String,
+}
 
 #[cfg(unix)]
 const PREFLIGHT_PATH: &str = "/api/backup/local/{name}/preflight";
@@ -552,6 +558,7 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
     let status = settings.clone();
     let list = settings.clone();
     let run = settings.clone();
+    let start_run = settings.clone();
     router
         .route(
             Method::GET,
@@ -595,7 +602,13 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                 {
                     last.error = Some("backup failed".to_owned());
                 }
-                Json(status)
+                (
+                    [(
+                        axum::http::header::CACHE_CONTROL,
+                        HeaderValue::from_static("no-store"),
+                    )],
+                    Json(status),
+                )
             },
         )
         .route(
@@ -614,7 +627,32 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
             Method::POST,
             "/api/backup/run",
             "Create a local configuration backup",
-            move || async move { run.run_backup_now().await.map(Json).map_err(api_error) },
+            move || async move { run.run_managed_backup().await.map(Json).map_err(api_error) },
+        )
+        .modeled_route(
+            Method::POST,
+            "/api/backup/run-async",
+            "Start a local backup and observe its result through backup status",
+            RouteModels::default()
+                .response::<ManualRunReceipt>()
+                .response_status(StatusCode::ACCEPTED)
+                .response_header("cache-control", "The receipt is not cacheable")
+                .error_response(StatusCode::CONFLICT, "Backup runtime is busy or draining"),
+            move || async move {
+                let admitted = start_run.start_manual_backup().map_err(api_error)?;
+                let receipt = ManualRunReceipt {
+                    run_id: admitted.run_id,
+                    started_at: admitted.started_at,
+                };
+                Ok::<_, ApiError>((
+                    StatusCode::ACCEPTED,
+                    [(
+                        axum::http::header::CACHE_CONTROL,
+                        HeaderValue::from_static("no-store"),
+                    )],
+                    Json(receipt),
+                ))
+            },
         )
 }
 

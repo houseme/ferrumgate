@@ -66,7 +66,7 @@ pub struct TokenView {
     /// Opaque revision for conditional rotation of an eligible short-lived read token.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rotation_revision: Option<String>,
-    /// Opaque revision for conditional updates of a generated token.
+    /// Opaque revision for conditional updates and revocation of a generated token.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update_revision: Option<String>,
 }
@@ -92,6 +92,7 @@ pub enum TokenChangeError {
     NotFound,
     RotationPrecondition,
     UpdatePrecondition,
+    RevocationPrecondition,
 }
 
 impl fmt::Display for TokenChangeError {
@@ -101,6 +102,7 @@ impl fmt::Display for TokenChangeError {
             Self::NotFound => "API token was not found",
             Self::RotationPrecondition => "API token rotation candidate no longer matches",
             Self::UpdatePrecondition => "API token update candidate no longer matches",
+            Self::RevocationPrecondition => "API token revocation candidate no longer matches",
         })
     }
 }
@@ -202,6 +204,11 @@ impl Record {
             digest_timestamp(&mut digest, expires_at);
         }
         Some(HEXLOWER.encode(digest.finish().as_ref()))
+    }
+
+    fn matches_update_revision(&self, expected: &str) -> bool {
+        self.update_revision()
+            .is_some_and(|actual| bool::from(expected.as_bytes().ct_eq(actual.as_bytes())))
     }
 
     fn revision_digest(&self, domain: &[u8]) -> digest::Context {
@@ -536,9 +543,7 @@ impl TokenManager {
         let old = &current.entries[index];
         if let Some(expected) = revision {
             ensure!(
-                old.record.update_revision().is_some_and(|actual| {
-                    bool::from(expected.as_bytes().ct_eq(actual.as_bytes()))
-                }),
+                old.record.matches_update_revision(expected),
                 TokenChangeError::UpdatePrecondition
             );
         }
@@ -697,9 +702,32 @@ impl TokenManager {
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
+        self.delete_inner(id, None)
+    }
+
+    /// Revokes a generated token only if the observed revision is still current.
+    pub fn delete_if_revision(&self, id: &str, revision: &str) -> Result<()> {
+        self.delete_inner(id, Some(revision))
+    }
+
+    fn delete_inner(&self, id: &str, revision: Option<&str>) -> Result<()> {
         let mut writer = self.writer.lock().expect("token writer poisoned");
-        let mut next = (**self.snapshot.load()).clone();
-        let index = next.index(id)?;
+        let current = self.snapshot.load();
+        let index = match current.index(id) {
+            Err(_) if revision.is_some() => {
+                return Err(TokenChangeError::RevocationPrecondition.into());
+            }
+            index => index?,
+        };
+        if let Some(expected) = revision {
+            ensure!(
+                current.entries[index]
+                    .record
+                    .matches_update_revision(expected),
+                TokenChangeError::RevocationPrecondition
+            );
+        }
+        let mut next = (**current).clone();
         next.entries.remove(index);
         self.save(next, &mut writer)
     }

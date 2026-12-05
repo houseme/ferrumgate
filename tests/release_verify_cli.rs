@@ -661,6 +661,14 @@ fn publishes_an_upgrade_bundle_bound_to_the_signed_archive_and_current_binary() 
             .args(["--expected-current-sha256", &current_sha256])
             .output()
     };
+    let activate = |directory: &Path| {
+        command(&current)
+            .arg("--activate-upgrade")
+            .arg(directory)
+            .args(["--expected-current-sha256", &current_sha256])
+            .output()
+    };
+    let active_path = bundle.join("fgate");
     let verified = verify(&bundle)?;
     assert!(verified.status.success(), "{verified:?}");
     assert_eq!(verified.stdout, prepared.stdout);
@@ -685,6 +693,14 @@ fn publishes_an_upgrade_bundle_bound_to_the_signed_archive_and_current_binary() 
         String::from_utf8_lossy(&changed_current.stderr)
             .contains("current executable SHA-256 mismatch")
     );
+    let stale_activation = activate(&bundle)?;
+    assert!(!stale_activation.status.success());
+    assert!(stale_activation.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&stale_activation.stderr)
+            .contains("current executable SHA-256 mismatch")
+    );
+    assert!(!active_path.exists());
     fs::write(&current, old)?;
     fs::write(&archive, b"tampered release")?;
     let changed_archive = verify(&bundle)?;
@@ -705,6 +721,13 @@ fn publishes_an_upgrade_bundle_bound_to_the_signed_archive_and_current_binary() 
     let forged = verify(&bundle)?;
     assert!(!forged.status.success());
     assert!(String::from_utf8_lossy(&forged.stderr).contains("candidate SHA-256 mismatch"));
+    let forged_activation = activate(&bundle)?;
+    assert!(!forged_activation.status.success());
+    assert!(forged_activation.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&forged_activation.stderr).contains("candidate SHA-256 mismatch")
+    );
+    assert!(!active_path.exists());
     fs::write(&candidate_path, candidate)?;
     let bad_receipt = verify(&bundle)?;
     assert!(!bad_receipt.status.success());
@@ -745,6 +768,37 @@ fn publishes_an_upgrade_bundle_bound_to_the_signed_archive_and_current_binary() 
     symlink(&bundle, &bundle_alias)?;
     assert!(!verify(&bundle_alias.join("."))?.status.success());
     assert_eq!(verify(&bundle)?.stdout, prepared.stdout);
+
+    assert!(!activate(&bundle_alias.join("."))?.status.success());
+    assert!(!active_path.exists());
+    symlink("missing-active-target", &active_path)?;
+    let linked_activation = activate(&bundle)?;
+    assert!(!linked_activation.status.success());
+    assert!(linked_activation.stdout.is_empty());
+    assert_eq!(
+        fs::read_link(&active_path)?,
+        Path::new("missing-active-target")
+    );
+    fs::remove_file(&active_path)?;
+
+    let activated = activate(&bundle)?;
+    assert!(activated.status.success(), "{activated:?}");
+    assert_eq!(activated.stdout, prepared.stdout);
+    assert_eq!(fs::read(&active_path)?, candidate);
+    assert_eq!(
+        fs::metadata(&active_path)?.permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(fs::read(&candidate_path)?, candidate);
+    assert_eq!(fs::read(&rollback_path)?, old);
+    assert_eq!(fs::read(&receipt_path)?, prepared.stdout);
+    assert_eq!(fs::read_dir(&bundle)?.count(), 4);
+    assert_eq!(verify(&bundle)?.stdout, prepared.stdout);
+    let repeated_activation = activate(&bundle)?;
+    assert!(!repeated_activation.status.success());
+    assert!(repeated_activation.stdout.is_empty());
+    assert_eq!(fs::read(&active_path)?, candidate);
+    assert_eq!(fs::read_dir(&bundle)?.count(), 4);
 
     assert_eq!(fs::read(&current)?, old);
     assert_eq!(fs::metadata(&current)?.permissions().mode() & 0o777, 0o755);

@@ -10,6 +10,7 @@ use crate::{
 mod secondary_port;
 mod site_stats;
 mod topology;
+mod upstream_balancing;
 mod upstream_ca;
 mod upstream_read_idle;
 mod waf_policy;
@@ -287,6 +288,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
     let statistics_site = RwSignal::new(None::<(String, String)>);
     let ca_site = RwSignal::new(None::<(String, String)>);
     let timeout_site = RwSignal::new(None::<(String, String, upstream_read_idle::Timeout)>);
+    let balancing_site = RwSignal::new(None::<(String, String)>);
     let port_selection = RwSignal::new(None::<secondary_port::Selection>);
     let listener_query = RwSignal::new(String::new());
     let site_query = RwSignal::new(String::new());
@@ -329,6 +331,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                 statistics_site.set(None);
                 ca_site.set(None);
                 timeout_site.set(None);
+                balancing_site.set(None);
                 if next.is_none() {
                     sites.set(Load::Pending);
                     site_query.set(String::new());
@@ -362,6 +365,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                             statistics_site.set(None);
                             ca_site.set(None);
                             timeout_site.set(None);
+                            balancing_site.set(None);
                             port_selection.set(None);
                             load(listeners, busy, LISTENERS_PATH.to_owned());
                         }
@@ -429,6 +433,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                                                         statistics_site.set(None);
                                                         ca_site.set(None);
                                                         timeout_site.set(None);
+                                                        balancing_site.set(None);
                                                         if !selected.with_untracked(|current| {
                                                             current.as_ref().is_some_and(|(current_key, _, _)| current_key == &key)
                                                         }) {
@@ -478,6 +483,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                     let listener = key.clone();
                     let ca_listener = listener.clone();
                     let timeout_listener = listener.clone();
+                    let balancing_listener = listener.clone();
                     let enabled = *enabled;
                     view! {
                         <div class="configuration-toolbar">
@@ -488,6 +494,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                                         statistics_site.set(None);
                                         ca_site.set(None);
                                         timeout_site.set(None);
+                                        balancing_site.set(None);
                                         load(sites, busy, path.clone());
                                     }
                                 }>"刷新站点"</button>
@@ -502,7 +509,9 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                                 }/>
                         </div>
                         {move || sites.with(|result| {
-                            sites_table(result, &site_query.get(), site_page, enabled, statistics_site, ca_site, timeout_site)
+                            sites_table(result, &site_query.get(), site_page, enabled, SitePanels {
+                                statistics_site, ca_site, timeout_site, balancing_site,
+                            })
                         })}
                         {move || statistics_site.get().map(|(site, name)| {
                             view! { <site_stats::SiteStats listener=listener.clone() site name/> }
@@ -512,6 +521,9 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                         })}
                         {move || timeout_site.get().map(|(site, name, policy)| {
                             view! { <upstream_read_idle::UpstreamTimeout listener=timeout_listener.clone() site name administrator policy/> }
+                        })}
+                        {move || balancing_site.get().map(|(site, name)| {
+                            view! { <upstream_balancing::UpstreamBalancing listener=balancing_listener.clone() site name administrator/> }
                         })}
                     }.into_any()
                 })}
@@ -1679,14 +1691,24 @@ fn filter_sites<'a>(rows: &'a [Site], query: &str) -> Vec<&'a Site> {
     )
 }
 
+struct SitePanels {
+    statistics_site: RwSignal<Option<(String, String)>>,
+    ca_site: RwSignal<Option<(String, String)>>,
+    timeout_site: RwSignal<Option<(String, String, upstream_read_idle::Timeout)>>,
+    balancing_site: RwSignal<Option<(String, String)>>,
+}
+
 fn sites_table(
     result: &Load<Vec<Site>>,
     query: &str,
     requested: RwSignal<usize>,
     listener_enabled: bool,
-    statistics_site: RwSignal<Option<(String, String)>>,
-    ca_site: RwSignal<Option<(String, String)>>,
-    timeout_site: RwSignal<Option<(String, String, upstream_read_idle::Timeout)>>,
+    SitePanels {
+        statistics_site,
+        ca_site,
+        timeout_site,
+        balancing_site,
+    }: SitePanels,
 ) -> AnyView {
     let rows = match result {
         Load::Pending => return status("正在读取站点…").into_any(),
@@ -1764,13 +1786,29 @@ fn sites_table(
                     }
                 }).collect_view()
             });
+            let balancing = proxy_settings.then(|| {
+                let key = site.key.clone();
+                let site_name = name.clone();
+                let pressed_key = key.clone();
+                view! {
+                    <button class="quiet" type="button"
+                        aria-pressed=move || balancing_site.with(|current| current.as_ref()
+                            .is_some_and(|(key, _)| key == &pressed_key)).to_string()
+                        on:click=move |_| {
+                            if !balancing_site.with_untracked(|current| current.as_ref()
+                                .is_some_and(|(selected_key, _)| selected_key == &key)) {
+                                balancing_site.set(Some((key.clone(), site_name.clone())));
+                            }
+                        }>"上游负载均衡"</button>
+                }
+            });
             view! {
                 <tr>
                     <th scope="row">{name}</th>
                     <td class="site-domains">{domains}</td>
                     <td>{kind}</td>
                     <td>{enabled_badge(site.enable)}</td>
-                    <td>{statistics}{trust}{timeout_actions}</td>
+                    <td>{statistics}{trust}{timeout_actions}{balancing}</td>
                 </tr>
             }
         })

@@ -5,10 +5,7 @@ use std::{
     fmt, fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
 
@@ -33,9 +30,9 @@ use crate::{
     archive,
     crypto::{self, KdfParams},
     model::{
-        BackupEntry, BackupRunResult, BackupStatus, BackupTarget, BackupTrigger, CONFIG_NAME,
-        FileConfig, LocalSettingsUpdate, RestoreOptions, RestoreReport, Settings, SettingsSecrets,
-        limits,
+        ActiveBackupRun, BackupEntry, BackupRunResult, BackupStatus, BackupTarget, BackupTrigger,
+        CONFIG_NAME, FileConfig, LocalSettingsUpdate, RestoreOptions, RestoreReport, Settings,
+        SettingsSecrets, limits,
     },
     restore::{self, DiscardPendingFn, RestoreError},
     retention::{self, RetentionCandidate, RetentionPolicy},
@@ -145,8 +142,7 @@ pub struct BackupManager {
     local_config_workers: Arc<Semaphore>,
     run_lock: Arc<AsyncMutex<()>>,
     metadata_slots: Arc<Semaphore>,
-    running: Arc<AtomicBool>,
-    last_run: StdMutex<Option<BackupRunResult>>,
+    runs: Arc<StdMutex<BackupRuns>>,
     scheduler_deadline: StdMutex<SchedulerDeadline>,
     digest_cache: StdMutex<HashMap<String, String>>,
     cancel: CancellationToken,
@@ -179,8 +175,17 @@ impl Drop for SchedulerDeadlineGuard<'_> {
 }
 
 struct RunningGuard {
-    running: Arc<AtomicBool>,
+    runs: Arc<StdMutex<BackupRuns>>,
+    observation: ActiveBackupRun,
+    started: OffsetDateTime,
+    settings: Arc<Settings>,
     _lock: OwnedMutexGuard<()>,
+}
+
+#[derive(Default)]
+struct BackupRuns {
+    active: Option<ActiveBackupRun>,
+    last: Option<BackupRunResult>,
 }
 
 #[cfg(unix)]
@@ -201,7 +206,7 @@ pub enum LocalBackupFields {
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
-        self.running.store(false, Ordering::Release);
+        self.runs.lock().expect("backup runs lock poisoned").active = None;
     }
 }
 
@@ -292,8 +297,7 @@ impl BackupManager {
             local_config_workers: Arc::new(Semaphore::new(2)),
             run_lock: Arc::new(AsyncMutex::new(())),
             metadata_slots: Arc::new(Semaphore::new(2)),
-            running: Arc::new(AtomicBool::new(false)),
-            last_run: StdMutex::new(None),
+            runs: Arc::new(StdMutex::new(BackupRuns::default())),
             scheduler_deadline: StdMutex::new(scheduler_deadline),
             digest_cache: StdMutex::new(HashMap::new()),
             cancel: CancellationToken::new(),
@@ -446,24 +450,51 @@ impl BackupManager {
         } else {
             None
         };
-        let last_run = self
-            .last_run
-            .lock()
-            .expect("last_run lock poisoned")
-            .clone();
+        let runs = self.runs.lock().expect("backup runs lock poisoned");
         BackupStatus {
             enabled: s.enable,
-            running: self.running.load(Ordering::Acquire),
+            running: runs.active.is_some(),
+            active_run: runs.active.clone(),
             target: s.target,
             schedule: s.schedule.clone(),
             next_run_at: next_run.and_then(|at| at.format(&Rfc3339).ok()),
-            last_run,
+            last_run: runs.last.clone(),
         }
     }
 
     /// Triggers an immediate manual backup.
     pub async fn run_backup_now(&self) -> std::result::Result<BackupRunResult, ManagerError> {
         self.run_backup(BackupTrigger::Manual).await
+    }
+
+    /// Starts a manual backup that keeps running if its HTTP client disconnects.
+    /// A concurrent run or draining manager rejects the request before starting a task.
+    pub fn start_manual_backup(self: &Arc<Self>) -> Result<ActiveBackupRun, ManagerError> {
+        let (observation, _job) = self.spawn_manual_backup()?;
+        Ok(observation)
+    }
+
+    /// Awaits an owned manual backup without tying its completion to the caller's lifetime.
+    pub async fn run_managed_backup(self: &Arc<Self>) -> Result<BackupRunResult, ManagerError> {
+        let (_, job) = self.spawn_manual_backup()?;
+        job.await
+            .map_err(|_| ManagerError::Io("manual backup task failed".into()))?
+    }
+
+    fn spawn_manual_backup(
+        self: &Arc<Self>,
+    ) -> Result<
+        (
+            ActiveBackupRun,
+            tokio::task::JoinHandle<Result<BackupRunResult, ManagerError>>,
+        ),
+        ManagerError,
+    > {
+        let guard = self.admit_backup(BackupTrigger::Manual)?;
+        let observation = guard.observation.clone();
+        let manager = self.clone();
+        let job = tokio::spawn(async move { manager.execute_admitted_backup(guard).await });
+        Ok((observation, job))
     }
 
     /// Packs the current root configuration for download without publishing a backup.
@@ -511,6 +542,11 @@ impl BackupManager {
         &self,
         trigger: BackupTrigger,
     ) -> std::result::Result<BackupRunResult, ManagerError> {
+        let guard = self.admit_backup(trigger)?;
+        self.execute_admitted_backup(guard).await
+    }
+
+    fn admit_backup(&self, trigger: BackupTrigger) -> Result<Arc<RunningGuard>, ManagerError> {
         let Ok(lock) = self.run_lock.clone().try_lock_owned() else {
             return Err(ManagerError::Conflict(
                 "a backup is already in progress".to_string(),
@@ -523,50 +559,69 @@ impl BackupManager {
             ));
         }
 
-        self.running.store(true, Ordering::Release);
-        // A disconnected caller must not release the lock while its blocking worker is alive.
-        let guard = Arc::new(RunningGuard {
-            running: Arc::clone(&self.running),
+        let mut id = [0; 16];
+        getrandom::fill(&mut id)
+            .map_err(|_| ManagerError::Io("backup run identity unavailable".into()))?;
+        let started = (self.clock)();
+        let observation = ActiveBackupRun {
+            run_id: format!("{:032x}", u128::from_be_bytes(id)),
+            trigger,
+            started_at: format_rfc3339(started),
+        };
+        self.runs.lock().expect("backup runs lock poisoned").active = Some(observation.clone());
+        Ok(Arc::new(RunningGuard {
+            runs: self.runs.clone(),
+            observation,
+            started,
+            settings: self.settings.load_full(),
             _lock: lock,
-        });
+        }))
+    }
 
-        let settings = self.settings.load_full();
-        let started_dt = (self.clock)();
-        let started_at = format_rfc3339(started_dt);
-
+    async fn execute_admitted_backup(
+        &self,
+        guard: Arc<RunningGuard>,
+    ) -> Result<BackupRunResult, ManagerError> {
+        let ActiveBackupRun {
+            run_id,
+            trigger,
+            started_at,
+        } = &guard.observation;
         match self
-            .execute_backup_inner(&settings, started_dt, &guard)
+            .execute_backup_inner(&guard.settings, guard.started, &guard)
             .await
         {
             Ok((entry, pruned)) => {
                 let finished_at = format_rfc3339((self.clock)());
                 let result = BackupRunResult {
+                    run_id: Some(run_id.clone()),
                     ok: true,
-                    trigger,
-                    started_at,
+                    trigger: *trigger,
+                    started_at: started_at.clone(),
                     finished_at,
                     entry: Some(entry.clone()),
                     pruned,
                     error: None,
                 };
-                *self.last_run.lock().expect("last_run lock poisoned") = Some(result.clone());
-                self.emit_done_event(&entry, pruned, trigger);
+                self.runs.lock().expect("backup runs lock poisoned").last = Some(result.clone());
+                self.emit_done_event(&entry, pruned, *trigger);
                 Ok(result)
             }
             Err(err) => {
                 let err_msg = err.to_string();
                 let finished_at = format_rfc3339((self.clock)());
                 let result = BackupRunResult {
+                    run_id: Some(run_id.clone()),
                     ok: false,
-                    trigger,
-                    started_at,
+                    trigger: *trigger,
+                    started_at: started_at.clone(),
                     finished_at,
                     entry: None,
                     pruned: 0,
                     error: Some(err_msg.clone()),
                 };
-                *self.last_run.lock().expect("last_run lock poisoned") = Some(result);
-                self.emit_failed_event(settings.target, trigger, &err_msg);
+                self.runs.lock().expect("backup runs lock poisoned").last = Some(result);
+                self.emit_failed_event(guard.settings.target, *trigger, &err_msg);
                 Err(err)
             }
         }

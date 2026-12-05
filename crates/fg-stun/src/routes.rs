@@ -28,7 +28,10 @@
 //!
 //! The channel status lives in the read-only `status` field of each listed
 //! rule (public endpoint, state, last successful binding and its age at read
-//! time, NAT consistency, firewall text and last error). Metrics go through the global
+//! time, NAT consistency, firewall text and last error). The optional
+//! `gatewayMapping` reports the current lease and its remaining time. A future
+//! scheduled renewal or retry has `nextAttemptInMs` as of the same read.
+//! Metrics go through the global
 //! `GET /api/metrics`. Every mutation runs
 //! normalize → validate → apply → persist → on_change; validation problems
 //! are returned as `400` with the collected list. Batch bodies carry at
@@ -115,6 +118,10 @@ pub struct GatewayMappingView {
     state: &'static str,
     external_port: Option<u16>,
     expires_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lease_remaining_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_attempt_in_ms: Option<u64>,
 }
 
 fn gateway_mapping_view(
@@ -130,22 +137,42 @@ fn gateway_mapping_view(
         state: if rule.enable { "stopped" } else { "disabled" },
         external_port: None,
         expires_at: None,
+        lease_remaining_ms: None,
+        next_attempt_in_ms: None,
     };
-    if let Some(entry) = entry.filter(|_| rule.enable) {
+    let time_left_ms = |deadline: Instant| {
+        let duration = deadline.checked_duration_since(now)?;
+        u64::try_from(duration.as_millis())
+            .ok()
+            .filter(|&ms| ms > 0)
+    };
+    if let Some(entry) = entry.filter(|entry| rule.enable && entry.protocol == rule.protocol) {
         view.state = match entry.gateway_mapping {
             GatewayMapping::Stopped => "stopped",
-            GatewayMapping::Retrying if entry.public_addr.is_some() => "retrying",
+            GatewayMapping::Retrying {
+                backend,
+                endpoint,
+                next_attempt,
+            } if backend == view.backend && entry.public_addr == Some(endpoint) => {
+                view.next_attempt_in_ms = time_left_ms(next_attempt);
+                "retrying"
+            }
             GatewayMapping::Confirmed {
+                backend,
                 endpoint,
                 external_port,
                 expiry,
+                next_attempt,
                 renewal_failed,
-            } if entry.public_addr == Some(endpoint) => {
+            } if backend == view.backend && entry.public_addr == Some(endpoint) => {
                 view.expires_at = expiry.and_then(|(_, wall)| rfc3339(wall));
+                view.next_attempt_in_ms = next_attempt.and_then(time_left_ms);
                 if expiry.is_some_and(|(deadline, _)| deadline <= now) {
                     "expired"
                 } else {
                     view.external_port = Some(external_port);
+                    view.lease_remaining_ms =
+                        expiry.and_then(|(deadline, _)| time_left_ms(deadline));
                     if renewal_failed {
                         "renewalRetry"
                     } else {

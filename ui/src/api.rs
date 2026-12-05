@@ -845,6 +845,13 @@ pub(crate) async fn delete<T: DeserializeOwned>(path: &str) -> Result<T, Error> 
     json(&checked("DELETE", path, None, None).await?).await
 }
 
+pub(crate) async fn delete_if_match<T: DeserializeOwned>(
+    path: &str,
+    revision: &str,
+) -> Result<T, Error> {
+    json(&checked("DELETE", path, None, Some(revision)).await?).await
+}
+
 pub(crate) async fn delete_json<T: DeserializeOwned>(
     path: &str,
     data: &impl Serialize,

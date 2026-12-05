@@ -56,6 +56,81 @@ struct Status {
     last_binding_at: Option<String>,
     #[serde(default, deserialize_with = "read_metadata")]
     last_binding_age_ms: Option<u64>,
+    #[serde(default, deserialize_with = "read_metadata")]
+    gateway_mapping: Option<GatewayLease>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GatewayLease {
+    backend: GatewayBackend,
+    state: GatewayState,
+    #[serde(default, deserialize_with = "read_metadata")]
+    external_port: Option<u16>,
+    #[serde(default, deserialize_with = "read_metadata")]
+    lease_remaining_ms: Option<u64>,
+    #[serde(default, deserialize_with = "read_metadata")]
+    next_attempt_in_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum GatewayBackend {
+    Upnp,
+    Natpmp,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum GatewayState {
+    Disabled,
+    Stopped,
+    Waiting,
+    Retrying,
+    Active,
+    RenewalRetry,
+    Expired,
+}
+
+impl GatewayLease {
+    fn summary(&self) -> String {
+        let backend = match self.backend {
+            GatewayBackend::Upnp => "UPnP",
+            GatewayBackend::Natpmp => "NAT-PMP",
+        };
+        let state = match self.state {
+            GatewayState::Disabled => "已停用",
+            GatewayState::Stopped => "已停止",
+            GatewayState::Waiting => "等待租约",
+            GatewayState::Retrying => "正在重试",
+            GatewayState::Active => "租约有效",
+            GatewayState::RenewalRetry => "续租重试中",
+            GatewayState::Expired => "租约已到期",
+        };
+        let mut parts = vec![format!("{backend} · {state}")];
+        if matches!(
+            self.state,
+            GatewayState::Active | GatewayState::RenewalRetry
+        ) {
+            if let Some(port) = self.external_port.filter(|&port| port != 0) {
+                parts.push(format!("外部端口 {port}"));
+            }
+            if let Some(ms) = self.lease_remaining_ms {
+                parts.push(format!("剩余 {} 秒", ms.div_ceil(1_000)));
+            }
+        }
+        if matches!(
+            self.state,
+            GatewayState::Active
+                | GatewayState::RenewalRetry
+                | GatewayState::Retrying
+                | GatewayState::Expired
+        ) && let Some(ms) = self.next_attempt_in_ms
+        {
+            parts.push(format!("距下次尝试 {} 秒", ms.div_ceil(1_000)));
+        }
+        parts.join("，")
+    }
 }
 
 fn read_metadata<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -258,6 +333,9 @@ fn details(summary: &Summary, read_at: &str) -> impl IntoView + use<> {
         let last_binding = binding_time(rule.observed_binding());
         let binding_age = rule.observed_binding_age_ms()
             .map_or_else(|| "未提供".to_owned(), |age| format!("{age} 毫秒"));
+        let gateway = rule.status.gateway_mapping.as_ref()
+            .filter(|lease| rule.enable || matches!(lease.state, GatewayState::Disabled))
+            .map_or_else(|| "未提供".to_owned(), GatewayLease::summary);
         let consistency = match rule.status.nat_consistent {
             Some(true) => "一致",
             Some(false) => "不一致",
@@ -267,7 +345,7 @@ fn details(summary: &Summary, read_at: &str) -> impl IntoView + use<> {
         view! {
             <tr>
                 <th scope="row">{ordinal}</th><td>{enabled}</td><td>{protocol}</td><td>{state}</td>
-                <td>{last_binding}</td><td>{binding_age}</td><td>{consistency}</td>
+                <td>{last_binding}</td><td>{binding_age}</td><td>{consistency}</td><td>{gateway}</td>
             </tr>
         }
     }).collect_view();
@@ -312,6 +390,7 @@ fn details(summary: &Summary, read_at: &str) -> impl IntoView + use<> {
                                 <th scope="col">"最近成功绑定（UTC）"</th>
                                 <th scope="col">"服务端读取时距最近成功绑定"</th>
                                 <th scope="col">"映射一致性"</th>
+                                <th scope="col">"网关租约（读取时）"</th>
                             </tr></thead>
                             <tbody>{observations}</tbody>
                         </table>
@@ -339,6 +418,41 @@ fn message(text: &'static str) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_lease_summary_hides_expired_ports_and_accepts_old_snapshots() {
+        let status: Status = serde_json::from_str(
+            r#"{"gatewayMapping":{"backend":"natpmp","state":"renewalRetry","externalPort":43000,"leaseRemainingMs":2200,"nextAttemptInMs":700}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            status.gateway_mapping.unwrap().summary(),
+            "NAT-PMP · 续租重试中，外部端口 43000，剩余 3 秒，距下次尝试 1 秒"
+        );
+        let status: Status = serde_json::from_str(
+            r#"{"gatewayMapping":{"backend":"upnp","state":"expired","externalPort":43000,"leaseRemainingMs":1,"nextAttemptInMs":4000}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            status.gateway_mapping.unwrap().summary(),
+            "UPnP · 租约已到期，距下次尝试 4 秒"
+        );
+        let status: Status = serde_json::from_str(
+            r#"{"gatewayMapping":{"backend":"upnp","state":"active","externalPort":43000}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            status.gateway_mapping.unwrap().summary(),
+            "UPnP · 租约有效，外部端口 43000"
+        );
+        for json in [
+            r#"{}"#,
+            r#"{"gatewayMapping":{"backend":"unknown","state":"active"}}"#,
+        ] {
+            let status: Status = serde_json::from_str(json).unwrap();
+            assert!(status.gateway_mapping.is_none());
+        }
+    }
 
     #[test]
     fn groups_snapshot_states_and_nat_consistency() {

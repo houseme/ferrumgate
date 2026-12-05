@@ -42,7 +42,8 @@ fn main() {
     let args: Vec<_> = env::args_os().collect();
     if Path::new(&args[0]).file_name().unwrap() == "smbpasswd" {
         assert_eq!(args[1], "-c");
-        assert_eq!(&args[3..], ["-s", "-a", "shared"]);
+        assert_eq!(&args[3..5], ["-s", "-a"]);
+        assert!(args[5] == "shared" || args[5] == "local");
         assert!(!Path::new(&args[2]).with_file_name("reject-password-sync").exists());
         let mut input = String::new();
         io::stdin().read_to_string(&mut input).unwrap();
@@ -60,8 +61,11 @@ fn main() {
     assert!(conf.contains("bind interfaces only = yes"));
     assert!(conf.contains("multicast dns register = no"));
     assert!(conf.contains("follow symlinks = no"));
-    assert!(conf.contains("read only = yes"));
-    assert!(conf.contains("[shared]"));
+    if conf.contains("[shared]") {
+        assert!(conf.contains("read only = yes"));
+    } else {
+        assert!(conf.contains("[first]") && conf.contains("[second]"));
+    }
     let port: u16 = conf.lines()
         .find_map(|line| line.trim().strip_prefix("smb ports = "))
         .unwrap().parse().unwrap();
@@ -204,6 +208,7 @@ async fn wait_for_smb(
     smb: SocketAddr,
     bearer: &str,
     encrypted: bool,
+    shares: usize,
 ) -> Result<()> {
     timeout(DEADLINE, async {
         loop {
@@ -213,7 +218,7 @@ async fn wait_for_smb(
             assert!(state.get("lastError").is_none(), "{state}");
             if state["running"] == true
                 && state["activeUsers"] == 1
-                && state["activeShares"] == 1
+                && state["activeShares"] == shares
                 && let Ok(mut connection) = TcpStream::connect(smb).await
             {
                 assert_eq!(state["requireEncryption"], encrypted);
@@ -316,7 +321,7 @@ async fn directory_smb_masks_settings_and_activates_staged_encryption_after_rest
         StatusCode::METHOD_NOT_ALLOWED
     );
 
-    wait_for_smb(admin, smb, &bearer, false).await?;
+    wait_for_smb(admin, smb, &bearer, false, 1).await?;
     let (_, status) = api(admin, Method::GET, "/api/smb/status", Some(&bearer)).await?;
     let status: Value = serde_json::from_slice(&status)?;
     assert_eq!(status["programPinConfigured"], false);
@@ -435,7 +440,7 @@ async fn directory_smb_masks_settings_and_activates_staged_encryption_after_rest
     store.save("smb", &expected)?;
 
     let (mut fgate, _stderr, admin) = start_fgate(&config).await?;
-    wait_for_smb(admin, smb, &bearer, true).await?;
+    wait_for_smb(admin, smb, &bearer, true, 1).await?;
     assert!(fs::read_to_string(&rendered)?.contains("smb encrypt = required"));
     let (_, settings) = api(admin, Method::GET, "/api/smb/settings", Some(&bearer)).await?;
     assert!(!String::from_utf8_lossy(&settings).contains(&digest));
@@ -509,7 +514,7 @@ async fn directory_smb_masks_settings_and_activates_staged_encryption_after_rest
         api_with_body(admin, Method::POST, restart, Some(&writer), Some(&request)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(serde_json::from_slice::<Value>(&body)?, json!({"ok":true}));
-    wait_for_smb(admin, smb, &bearer, true).await?;
+    wait_for_smb(admin, smb, &bearer, true, 1).await?;
     let (_, body) = api(admin, Method::GET, "/api/smb/status", Some(&bearer)).await?;
     let replacement: Value = serde_json::from_slice(&body)?;
     assert_ne!(observed(&replacement), request);
@@ -541,7 +546,7 @@ async fn directory_smb_masks_settings_and_activates_staged_encryption_after_rest
         }
     })
     .await??;
-    wait_for_smb(admin, smb, &bearer, true).await?;
+    wait_for_smb(admin, smb, &bearer, true, 1).await?;
     let (code, body) = api(admin, Method::GET, path, Some(&bearer)).await?;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(
@@ -674,4 +679,197 @@ async fn smb_local_user_remark_stages_only_display_metadata() -> Result<()> {
 
     fgate.kill().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn smb_stages_one_observed_local_share_as_read_only() -> Result<()> {
+    const FIRST: &str = "/api/smb/users/LOCAL/shares/first/access";
+    const SECOND: &str = "/api/smb/users/local/shares/second/access";
+
+    let temporary = tempfile::tempdir()?;
+    let first = temporary.path().join("first");
+    let second = temporary.path().join("second");
+    fs::create_dir(&first)?;
+    fs::create_dir(&second)?;
+    let config = temporary.path().join("config");
+    let store = ConfigStore::open(&config)?;
+    let executable = build_fixture(temporary.path()).await?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash("Fixture-smb-share$123", 4)?,
+            "sessionSecret": "fixture-session-secret-for-smb-shares"
+        }),
+    )?;
+    let reserved = TcpListener::bind("127.0.0.1:0").await?;
+    let smb = reserved.local_addr()?;
+    let mut document = json!({
+        "enable": true,
+        "port": smb.port(),
+        "smbdPath": executable,
+        "users": [{
+            "name": "local",
+            "password": FIXTURE_PASSWORD,
+            "remark": "stable",
+            "mounts": [{"name": "first", "path": first}, {"name": "second", "path": second}]
+        }]
+    });
+    store.save("smb", &document)?;
+    let tokens = TokenManager::open(store.clone(), ["smb".into()], Instant::now())?;
+    let authorization = |scope: &str| -> Result<String> {
+        let (_, token) = tokens.create(
+            TokenInput {
+                name: format!("smb-{scope}"),
+                scopes: vec![format!("smb:{scope}")],
+                disabled: false,
+                expires_at: None,
+                group: None,
+            },
+            OffsetDateTime::now_utc(),
+        )?;
+        Ok(format!("Bearer {token}"))
+    };
+    let read = authorization("read")?;
+    let write = authorization("write")?;
+    drop(tokens);
+    drop(reserved);
+
+    let (mut fgate, _stderr, admin) = start_fgate(&config).await?;
+    wait_for_smb(admin, smb, &read, false, 2).await?;
+    let rendered = config.join("smb/smb.conf");
+    let loaded = fs::read_to_string(&rendered)?;
+    assert_eq!(rendered_read_only(&loaded, "first"), Some("no"));
+    assert_eq!(rendered_read_only(&loaded, "second"), Some("no"));
+    assert_eq!(
+        api(admin, Method::GET, FIRST, None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let observe = async |admin, path: &str| -> Result<Value> {
+        let (status, data) = api(admin, Method::GET, path, Some(&read)).await?;
+        assert_eq!(status, StatusCode::OK);
+        Ok(serde_json::from_slice(&data)?)
+    };
+    let initial = observe(admin, FIRST).await?;
+    assert_eq!(
+        initial,
+        json!({"savedReadOnly":false,"loadedReadOnly":false,"revision":initial["revision"]})
+    );
+    assert_eq!(
+        initial["revision"]
+            .as_str()
+            .context("share revision")?
+            .len(),
+        43
+    );
+    let request = |view: &Value, read_only| {
+        json!({"revision": view["revision"], "readOnly": read_only}).to_string()
+    };
+    let body = request(&initial, true);
+    let downgrade = request(&initial, false);
+    let oversized = format!("{body}{}", " ".repeat(1024));
+    let before = store.load_raw("smb")?;
+    let history = store.versions("smb")?.len();
+    for (path, auth, body, expected) in [
+        (FIRST, None, body.as_str(), StatusCode::UNAUTHORIZED),
+        (
+            FIRST,
+            Some(read.as_str()),
+            body.as_str(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            SECOND,
+            Some(write.as_str()),
+            body.as_str(),
+            StatusCode::PRECONDITION_FAILED,
+        ),
+        (
+            FIRST,
+            Some(write.as_str()),
+            downgrade.as_str(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            FIRST,
+            Some(write.as_str()),
+            oversized.as_str(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        assert_eq!(
+            api_with_body(admin, Method::PUT, path, auth, Some(body))
+                .await?
+                .0,
+            expected
+        );
+    }
+    assert_eq!(store.load_raw("smb")?, before);
+    assert_eq!(store.versions("smb")?.len(), history);
+
+    document["users"][0]["remark"] = json!("edited");
+    store.save("smb", &document)?;
+    assert_eq!(
+        api_with_body(admin, Method::PUT, FIRST, Some(&write), Some(&body))
+            .await?
+            .0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    let refreshed = observe(admin, FIRST).await?;
+    let body = request(&refreshed, true);
+    let (status, data) =
+        api_with_body(admin, Method::PUT, FIRST, Some(&write), Some(&body)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&data)?,
+        json!({"readOnly":true})
+    );
+    document["users"][0]["mounts"][0]["readOnly"] = json!(true);
+    assert_eq!(store.load("smb")?, fg_config::Loaded::Found(document));
+    assert_eq!(fs::read_to_string(&rendered)?, loaded);
+
+    let staged = observe(admin, FIRST).await?;
+    assert_eq!(staged["savedReadOnly"], true);
+    assert_eq!(staged["loadedReadOnly"], false);
+    let sibling = observe(admin, SECOND).await?;
+    assert_eq!(sibling["savedReadOnly"], false);
+    assert_eq!(sibling["loadedReadOnly"], false);
+    assert_eq!(
+        api_with_body(admin, Method::PUT, FIRST, Some(&write), Some(&body))
+            .await?
+            .0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    let history = store.versions("smb")?.len();
+    let idempotent = request(&staged, true);
+    assert_eq!(
+        api_with_body(admin, Method::PUT, FIRST, Some(&write), Some(&idempotent))
+            .await?
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(store.versions("smb")?.len(), history);
+    stop_fgate(&mut fgate, smb).await?;
+
+    let (mut fgate, _stderr, admin) = start_fgate(&config).await?;
+    wait_for_smb(admin, smb, &read, false, 2).await?;
+    let conf = fs::read_to_string(&rendered)?;
+    assert_eq!(rendered_read_only(&conf, "first"), Some("yes"));
+    assert_eq!(rendered_read_only(&conf, "second"), Some("no"));
+    let restarted = observe(admin, FIRST).await?;
+    assert_eq!(restarted["savedReadOnly"], true);
+    assert_eq!(restarted["loadedReadOnly"], true);
+    assert_ne!(restarted["revision"], staged["revision"]);
+    stop_fgate(&mut fgate, smb).await?;
+    Ok(())
+}
+
+fn rendered_read_only<'a>(conf: &'a str, share: &str) -> Option<&'a str> {
+    let header = format!("[{share}]\n");
+    let (_, section) = conf.split_once(header.as_str())?;
+    section
+        .lines()
+        .take_while(|line| !line.starts_with('['))
+        .find_map(|line| line.trim().strip_prefix("read only = "))
 }

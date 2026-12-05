@@ -8,7 +8,7 @@ use std::{
 };
 
 use flate2::read::GzDecoder;
-use time::format_description::well_known::Rfc3339;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
     Entry, Filter, Level, LogHandle, Logs, MAX_FILE_BYTES, MAX_JSON_LINE, MAX_LINES,
@@ -75,6 +75,37 @@ impl Logs {
 }
 
 impl LogHandle {
+    /// Returns the earliest and latest timestamps of one exact source in a retained snapshot.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the snapshot cannot be read, or `BrokenPipe` when cancelled.
+    pub fn source_window(
+        &self,
+        module: Module,
+        source: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<Option<(OffsetDateTime, OffsetDateTime)>> {
+        let mut bounds: Option<(OffsetDateTime, OffsetDateTime)> = None;
+        if cancelled() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.snapshot(module, 0, 0)?
+            .visit::<false>(&Filter::default(), &cancelled, |row| {
+                if cancelled() {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                let entry = row.entry();
+                if entry.source == source {
+                    let time = entry.time;
+                    bounds = Some(bounds.map_or((time, time), |(earliest, latest)| {
+                        (earliest.min(time), latest.max(time))
+                    }));
+                }
+                Ok(true)
+            })?;
+        Ok(bounds)
+    }
+
     /// Returns the latest matches in sequence order. A zero limit reads only memory.
     pub fn query(
         &self,

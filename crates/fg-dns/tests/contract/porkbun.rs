@@ -104,9 +104,14 @@ impl Fake {
                     );
                 }
                 // ID 唯一（同名多条记录各自一条）。
-                let id = format!("n{}-{name}", recs.len());
+                let id = recs
+                    .iter()
+                    .filter_map(|r| r["id"].as_str()?.parse::<u64>().ok())
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
                 recs.push(serde_json::json!({
-                    "id": id,
+                    "id": id.to_string(),
                     "name": name,
                     "type": body["type"],
                     "content": body["content"],
@@ -123,6 +128,23 @@ impl Fake {
                     {
                         r["content"] = body["content"].clone();
                     }
+                }
+                FakeResponse::json(200, r#"{"status":"SUCCESS"}"#)
+            }
+            "edit" => {
+                let mut recs = self.records.lock().expect("records");
+                let Some(record) = recs.iter_mut().find(|r| r["id"] == parts[2]) else {
+                    return FakeResponse::json(
+                        404,
+                        r#"{"status":"ERROR","message":"Record not found."}"#,
+                    );
+                };
+                if let Some(content) = body.get("content") {
+                    record["content"] = content.clone();
+                }
+                if let Some(ttl) = body.get("ttl") {
+                    record["ttl"] =
+                        serde_json::json!(ttl.as_u64().expect("numeric TTL").to_string());
                 }
                 FakeResponse::json(200, r#"{"status":"SUCCESS"}"#)
             }
@@ -177,7 +199,7 @@ async fn porkbun_upsert_request_contract() {
         assert_eq!(body["content"], "203.0.113.1");
         assert_eq!(body["ttl"], "600");
     }
-    // 值变化：editByNameType 只更新 content 与 ttl。
+    // 值变化通过记录 ID 更新，仅提交修改字段。
     let action = p
         .upsert(&rec("example.com", "vpn", RecordType::A, "203.0.113.2"))
         .await
@@ -186,11 +208,13 @@ async fn porkbun_upsert_request_contract() {
     let edit = srv
         .requests()
         .iter()
-        .find(|r| r.path == "/dns/editByNameType/example.com/A/vpn")
+        .find(|r| r.path == "/dns/edit/example.com/1")
         .expect("edit")
         .body_json();
     assert_eq!(edit["content"], "203.0.113.2");
-    assert_eq!(edit["ttl"], "600");
+    assert_eq!(edit["ttl"], 600);
+    assert!(edit.get("name").is_none());
+    assert!(edit.get("type").is_none());
 }
 
 #[tokio::test]
@@ -378,4 +402,95 @@ async fn porkbun_delete_targets() {
     let recs = f.records.lock().expect("records");
     assert_eq!(recs.len(), 1);
     assert_eq!(recs[0]["id"], "1");
+}
+
+#[tokio::test]
+async fn porkbun_upsert_preserves_siblings_and_rejects_ambiguous_changes() {
+    let f = Fake::new(vec![
+        serde_json::json!({"id":"1","name":"nas.example.com","type":"A","content":"192.0.2.1","ttl":"600"}),
+        serde_json::json!({"id":"2","name":"nas.example.com","type":"A","content":"192.0.2.2","ttl":"600"}),
+    ]);
+    let srv = FakeServer::start(f.clone().into_handler()).await;
+    let p = provider(&srv.url());
+    let err = p
+        .upsert(&rec("example.com", "nas", RecordType::A, "192.0.2.3"))
+        .await
+        .expect_err("multiple values with no unique target");
+    assert_eq!(err.kind, ProviderErrorKind::InvalidInput);
+    assert_eq!(srv.requests().len(), 1);
+
+    let mut desired = rec("example.com", "nas", RecordType::A, "192.0.2.2");
+    assert_eq!(
+        p.upsert(&desired).await.expect("same value"),
+        UpsertAction::Unchanged
+    );
+    desired.ttl = 900;
+    assert_eq!(
+        p.upsert(&desired).await.expect("edit TTL"),
+        UpsertAction::Updated
+    );
+    let requests = srv.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[3].path, "/dns/edit/example.com/2");
+    let edit = requests[3].body_json();
+    assert_eq!(edit["ttl"], 900);
+    assert!(edit.get("content").is_none());
+    let records = f.records.lock().expect("records");
+    assert_eq!(records[0]["content"], "192.0.2.1");
+    assert_eq!(records[0]["ttl"], "600");
+    assert_eq!(records[1]["content"], "192.0.2.2");
+    assert_eq!(records[1]["ttl"], "900");
+}
+
+#[tokio::test]
+async fn porkbun_refuses_invalid_scoped_record_inventory_before_mutation() {
+    for response in [
+        r#"{"status":"SUCCESS"}"#,
+        r#"{"status":"SUCCESS","records":[{"id":"1","name":"sibling.example.com","type":"A","content":"192.0.2.1","ttl":"600"}]}"#,
+        r#"{"status":"SUCCESS","records":[{"id":"invalid","name":"nas.example.com","type":"A","content":"192.0.2.1","ttl":"600"}]}"#,
+        r#"{"status":"SUCCESS","records":[{"id":"1","name":"nas.example.com","type":"A","content":"192.0.2.1","ttl":"600"},{"id":"1","name":"nas.example.com","type":"A","content":"192.0.2.2","ttl":"600"}]}"#,
+    ] {
+        let srv = FakeServer::start(move |_| FakeResponse::json(200, response)).await;
+        let p = provider(&srv.url());
+        let err = p
+            .upsert(&rec("example.com", "nas", RecordType::A, "192.0.2.3"))
+            .await
+            .expect_err("invalid provider inventory");
+        assert_eq!(err.kind, ProviderErrorKind::Parse);
+        let requests = srv.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].path,
+            "/dns/retrieveByNameType/example.com/A/nas"
+        );
+    }
+}
+
+#[tokio::test]
+async fn porkbun_apex_txt_cleanup_uses_exact_owner_and_full_list_fallback() {
+    let f = Fake::new(vec![
+        serde_json::json!({"id":"1","name":"Example.com.","type":"TXT","content":"\"v1\"","ttl":"600"}),
+        serde_json::json!({"id":"2","name":"example.com","type":"TXT","content":"v2","ttl":"600"}),
+        serde_json::json!({"id":"3","name":"sibling.example.com","type":"TXT","content":"v1","ttl":"600"}),
+    ]);
+    *f.hide_by_name.lock().expect("hide") = true;
+    let srv = FakeServer::start(f.clone().into_handler()).await;
+    let p = provider(&srv.url());
+    p.delete_txt("example.com", "@", "v1")
+        .await
+        .expect("apex cleanup");
+    let requests = srv.requests();
+    let paths: Vec<_> = requests.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/dns/retrieveByNameType/example.com/TXT",
+            "/dns/retrieve/example.com",
+            "/dns/delete/example.com/1"
+        ]
+    );
+    let records = f.records.lock().expect("records");
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["id"], "2");
+    assert_eq!(records[1]["id"], "3");
 }

@@ -20,6 +20,8 @@ use fg_smb::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
+mod share_access;
+
 const MAX_REMARK_CHARS: usize = 256;
 const ENCRYPTION_PATH: &str = "/api/smb/settings/encryption";
 const ENCRYPTION_BODY_BYTES: u64 = 1024;
@@ -47,6 +49,7 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
     let status = module.runtime();
     let restart = status.clone();
     let workers = Arc::new(Semaphore::new(2));
+    let router = share_access::mount(router, settings.clone(), workers.clone());
     let encryption_settings = settings.clone();
     let encryption_workers = workers.clone();
     router

@@ -33,6 +33,7 @@ const CANDIDATE_PATH: &str = "/api/system/restore/candidate";
 const CANDIDATE_RECHECK_PATH: &str = "/api/system/restore/candidate/recheck";
 const SETTINGS_PATH: &str = "/api/backup/settings";
 const RETENTION_PATH: &str = "/api/backup/retention-preview";
+const ASYNC_RUN_PATH: &str = "/api/backup/run-async";
 const PREFLIGHT_PASSWORD: &str = "fixture-encrypted-归档-password";
 const LEGACY_FIXTURE_PASSWORD: &str = "fixture-legacy-preflight";
 
@@ -69,6 +70,103 @@ const LEGACY_FIXTURE_HEX: &str = concat!(
     "29eb00f636a7a34839744933959b8ea069f1a629c5f0e2338253de692364a7ddcf5ead7b",
     "f94b66e8e7489b9b558f83999c3a3e999814b06e791aa91df17e05d968e520c11589",
 );
+
+#[tokio::test]
+async fn asynchronous_local_backup_reports_the_admitted_run_after_disconnect() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save("storage", &json!({}))?;
+    store.save("backup", &json!({"settings": {"enable": false}}))?;
+    drop(AccountManager::open(
+        store.clone(),
+        Some("Fixture-backup$123"),
+    )?);
+    let tokens = TokenManager::open(store, ["backup".into()], Instant::now())?;
+    let (_, reader) = tokens.create(
+        TokenInput {
+            name: "reader".into(),
+            scopes: vec!["backup:read".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    let (_, writer) = tokens.create(
+        TokenInput {
+            name: "writer".into(),
+            scopes: vec!["backup:write".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    drop(tokens);
+
+    let (mut child, address, _logs) = start_backup(directory.path(), &[]).await?;
+    let request = |method: Method, path: &str, token: Option<&str>| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, address.to_string())
+            .header(header::CONNECTION, "close");
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        request.body(Full::new(Bytes::new()))
+    };
+    for (token, code) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(reader.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        let (response, _) =
+            send_once(address, request(Method::POST, ASYNC_RUN_PATH, token)?).await?;
+        assert_eq!(response.status, code);
+    }
+    assert!(!directory.path().join("backups").exists());
+
+    let (response, bytes) = send_once(
+        address,
+        request(Method::POST, ASYNC_RUN_PATH, Some(&writer))?,
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::ACCEPTED);
+    assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
+    let receipt: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(receipt.as_object().context("backup receipt")?.len(), 2);
+    let run_id = receipt["runId"].as_str().context("admitted run ID")?;
+    assert_eq!(run_id.len(), 32);
+    let finished = timeout(DEADLINE, async {
+        loop {
+            let (response, bytes) = send_once(
+                address,
+                request(Method::GET, "/api/backup/status", Some(&reader))?,
+            )
+            .await?;
+            assert_eq!(response.status, StatusCode::OK);
+            let status: Value = serde_json::from_slice(&bytes)?;
+            if status["running"] == true {
+                assert_eq!(status["activeRun"]["runId"], run_id);
+                assert_eq!(status["activeRun"]["startedAt"], receipt["startedAt"]);
+            } else if status["lastRun"]["runId"] == run_id {
+                assert!(status["activeRun"].is_null());
+                break Ok::<_, anyhow::Error>(status["lastRun"].clone());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    assert_eq!(finished["startedAt"], receipt["startedAt"]);
+    assert_eq!(finished["trigger"], "manual");
+    assert_eq!(finished["ok"], true);
+    let name = finished["entry"]["name"]
+        .as_str()
+        .context("published archive")?;
+    let archive = std::fs::read(directory.path().join("backups").join(name))?;
+    unpack_and_validate(&archive)?;
+    stop_backup(&mut child).await
+}
 
 #[tokio::test]
 async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() -> Result<()> {

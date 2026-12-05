@@ -64,6 +64,28 @@ struct SourcePage {
     has_more: Option<bool>,
 }
 
+#[derive(Deserialize)]
+struct SourceWindow {
+    earliest: Option<String>,
+    latest: Option<String>,
+}
+
+impl SourceWindow {
+    fn label(self) -> Result<String, Error> {
+        match (self.earliest, self.latest) {
+            (None, None) => Ok("此来源当前没有保留记录。".into()),
+            (Some(earliest), Some(latest))
+                if source_time_key(&earliest)
+                    .zip(source_time_key(&latest))
+                    .is_some_and(|(start, end)| start <= end) =>
+            {
+                Ok(format!("保留日志时间（UTC）：{earliest} 至 {latest}"))
+            }
+            _ => Err(Error::BadResponse),
+        }
+    }
+}
+
 impl SourcePage {
     fn from_response(
         records: Vec<SourceRecord>,
@@ -436,7 +458,28 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
             })
         }
     });
-    let busy = Memo::new(move |_| sources.pending().get() || records.pending().get());
+    let window = Action::new_local(move |index: &usize| {
+        let path = encoded_source(*index).map(|source| format!("api/logs/window?source={source}"));
+        async move {
+            let result = match path {
+                Some(path) => api::get::<SourceWindow>(&path)
+                    .await
+                    .and_then(SourceWindow::label),
+                None => Err(Error::BadResponse),
+            };
+            if let Err(Error::Http(code @ (401 | 403))) = &result {
+                batch(|| {
+                    let _ = sources.value().try_set(Some(Err(Error::Http(*code))));
+                    let _ = selected.try_set(None);
+                    let _ = snapshot.try_set(None);
+                });
+            }
+            result
+        }
+    });
+    let busy = Memo::new(move |_| {
+        sources.pending().get() || records.pending().get() || window.pending().get()
+    });
     let stale = Memo::new(move |_| {
         records.pending().get()
             || records
@@ -457,6 +500,7 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                 selected.set(Some(index));
                 filter.set(SourceFilter::default());
                 snapshot.set(None);
+                window.value().set(None);
             }
             let next_filter = filter.get_untracked();
             let notice = next_filter.validation_notice();
@@ -491,6 +535,7 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                                 validation.set(None);
                                 snapshot.set(None);
                                 records.value().set(None);
+                                window.value().set(None);
                                 sources.dispatch(());
                             });
                         }
@@ -516,6 +561,25 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                 <div id="log-source-records" aria-live="polite">
                     {move || selected.get().and_then(|index| SOURCE_LABELS.get(index).map(|&(_, label)| (index, label))).map(|(index, label)| view! {
                         <h3>{format!("保留记录 · {label}")}</h3>
+                        <button type="button" class="quiet" disabled=move || busy.get()
+                            on:click=move |_| {
+                                if !busy.get_untracked() && selected.get_untracked() == Some(index) {
+                                    window.value().set(None);
+                                    window.dispatch(index);
+                                }
+                            }>
+                            "查看保留时间范围"
+                        </button>
+                        {move || {
+                            if window.pending().get() {
+                                return status("正在核对保留时间范围…").into_any();
+                            }
+                            window.value().with(|result| match result.as_ref() {
+                                Some(Ok(label)) => view! { <p class="help" role="status">{label.clone()}</p> }.into_any(),
+                                Some(Err(error)) => status(notice(error)).into_any(),
+                                None => ().into_any(),
+                            })
+                        }}
                         <div class="list-toolbar">
                             <label for="log-source-level">"日志级别"</label>
                             <select id="log-source-level" prop:value=move || filter.with(|filter| filter.level.map_or("", SourceLevel::key))
@@ -734,6 +798,30 @@ fn status(message: &'static str) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_source_window_requires_a_pair_of_ordered_utc_times() {
+        let bounds = |earliest: Option<&str>, latest: Option<&str>| SourceWindow {
+            earliest: earliest.map(str::to_owned),
+            latest: latest.map(str::to_owned),
+        };
+        let start = "2026-12-01T00:00:00.000000001Z";
+        let end = "2026-12-01T00:00:00.1+00:00";
+        assert!(
+            bounds(Some(start), Some(end))
+                .label()
+                .unwrap()
+                .contains(start)
+        );
+        assert!(bounds(None, None).label().is_ok());
+        for invalid in [
+            bounds(Some(end), Some(start)),
+            bounds(Some(start), None),
+            bounds(Some("2026-12-01T00:00:00+01:00"), Some(end)),
+        ] {
+            assert!(matches!(invalid.label(), Err(Error::BadResponse)));
+        }
+    }
 
     #[test]
     fn export_paths_use_the_fixed_source_and_only_selectable_exact_levels() {
