@@ -179,6 +179,7 @@ pub enum StagePasswordError {
     InvalidPassword,
     NotFound,
     UnsupportedPasswordScheme,
+    PreconditionFailed,
     Conflict,
     Unavailable,
 }
@@ -189,8 +190,17 @@ pub enum StageCreateError {
     InvalidPassword,
     InvalidRoot,
     AlreadyExists,
+    PreconditionFailed,
     Conflict,
     Unavailable,
+}
+
+/// Redacted counts for the saved and loaded shared-account configurations.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StagingStatus {
+    pub saved_users: usize,
+    pub loaded_users: usize,
+    pub pending: bool,
 }
 
 impl fmt::Display for SaveError {
@@ -757,6 +767,36 @@ impl FileUsersStore {
             .clone()
     }
 
+    /// Reads the saved configuration for a caller-provided opaque revision and
+    /// reports its relationship to the loaded account snapshot.
+    ///
+    /// # Errors
+    /// Returns an error when the saved or loaded configuration is invalid.
+    pub fn staging_status<T>(
+        &self,
+        revision: impl FnOnce(Option<&[u8]>) -> T,
+    ) -> anyhow::Result<(StagingStatus, T)> {
+        let state = self.state.read().expect("fileusers state poisoned");
+        anyhow::ensure!(state.broken_error.is_none(), "invalid loaded file users");
+        let raw = self.store.load_raw(CONFIG_NAME)?;
+        let saved: FileUsers = raw
+            .as_deref()
+            .map(serde_json::from_slice)
+            .transpose()?
+            .unwrap_or_default();
+        anyhow::ensure!(
+            validate_users(&saved.users, false).is_empty(),
+            "invalid saved file users"
+        );
+        let status = StagingStatus {
+            saved_users: saved.users.len(),
+            loaded_users: state.config.users.len(),
+            pending: saved != state.config,
+        };
+        drop(state);
+        Ok((status, revision(raw.as_deref())))
+    }
+
     /// Stages a read-only, single-root user without publishing credentials
     /// to the active services. Existing users and settings remain intact.
     pub fn stage_read_only_user(
@@ -764,6 +804,21 @@ impl FileUsersStore {
         name: &str,
         password: &str,
         path: &Path,
+    ) -> Result<(), StageCreateError> {
+        self.stage_read_only_user_if(name, password, path, |_| true)
+    }
+
+    /// Stages an account only if the exact saved snapshot passes `matches`.
+    ///
+    /// # Errors
+    /// Returns an error for invalid inputs, a rejected snapshot, conflicting
+    /// names in the saved or active accounts, or a failed save.
+    pub fn stage_read_only_user_if(
+        &self,
+        name: &str,
+        password: &str,
+        path: &Path,
+        matches: impl FnOnce(Option<&[u8]>) -> bool,
     ) -> Result<(), StageCreateError> {
         if name.is_empty()
             || name.trim() != name
@@ -779,6 +834,9 @@ impl FileUsersStore {
             .store
             .load_raw(CONFIG_NAME)
             .map_err(|_| StageCreateError::Unavailable)?;
+        if !matches(raw.as_deref()) {
+            return Err(StageCreateError::PreconditionFailed);
+        }
         let mut config: FileUsers = match raw.as_deref() {
             Some(bytes) => {
                 serde_json::from_slice(bytes).map_err(|_| StageCreateError::Unavailable)?
@@ -809,6 +867,15 @@ impl FileUsersStore {
             read_only: true,
             ..SharedUser::default()
         });
+        let state = self.state.read().expect("fileusers state poisoned");
+        if state
+            .config
+            .users
+            .iter()
+            .any(|user| user.name.to_lowercase() == lower)
+        {
+            return Err(StageCreateError::AlreadyExists);
+        }
         self.store
             .save_if_unchanged(CONFIG_NAME, raw.as_deref(), &config)
             .map_err(|_| StageCreateError::Unavailable)?
@@ -893,14 +960,31 @@ impl FileUsersStore {
     /// Stages a password for an existing bcrypt account. Plaintext accounts
     /// stay unchanged because SMB may use them to derive its NT hashes.
     pub fn stage_password(&self, name: &str, password: &str) -> Result<(), StagePasswordError> {
+        self.stage_password_if(name, password, |_| true)
+    }
+
+    /// Stages a bcrypt password only if the exact saved snapshot passes `matches`.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid password, missing account, unsupported
+    /// password scheme, rejected snapshot, or failed save.
+    pub fn stage_password_if(
+        &self,
+        name: &str,
+        password: &str,
+        matches: impl FnOnce(Option<&[u8]>) -> bool,
+    ) -> Result<(), StagePasswordError> {
         if !valid_staged_password(password) {
             return Err(StagePasswordError::InvalidPassword);
         }
         let raw = self
             .store
             .load_raw(CONFIG_NAME)
-            .map_err(|_| StagePasswordError::Unavailable)?
-            .ok_or(StagePasswordError::NotFound)?;
+            .map_err(|_| StagePasswordError::Unavailable)?;
+        if !matches(raw.as_deref()) {
+            return Err(StagePasswordError::PreconditionFailed);
+        }
+        let raw = raw.ok_or(StagePasswordError::NotFound)?;
         let mut config: FileUsers =
             serde_json::from_slice(&raw).map_err(|_| StagePasswordError::Unavailable)?;
         if !validate_users(&config.users, false).is_empty() {
@@ -1480,10 +1564,19 @@ mod tests {
                 Err(StagePasswordError::InvalidPassword),
             );
         }
-        assert_eq!(cfg.load_raw(CONFIG_NAME).unwrap(), Some(before));
+        assert_eq!(
+            active.stage_password_if("ALICE", "replacement-secret", |_| false),
+            Err(StagePasswordError::PreconditionFailed),
+        );
+        assert_eq!(
+            cfg.load_raw(CONFIG_NAME).unwrap().as_deref(),
+            Some(before.as_slice())
+        );
 
         active
-            .stage_password("ALICE", "replacement-secret")
+            .stage_password_if("ALICE", "replacement-secret", |raw| {
+                raw == Some(before.as_slice())
+            })
             .unwrap();
         assert_eq!(active.snapshot(), expected);
         let Loaded::Found(mut staged) = cfg.load::<FileUsers>(CONFIG_NAME).unwrap() else {
@@ -1502,6 +1595,55 @@ mod tests {
             .password
             .clone_from(&expected.users[0].password);
         assert_eq!(staged, expected);
+    }
+
+    #[test]
+    fn staging_uses_exact_saved_bytes_and_refuses_a_loaded_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = test_store(&temp.path().join("config"));
+        let share = temp.path().join("share");
+        fs::create_dir(&share).unwrap();
+        cfg.save(
+            CONFIG_NAME,
+            &FileUsers {
+                users: vec![sample_user("Alice", "legacy-secret", &share)],
+                self_service_password: false,
+            },
+        )
+        .unwrap();
+        let active = FileUsersStore::load_with_options(
+            cfg.clone(),
+            Arc::new(Throttle::new()),
+            Arc::new(FailureReporter::default()),
+            4,
+            Arc::new(SystemTime::now),
+        )
+        .unwrap();
+        let (status, observed) = active
+            .staging_status(|raw| raw.unwrap().to_owned())
+            .unwrap();
+        assert!(!status.pending);
+        let mut reserialized = observed.clone();
+        reserialized.extend_from_slice(b"\n ");
+        cfg.write_raw(CONFIG_NAME, &reserialized).unwrap();
+        let (status, _) = active.staging_status(|_| ()).unwrap();
+        assert!(!status.pending);
+        assert_eq!(
+            active.stage_read_only_user_if("Bob", "replacement-secret", &share, |raw| raw
+                == Some(&observed)),
+            Err(StageCreateError::PreconditionFailed),
+        );
+        assert_eq!(cfg.load_raw(CONFIG_NAME).unwrap(), Some(reserialized));
+
+        cfg.save(CONFIG_NAME, &FileUsers::default()).unwrap();
+        let saved = cfg.load_raw(CONFIG_NAME).unwrap();
+        assert_eq!(
+            active.stage_read_only_user_if("ALICE", "replacement-secret", &share, |raw| raw
+                == saved.as_deref()),
+            Err(StageCreateError::AlreadyExists),
+        );
+        assert_eq!(cfg.load_raw(CONFIG_NAME).unwrap(), saved);
+        assert!(active.check("alice", "legacy-secret").is_ok());
     }
 
     #[test]

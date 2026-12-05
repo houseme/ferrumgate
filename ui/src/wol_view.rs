@@ -37,12 +37,16 @@ struct Readiness {
     wake_available: bool,
     outbound_restricted: bool,
     ready: bool,
+    last_reachability: Option<RecentReachability>,
 }
 
 impl Readiness {
     fn validate(self) -> Result<Self, Error> {
         if (self.wake_available && !self.enable)
             || self.ready != (self.wake_available && !self.outbound_restricted)
+            || self.last_reachability.as_ref().is_some_and(|observation| {
+                !self.enable || self.outbound_restricted || observation.age_seconds >= 30
+            })
         {
             return Err(Error::BadResponse);
         }
@@ -92,6 +96,9 @@ impl Selection {
             return None;
         }
         let path = device_path(&self.key, "status")?;
+        if let ReadinessRead::Ready(readiness) = &mut self.outcome {
+            readiness.last_reachability = None;
+        }
         self.reachability = ReachabilityRead::Pending;
         Some(path)
     }
@@ -126,6 +133,31 @@ enum Reachability {
     Reachable,
     Unreachable,
     Unknown { reason: UnknownReason },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecentReachability {
+    #[serde(flatten)]
+    status: ObservedStatus,
+    age_seconds: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+enum ObservedStatus {
+    Reachable,
+    Unreachable,
+}
+
+impl RecentReachability {
+    fn notice(&self) -> String {
+        let outcome = match self.status {
+            ObservedStatus::Reachable => "TCP 端点可达",
+            ObservedStatus::Unreachable => "TCP 端点不可达",
+        };
+        format!("读取时为 {} 秒前 · {outcome}", self.age_seconds)
+    }
 }
 
 #[derive(Deserialize)]
@@ -458,11 +490,16 @@ fn readiness_view(
             } else {
                 "未就绪"
             };
+            let recent = state.last_reachability.as_ref().map(|observation| {
+                let notice = observation.notice();
+                view! { <div><dt>"最近可达性观测"</dt><dd>{notice}</dd></div> }
+            });
             view! {
                 <dl class="perf-card-body perf-readings">
                     <div><dt>"配置就绪状态"</dt><dd>{ready}</dd></div>
                     <div><dt>"唤醒配置"</dt><dd>{config}</dd></div>
                     <div><dt>"读取时出站策略"</dt><dd>{policy}</dd></div>
+                    {recent}
                 </dl>
             }
             .into_any()
@@ -540,6 +577,7 @@ mod tests {
                 wake_available: true,
                 outbound_restricted: false,
                 ready: true,
+                last_reachability: None,
             }),
             reachability: ReachabilityRead::NotChecked,
         }
@@ -582,6 +620,39 @@ mod tests {
     }
 
     #[test]
+    fn readiness_accepts_an_optional_recent_observation_and_retires_it_on_a_new_check() {
+        let payload = serde_json::json!({
+            "enable": true,
+            "wakeAvailable": true,
+            "outboundRestricted": false,
+            "ready": true,
+            "lastReachability": {"status": "reachable", "ageSeconds": 4}
+        });
+        let snapshot = serde_json::from_value::<Readiness>(payload.clone())
+            .expect("decode readiness")
+            .validate()
+            .expect("accept fresh observation");
+        assert_eq!(
+            snapshot.last_reachability.as_ref().unwrap().notice(),
+            "读取时为 4 秒前 · TCP 端点可达"
+        );
+        let mut selected = device_selection();
+        selected.outcome = ReadinessRead::Ready(snapshot);
+        assert!(selected.begin_reachability("Machine-12_B", true).is_some());
+        assert!(matches!(selected.outcome, ReadinessRead::Ready(readiness)
+            if readiness.last_reachability.is_none()));
+
+        let mut expired = payload;
+        expired["lastReachability"]["ageSeconds"] = serde_json::json!(30);
+        assert!(
+            serde_json::from_value::<Readiness>(expired)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
     fn readiness_flags_must_agree_with_the_startup_plan_and_outbound_policy() {
         let check = |enable, wake_available, outbound_restricted, ready| {
             Readiness {
@@ -589,6 +660,7 @@ mod tests {
                 wake_available,
                 outbound_restricted,
                 ready,
+                last_reachability: None,
             }
             .validate()
         };
@@ -645,6 +717,7 @@ mod tests {
             wake_available: false,
             outbound_restricted: false,
             ready: false,
+            last_reachability: None,
         });
         assert_eq!(
             selected.begin_reachability("Machine-12_B", true).as_deref(),
@@ -688,6 +761,7 @@ mod tests {
                 wake_available: false,
                 outbound_restricted: restricted,
                 ready: false,
+                last_reachability: None,
             });
             assert!(selected.begin_reachability("Machine-12_B", true).is_none());
         }

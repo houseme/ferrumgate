@@ -3,8 +3,8 @@
 use std::{
     collections::HashSet,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex, Weak},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, anyhow, ensure};
@@ -31,6 +31,7 @@ const MAX_TARGETS: usize = 4;
 const REMARK_MAX_CHARS: usize = 512;
 const WAKE_DEADLINE: Duration = Duration::from_secs(2);
 const STATUS_DEADLINE: Duration = Duration::from_secs(2);
+const REACHABILITY_FRESHNESS: Duration = Duration::from_secs(30);
 
 /// WoL management for static metadata, explicit unicast wake and reachability checks.
 #[derive(Clone)]
@@ -60,6 +61,8 @@ pub struct ManagedDevice {
     plan: Option<WakePlan>,
     #[serde(skip)]
     check_endpoint: Option<SocketAddr>,
+    #[serde(skip)]
+    last_reachability: Mutex<Option<ReachabilityObservation>>,
 }
 
 struct WakePlan {
@@ -78,7 +81,7 @@ pub enum ManagedWakeError {
     SendFailed,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 enum Reachability {
     Reachable,
@@ -86,13 +89,39 @@ enum Reachability {
     Unknown { reason: UnknownReason },
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum UnknownReason {
     Disabled,
     NoEligibleEndpoint,
     OutboundRestricted,
     TimedOut,
+}
+
+struct ReachabilityObservation {
+    outcome: Reachability,
+    observed: Instant,
+    policy: Weak<Settings>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecentReachability {
+    #[serde(flatten)]
+    outcome: Reachability,
+    age_seconds: u64,
+}
+
+impl ReachabilityObservation {
+    fn recent(&self, now: Instant, policy: &Arc<Settings>) -> Option<RecentReachability> {
+        let age = now.checked_duration_since(self.observed)?;
+        (age < REACHABILITY_FRESHNESS && self.policy.ptr_eq(&Arc::downgrade(policy))).then_some(
+            RecentReachability {
+                outcome: self.outcome,
+                age_seconds: age.as_secs(),
+            },
+        )
+    }
 }
 
 /// Result of staging presentation changes in the startup configuration.
@@ -144,6 +173,7 @@ impl ManagedWol {
                 } else {
                     None
                 },
+                last_reachability: Mutex::new(None),
             });
         }
 
@@ -165,7 +195,7 @@ impl ManagedWol {
         self.0.policy.has_changed().is_err() || self.0.policy.borrow().restrict_outbound
     }
 
-    /// Reports startup wake eligibility under the current outbound policy without probing the device.
+    /// Reports wake eligibility and, if fresh, the last explicit TCP check without probing.
     pub fn wake_readiness(&self, key: &str) -> Result<impl Serialize, ManagedWakeError> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
@@ -174,15 +204,28 @@ impl ManagedWol {
             wake_available: bool,
             outbound_restricted: bool,
             ready: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            last_reachability: Option<RecentReachability>,
         }
 
         let device = self.device(key)?;
-        let outbound_restricted = self.outbound_restricted();
+        let policy = self.0.policy.borrow();
+        let outbound_restricted = self.0.policy.has_changed().is_err() || policy.restrict_outbound;
+        let last_reachability = if outbound_restricted {
+            None
+        } else {
+            device
+                .last_reachability
+                .lock()
+                .ok()
+                .and_then(|recent| recent.as_ref()?.recent(Instant::now(), &policy))
+        };
         Ok(Readiness {
             enable: device.enable,
             wake_available: device.wake_available,
             outbound_restricted,
             ready: device.wake_available && !outbound_restricted,
+            last_reachability,
         })
     }
 
@@ -205,15 +248,32 @@ impl ManagedWol {
             .try_acquire()
             .map_err(|_| ManagedWakeError::Busy)?;
         let mut policy = self.0.policy.clone();
-        tokio::select! {
-            biased;
-            _ = policy.wait_for(|settings| settings.restrict_outbound) => unknown(UnknownReason::OutboundRestricted),
-            result = tokio::time::timeout(STATUS_DEADLINE, TcpStream::connect(endpoint)) => match result {
-                Ok(Ok(_)) => Ok(Reachability::Reachable),
-                Ok(Err(_)) => Ok(Reachability::Unreachable),
-                Err(_) => unknown(UnknownReason::TimedOut),
-            },
+        let snapshot = policy.borrow_and_update().clone();
+        if snapshot.restrict_outbound || policy.has_changed().is_err() {
+            return unknown(UnknownReason::OutboundRestricted);
         }
+        let outcome = tokio::select! {
+            biased;
+            _ = policy.wait_for(|settings| settings.restrict_outbound) => return unknown(UnknownReason::OutboundRestricted),
+            result = tokio::time::timeout(STATUS_DEADLINE, TcpStream::connect(endpoint)) => match result {
+                Ok(Ok(_)) => Reachability::Reachable,
+                Ok(Err(_)) => Reachability::Unreachable,
+                Err(_) => Reachability::Unknown { reason: UnknownReason::TimedOut },
+            },
+        };
+        if let Ok(mut last_reachability) = device.last_reachability.lock() {
+            *last_reachability = match outcome {
+                Reachability::Reachable | Reachability::Unreachable => {
+                    Some(ReachabilityObservation {
+                        outcome,
+                        observed: Instant::now(),
+                        policy: Arc::downgrade(&snapshot),
+                    })
+                }
+                Reachability::Unknown { .. } => None,
+            };
+        }
+        Ok(outcome)
     }
 
     /// Stages group changes for explicitly selected devices and leaves active wake plans intact.
@@ -538,6 +598,34 @@ fn local_check_endpoint(raw: &str) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tcp_observation_expires_and_is_bound_to_its_policy_snapshot() {
+        let settings = Arc::new(Settings::default());
+        let observed = Instant::now();
+        let observation = ReachabilityObservation {
+            outcome: Reachability::Reachable,
+            observed,
+            policy: Arc::downgrade(&settings),
+        };
+        let recent = observation
+            .recent(observed + Duration::from_secs(29), &settings)
+            .expect("observation is still fresh");
+        assert_eq!(
+            serde_json::to_value(recent).expect("observation can be serialized"),
+            serde_json::json!({"status":"reachable","ageSeconds":29})
+        );
+        assert!(
+            observation
+                .recent(observed + REACHABILITY_FRESHNESS, &settings)
+                .is_none()
+        );
+        assert!(
+            observation
+                .recent(observed, &Arc::new(Settings::default()))
+                .is_none()
+        );
+    }
 
     #[test]
     fn checks_require_one_explicit_private_or_loopback_endpoint() {

@@ -6,9 +6,13 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Result;
-use http_body_util::BodyExt;
-use hyper::{Response, StatusCode};
+use anyhow::{Context, Result};
+use futures_util::{StreamExt, stream};
+use http_body_util::{BodyExt, StreamBody};
+use hyper::{
+    Method, Response, StatusCode,
+    body::{Bytes, Frame},
+};
 use serde_json::json;
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
@@ -166,5 +170,76 @@ async fn directory_proxy_upload_idle_times_out_streams_and_replay_buffers() -> R
     assert!(response.starts_with("HTTP/1.1 200 "), "{response:?}");
     assert!(response.ends_with("\r\n\r\nabc"), "{response:?}");
     assert_eq!(completed.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn directory_proxy_upstream_body_idle_applies_to_only_the_configured_site() -> Result<()> {
+    let origin = Origin::spawn(|socket| {
+        serve_http(socket, |request| async move {
+            let (count, delay) = if request.uri().path() == "/paced" {
+                (4, Duration::from_millis(400))
+            } else {
+                (2, Duration::from_millis(1_600))
+            };
+            let frames = stream::iter(0..count).then(move |index| async move {
+                if index > 0 {
+                    sleep(delay).await;
+                }
+                Ok(Frame::data(Bytes::from_static(b"x")))
+            });
+            Response::builder()
+                .header("content-length", count)
+                .body(StreamBody::new(frames).boxed_unsync())
+                .expect("fixture response")
+        })
+    })
+    .await?;
+    let directory = tempfile::tempdir()?;
+    let upstream = format!("http://{}", origin.addr);
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&json!({
+            "settings":{"enable":true},
+            "listeners":[{"enable":true, "listenIp":"127.0.0.1", "port":0, "sites":[
+                {"domains":["bounded.test"], "siteType":"proxy", "targets":[upstream],
+                 "upstreamIdleReadSecs":1},
+                {"domains":["default.test"], "siteType":"proxy", "targets":[upstream]}
+            ]}]
+        }))?,
+    )?;
+    let gateway = Gateway::spawn_directory(directory).await?;
+    let mut client = http_client(connect(gateway.addr).await?).await?;
+    let reply = send(
+        &mut client,
+        request(Method::GET, "/", "bounded.test", full("")),
+    )
+    .await?;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let mut body = reply.into_body();
+    let prefix = timeout(DEADLINE, body.frame())
+        .await?
+        .context("upstream prefix")??
+        .into_data()
+        .expect("prefix data");
+    assert_eq!(prefix, "x");
+    assert!(
+        timeout(DEADLINE, body.frame())
+            .await?
+            .context("framing error after an upstream stall")?
+            .is_err()
+    );
+
+    let mut client = http_client(connect(gateway.addr).await?).await?;
+    // Progress resets the idle timer even when the total body transfer takes longer.
+    assert_eq!(
+        get(&mut client, "bounded.test", "/paced").await?,
+        (200, Bytes::from_static(b"xxxx"))
+    );
+    // A sibling site uses the original unbounded streaming behavior.
+    assert_eq!(
+        get(&mut client, "default.test", "/").await?,
+        (200, Bytes::from_static(b"xx"))
+    );
     Ok(())
 }

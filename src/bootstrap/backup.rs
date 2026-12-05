@@ -39,6 +39,9 @@ const UPLOAD_PREFLIGHT_RECHECK_PATH: &str = "/api/system/restore/preflight/reche
 const RESTORE_CANDIDATE_PATH: &str = "/api/system/restore/candidate";
 
 #[cfg(unix)]
+const RESTORE_LOCAL_CANDIDATE_PATH: &str = "/api/system/restore/candidate/local/{name}";
+
+#[cfg(unix)]
 const RESTORE_CANDIDATE_RECHECK_PATH: &str = "/api/system/restore/candidate/recheck";
 
 #[cfg(unix)]
@@ -100,6 +103,21 @@ struct LocalPreflightRecheck {
     configuration_revision: String,
     /// Account preservation policy selected for the preview.
     keep_account: bool,
+    /// Decryption password for an encrypted archive.
+    password: Option<String>,
+}
+
+#[cfg(unix)]
+#[derive(schemars::JsonSchema, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LocalRestoreCandidate {
+    /// Exact archive revision from the local backup listing.
+    #[schemars(length(min = 64, max = 64), regex(pattern = "^[0-9a-f]{64}$"))]
+    archive_revision: String,
+    /// SHA-256 from the local keep-account preflight.
+    archive_sha256: String,
+    /// Configuration revision from the same preflight.
+    configuration_revision: String,
     /// Decryption password for an encrypted archive.
     password: Option<String>,
 }
@@ -406,12 +424,11 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                             "sha256 must contain 64 hexadecimal digits",
                         ));
                     }
-                    if body.expected_revision.as_ref().is_some_and(|revision| {
-                        revision.len() != 64
-                            || !revision
-                                .bytes()
-                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                    }) {
+                    if body
+                        .expected_revision
+                        .as_deref()
+                        .is_some_and(|revision| !valid_archive_revision(revision))
+                    {
                         return Err(ApiError::new(
                             StatusCode::BAD_REQUEST,
                             "expectedRevision must contain 64 lowercase hexadecimal digits",
@@ -617,6 +634,7 @@ fn mount_restore_candidates(
         LocalBackupFields::Schedule,
     );
     let stage = manager.clone();
+    let stage_local = manager.clone();
     let inspect = manager.clone();
     let discard = manager.clone();
     let recheck = manager.clone();
@@ -651,6 +669,40 @@ fn mount_restore_candidates(
                         password,
                         &query.archive_sha256,
                         &query.configuration_revision,
+                    )
+                    .await
+                    .map_err(candidate_error)?;
+                Ok((StatusCode::CREATED, Json(candidate)))
+            },
+        )
+        .modeled_upload_route(
+            Method::POST,
+            RESTORE_LOCAL_CANDIDATE_PATH,
+            "Stage an observed local backup archive in memory for up to five minutes",
+            4 * 1024,
+            RouteModels::default()
+                .request::<LocalRestoreCandidate>()
+                .response::<fg_backup::RestoreCandidate>()
+                .response_status(StatusCode::CREATED)
+                .error_response(StatusCode::CONFLICT, "The archive, preview or candidate slot changed")
+                .error_response(StatusCode::PAYLOAD_TOO_LARGE, "The archive exceeds the restore candidate size limit")
+                .error_response(StatusCode::UNPROCESSABLE_ENTITY, "The archive requires a decryption password"),
+            move |axum::extract::Path(name): axum::extract::Path<String>,
+                  ApiJson(body): ApiJson<LocalRestoreCandidate>| async move {
+                validate_preview_identities(&body.archive_sha256, &body.configuration_revision)?;
+                if !valid_archive_revision(&body.archive_revision) {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "archiveRevision must contain 64 lowercase hexadecimal digits",
+                    ));
+                }
+                let candidate = stage_local
+                    .stage_local_restore(
+                        name,
+                        body.archive_revision,
+                        body.password,
+                        &body.archive_sha256,
+                        &body.configuration_revision,
                     )
                     .await
                     .map_err(candidate_error)?;
@@ -931,6 +983,14 @@ fn validate_preview_identities(
             "restore preview identities must contain 64 hexadecimal digits",
         ))
     }
+}
+
+#[cfg(unix)]
+fn valid_archive_revision(revision: &str) -> bool {
+    revision.len() == 64
+        && revision
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 #[cfg(unix)]

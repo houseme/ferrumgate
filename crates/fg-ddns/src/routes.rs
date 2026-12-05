@@ -16,6 +16,8 @@
 //! | GET | `/api/ddns/tasks` | — | `[TaskView]` (normalized, masked `credentials.secret`, read-only `status`) |
 //! | POST | `/api/ddns/tasks` | task draft in production, `Task` in the component router | staged `{"key":"…"}` in production, created `TaskView` in the component router |
 //! | GET | `/api/ddns/tasks-saved` | optional `offset`, `limit`, and `q` query | page of redacted task metadata in saved order |
+//! | GET | `/api/ddns/tasks/{key}/credentials/conditional` | — | provider and opaque revision for a disabled saved task |
+//! | PUT | `/api/ddns/tasks/{key}/credentials/conditional` | revision and replacement credentials | conditional staging for the next restart |
 //! | GET | `/api/ddns/tasks/{key}/saved` | — | redacted task metadata from the managed configuration file |
 //! | GET | `/api/ddns/tasks/{key}/saved/compare` | — | differences in saved and active task metadata |
 //! | GET | `/api/ddns/tasks/{key}/saved/records` | — | redacted record inventory in saved order |
@@ -102,6 +104,8 @@ use crate::{
     validate::{self, Problem, merge_credentials},
 };
 
+mod credentials;
+
 /// Writes the whole [`FileConfig`] to `ddns.json`.
 pub type PersistFn = Arc<dyn Fn(&FileConfig) -> anyhow::Result<()> + Send + Sync>;
 
@@ -148,6 +152,7 @@ pub(crate) fn mount_admin(
     store: Arc<ConfigStore>,
 ) -> ApiRouter {
     let worker = Arc::new(Semaphore::new(1));
+    let router = credentials::mount(router, store.clone(), worker.clone());
     let read_store = store.clone();
     let read_worker = worker.clone();
     let settings_store = store.clone();
@@ -421,7 +426,8 @@ pub(crate) fn mount_admin(
                     return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
                 }
                 with_managed_config(credentials_store, credentials_worker, move |store, raw, config| {
-                    let changed = stage_credentials(store, raw, config, &key, edit)?;
+                    let (index, task) = unique_managed_task(config.tasks, &key)?;
+                    let changed = stage_credentials(store, raw, index, task, edit)?;
                     Ok((json!({"ok": true}), changed))
                 }).await
             },
@@ -789,7 +795,7 @@ struct ManagedTaskDraft {
     remark: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ManagedCredentials {
     provider: String,
@@ -1538,11 +1544,10 @@ fn validate_staged_task(settings: Settings, task: Task) -> Result<(), ApiError> 
 fn stage_credentials(
     store: &ConfigStore,
     raw: &[u8],
-    config: FileConfig,
-    key: &str,
+    index: usize,
+    task: Task,
     edit: ManagedCredentials,
 ) -> Result<bool, ApiError> {
-    let (index, task) = unique_managed_task(config.tasks, key)?;
     let provider = task.provider.trim();
     if provider != edit.provider {
         return Err(ApiError::new(

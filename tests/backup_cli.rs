@@ -1544,7 +1544,76 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             check_recheck(&preserve, admin, plain.clone(), None, StatusCode::CONFLICT).await?;
             do_stage(&encrypted_stage, StatusCode::CONFLICT).await?;
         }
-        let staged = do_stage(&encrypted_stage, StatusCode::CREATED).await?;
+        let archive_revision = async || -> Result<String> {
+            let listed = candidate(
+                Method::GET,
+                "/api/backup/list",
+                admin,
+                Bytes::new(),
+                None,
+                StatusCode::OK,
+            )
+            .await?;
+            let listed: Value = serde_json::from_slice(&listed)?;
+            listed["backups"]
+                .as_array()
+                .context("local archive list")?
+                .iter()
+                .find(|entry| entry["name"] == encrypted_name)
+                .and_then(|entry| entry["archiveRevision"].as_str())
+                .map(str::to_owned)
+                .context("listed encrypted archive revision")
+        };
+        let local_stage = format!("{CANDIDATE_PATH}/local/{encrypted_name}");
+        let stage_local = async |identity, body: &Value, expected| {
+            candidate(
+                Method::POST,
+                &local_stage,
+                identity,
+                Bytes::from(body.to_string()),
+                None,
+                expected,
+            )
+            .await
+        };
+        let mut local_request = json!({
+            "archiveRevision": archive_revision().await?,
+            "archiveSha256": encrypted_digest,
+            "configurationRevision": saved_revision,
+        });
+        for (identity, status) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (
+                Some(("authorization", writer.as_str())),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Some(("cookie", viewer_cookie.as_str())),
+                StatusCode::FORBIDDEN,
+            ),
+            (admin, StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            stage_local(identity, &local_request, status).await?;
+        }
+        let replacement = archive_dir.join("replacement");
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&replacement)?
+            .write_all(&encrypted)?;
+        std::fs::rename(&replacement, &encrypted_path)?;
+        local_request["password"] = json!(PREFLIGHT_PASSWORD);
+        stage_local(admin, &local_request, StatusCode::CONFLICT).await?;
+        let current_revision = archive_revision().await?;
+        assert_ne!(local_request["archiveRevision"], current_revision);
+        local_request["archiveRevision"] = json!(current_revision);
+        for field in ["archiveSha256", "configurationRevision"] {
+            let mut stale = local_request.clone();
+            stale[field] = json!("0".repeat(64));
+            stage_local(admin, &stale, StatusCode::CONFLICT).await?;
+        }
+        let staged = stage_local(admin, &local_request, StatusCode::CREATED).await?;
         let staged: Value = serde_json::from_slice(&staged)?;
         let id = staged["candidateId"]
             .as_str()

@@ -1054,6 +1054,153 @@ async fn cron_cancels_only_the_observed_local_http_execution() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn cron_command_timeout_applies_to_future_runs_without_rearming() -> Result<()> {
+    const SIBLING: &str = "112345abcdef";
+    const LIST: &str = "/api/cron/tasks";
+    let backend = TcpListener::bind("127.0.0.1:0").await?;
+    let executable = command_fixture::sh_quote(&command_fixture::fixture());
+    let command = format!("{executable} hold {} & wait", backend.local_addr()?);
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash("Fixture-cron$123", 4)?,
+            "sessionSecret": "fixture-session-secret-for-cron-tests",
+        }),
+    )?;
+    let mut saved = serde_json::to_value(fg_cron::validate::normalize(serde_json::from_value(
+        json!({"tasks": [
+            {"key":TASK,"name":"bounded command","enable":true,"spec":"@every 1h",
+             "type":"command","command":command},
+            {"key":SIBLING,"name":"disabled HTTP fixture","spec":"@every 1h","type":"http",
+             "http":{"url":format!("http://{}/callback", backend.local_addr()?),"method":"GET"}}
+        ]}),
+    )?))?;
+    store.save("cron", &saved)?;
+    let raw = store.load_raw("cron")?;
+    let tokens = TokenManager::open(store.clone(), ["cron".into()], Instant::now())?;
+    let reader = token(&tokens, "read")?;
+    let writer = token(&tokens, "write")?;
+    drop(tokens);
+    let (mut child, admin) = start(directory.path(), &[]).await?;
+
+    let policy = format!("{LIST}/{TASK}/command-timeout");
+    let execution = format!("{LIST}/{TASK}/command-execution");
+    let read = || request(admin, Method::GET, &policy, Some(&reader));
+    let change = |body: &'static str| {
+        request_with_body(
+            admin,
+            Method::PUT,
+            &policy,
+            Some(&writer),
+            Bytes::from_static(body.as_bytes()),
+        )
+    };
+    let start_run = || {
+        let path = format!("{LIST}/{TASK}/run");
+        let writer = writer.clone();
+        tokio::spawn(async move { request(admin, Method::POST, &path, Some(&writer)).await })
+    };
+    let update = r#"{"timeout":2,"expectedTimeout":600}"#;
+    assert_eq!(read().await?, (StatusCode::OK, json!({"timeout": 600})));
+    assert_eq!(
+        request(admin, Method::GET, &policy, None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        request_with_body(
+            admin,
+            Method::PUT,
+            &policy,
+            Some(&reader),
+            Bytes::from_static(update.as_bytes())
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(
+            admin,
+            Method::GET,
+            &format!("{LIST}/{SIBLING}/command-timeout"),
+            Some(&reader)
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT
+    );
+    for invalid in [
+        r#"{"timeout":0,"expectedTimeout":600}"#,
+        r#"{"timeout":601,"expectedTimeout":600}"#,
+    ] {
+        assert_eq!(change(invalid).await?.0, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(store.load_raw("cron")?, raw);
+
+    let timer = timeout(DEADLINE, async {
+        loop {
+            let (code, tasks) = request(admin, Method::GET, LIST, Some(&reader)).await?;
+            assert_eq!(code, StatusCode::OK);
+            if tasks[0]["nextRun"].is_string() {
+                return Ok::<_, anyhow::Error>(tasks[0]["nextRun"].clone());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    let old_run = start_run();
+    let (mut old, _) = timeout(DEADLINE, backend.accept()).await??;
+    assert_eq!(
+        change(update).await?,
+        (StatusCode::OK, json!({"timeout": 2}))
+    );
+    assert_eq!(change(update).await?.0, StatusCode::CONFLICT);
+    assert_eq!(
+        request(admin, Method::GET, LIST, Some(&reader)).await?.1[0]["nextRun"],
+        timer
+    );
+    let status = || request(admin, Method::GET, &execution, Some(&reader));
+    assert_eq!(status().await?.1["execution"]["timeout"], 600);
+    assert!(
+        timeout(Duration::from_millis(2150), old.read(&mut [0]))
+            .await
+            .is_err()
+    );
+    old.shutdown().await?;
+    assert_eq!(timeout(DEADLINE, old_run).await???.0, StatusCode::OK);
+
+    let new_run = start_run();
+    let (mut next, _) = timeout(DEADLINE, backend.accept()).await??;
+    assert_eq!(status().await?.1["execution"]["timeout"], 2);
+    assert_eq!(timeout(DEADLINE, next.read(&mut [0])).await??, 0);
+    assert_eq!(
+        timeout(DEADLINE, new_run).await???.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    saved["tasks"][0]["commandTimeout"] = 2.into();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(
+            &store.load_raw("cron")?.context("saved policy")?
+        )?,
+        saved
+    );
+    saved["tasks"][1]["remark"] = "external edit".into();
+    store.save("cron", &saved)?;
+    let drifted = store.load_raw("cron")?;
+    assert_eq!(
+        change(r#"{"timeout":3,"expectedTimeout":2}"#).await?.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(store.load_raw("cron")?, drifted);
+    child.kill().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn cron_conditional_http_timeout_applies_to_future_runs_without_rearming() -> Result<()> {
     let backend = TcpListener::bind("127.0.0.1:0").await?;

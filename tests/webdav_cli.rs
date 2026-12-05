@@ -63,6 +63,17 @@ async fn request_with_credential(
     credential: Option<(header::HeaderName, &str)>,
     json: Option<&Value>,
 ) -> Result<(StatusCode, HeaderMap, Bytes)> {
+    request_with_headers(address, method, path, credential, &[], json).await
+}
+
+async fn request_with_headers(
+    address: SocketAddr,
+    method: Method,
+    path: &str,
+    credential: Option<(header::HeaderName, &str)>,
+    headers: &[(header::HeaderName, &str)],
+    json: Option<&Value>,
+) -> Result<(StatusCode, HeaderMap, Bytes)> {
     timeout(DEADLINE, async {
         let stream = TcpStream::connect(address).await?;
         let (mut sender, connection) =
@@ -75,6 +86,9 @@ async fn request_with_credential(
             .header(header::CONNECTION, "close");
         if let Some((name, value)) = credential {
             request = request.header(name, value);
+        }
+        for (name, value) in headers {
+            request = request.header(name, *value);
         }
         let body = if let Some(value) = json {
             request = request.header(header::CONTENT_TYPE, "application/json");
@@ -1183,7 +1197,46 @@ async fn shared_user_creation_and_webdav_only_access_stage_until_restart() -> Re
         store.load_raw("fileusers")?.as_deref(),
         Some(original.as_slice())
     );
-    let (status, headers, body) = create(&proposed).await?;
+    let staging_path = "/api/fileusers/staging";
+    assert_eq!(
+        call(admin, Method::GET, staging_path, None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, headers, body) =
+        request(admin, Method::GET, staging_path, Some(&reader), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    let revision = headers["x-ferrumgate-config-revision"].to_str()?;
+    assert_eq!(revision.len(), 45);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"loadedUsers":1,"savedUsers":1,"pending":false})
+    );
+    for invalid in [
+        vec![(header::IF_MATCH, "*")],
+        vec![(header::IF_MATCH, revision); 2],
+    ] {
+        let (status, _, _) = request_with_headers(
+            admin,
+            Method::POST,
+            "/api/fileusers",
+            Some((header::COOKIE, cookie)),
+            &invalid,
+            Some(&proposed),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let if_match = [(header::IF_MATCH, revision)];
+    let (status, headers, body) = request_with_headers(
+        admin,
+        Method::POST,
+        "/api/fileusers",
+        Some((header::COOKIE, cookie)),
+        &if_match,
+        Some(&proposed),
+    )
+    .await?;
     assert_eq!(status, StatusCode::CREATED, "{body:?}");
     assert_eq!(headers["x-ferrumgate-activation"], "restart");
     assert_eq!(
@@ -1202,6 +1255,24 @@ async fn shared_user_creation_and_webdav_only_access_stage_until_restart() -> Re
     assert_ne!(password, hash);
     let duplicate = json!({"name":"STAGED","root":share,"password":password});
     assert_eq!(create(&duplicate).await?.0, StatusCode::CONFLICT);
+    let (status, _, _) = request_with_headers(
+        admin,
+        Method::PUT,
+        "/api/fileusers/staged/password",
+        Some((header::AUTHORIZATION, &writer)),
+        &if_match,
+        Some(&json!({"password":"fixture-unused-password"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    let (status, headers, body) =
+        request(admin, Method::GET, staging_path, Some(&reader), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(headers["x-ferrumgate-config-revision"], revision);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"loadedUsers":1,"savedUsers":2,"pending":true})
+    );
     assert_eq!(
         store.load_raw("fileusers")?.as_deref(),
         Some(staged.as_slice())
@@ -1221,6 +1292,12 @@ async fn shared_user_creation_and_webdav_only_access_stage_until_restart() -> Re
     stop(&mut child).await?;
     let (mut restarted, admin) = start(&directory).await?;
     wait_for_listener(admin, dav, &reader).await?;
+    let (status, body) = call(admin, Method::GET, staging_path, Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"loadedUsers":2,"savedUsers":2,"pending":false})
+    );
     let (status, body) = call(dav, Method::GET, "/visible.txt", Some(credentials)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, "fixture file");

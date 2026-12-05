@@ -1001,7 +1001,58 @@ impl BackupManager {
         archive_sha256: &str,
         configuration_revision: &str,
     ) -> Result<RestoreCandidate, ManagerError> {
-        if let Some(password) = &password {
+        let permit = self.restore_candidate_permit(password.as_deref())?;
+        let bytes = self
+            .read_restore_upload(body, limits::MAX_RESTORE_CANDIDATE_BYTES)
+            .await?;
+        self.stage_restore_bytes(
+            bytes,
+            password,
+            archive_sha256,
+            configuration_revision,
+            permit,
+        )
+        .await
+    }
+
+    /// Stages the exact observed local archive after rechecking its keep-account preview.
+    #[cfg(unix)]
+    pub async fn stage_local_restore(
+        &self,
+        name: String,
+        archive_revision: String,
+        password: Option<String>,
+        archive_sha256: &str,
+        configuration_revision: &str,
+    ) -> Result<RestoreCandidate, ManagerError> {
+        let permit = self.restore_candidate_permit(password.as_deref())?;
+        let downloads = self.downloads.clone();
+        let cancel = self.cancel.child_token();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let worker = tokio::task::spawn_blocking(move || {
+            let bytes = downloads.read_restore_candidate(&name, &archive_revision, &cancel)?;
+            Ok::<_, ManagerError>((bytes, permit))
+        });
+        let (bytes, permit) = tokio::time::timeout(Duration::from_secs(30), worker)
+            .await
+            .map_err(|_| ManagerError::Io("local restore candidate read timed out".into()))?
+            .map_err(|_| ManagerError::Io("could not read local restore candidate".into()))??;
+        self.stage_restore_bytes(
+            bytes.into(),
+            password,
+            archive_sha256,
+            configuration_revision,
+            permit,
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    fn restore_candidate_permit(
+        &self,
+        password: Option<&str>,
+    ) -> Result<OwnedSemaphorePermit, ManagerError> {
+        if let Some(password) = password {
             check_preflight_password(password)?;
         }
         let permit = self.restore_upload_permit()?;
@@ -1010,9 +1061,18 @@ impl BackupManager {
                 "a restore candidate is already staged".into(),
             ));
         }
-        let bytes = self
-            .read_restore_upload(body, limits::MAX_RESTORE_CANDIDATE_BYTES)
-            .await?;
+        Ok(permit)
+    }
+
+    #[cfg(unix)]
+    async fn stage_restore_bytes(
+        &self,
+        bytes: axum::body::Bytes,
+        password: Option<String>,
+        archive_sha256: &str,
+        configuration_revision: &str,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<RestoreCandidate, ManagerError> {
         let preview = self
             .check_restore_bytes(
                 bytes.clone(),

@@ -173,7 +173,7 @@ impl Task {
 /// Provider credentials. `id`/`secret` meaning per provider comes from the
 /// provider [`fg_dns::Meta`] labels; everything else (access point, region
 /// id, Cloudflare proxy state) lives in `extra`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Credentials {
     pub id: String,

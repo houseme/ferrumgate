@@ -214,6 +214,7 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
         ) | (&Method::GET, "/api/backup/secrets")
             | (&Method::POST, "/api/backup/retention-preview")
             | (&Method::POST, "/api/cloudflared/restart")
+            | (&Method::POST, "/api/easytier/instance/restart")
             | (&Method::POST, "/api/netbird/instance/restart")
             | (&Method::POST, "/api/system/public-ip" | "/api/fileusers")
     ) {

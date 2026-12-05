@@ -39,6 +39,8 @@ const PROCESS_ROUTE: &str = "/api/docker/containers/{id}/processes";
 const COMPOSE_PROJECTS: &str = "/api/docker/compose/projects";
 const COMPOSE_SERVICES: &str = "/api/docker/compose/projects/alpha/services";
 const COMPOSE_SERVICES_ROUTE: &str = "/api/docker/compose/projects/{name}/services";
+const COMPOSE_VOLUMES: &str = "/api/docker/compose/projects/alpha/volumes";
+const COMPOSE_VOLUMES_ROUTE: &str = "/api/docker/compose/projects/{name}/volumes";
 const IMAGES: &str = "/api/docker/images";
 const IMAGE_DETAIL_ROUTE: &str = "/api/docker/images/{id}";
 const IMAGE_HISTORY_ROUTE: &str = "/api/docker/images/{id}/history";
@@ -120,6 +122,52 @@ fn compose_services_fixture(mode: usize) -> (StatusCode, Bytes) {
     (
         StatusCode::OK,
         Bytes::from(serde_json::to_vec(&rows).unwrap()),
+    )
+}
+
+fn compose_volumes_fixture(mode: usize) -> (StatusCode, Bytes) {
+    let volume = |name: &str, project: &str| {
+        json!({
+            "Name": name, "Driver": "local", "Mountpoint": "/engine-private-volume-path",
+            "Options": {"device":"engine-private-device"},
+            "Labels": {
+                "com.docker.compose.project": project,
+                "com.docker.compose.volume": "data", "private":"engine-private-label",
+            },
+        })
+    };
+    let owned = volume("alpha_data", "alpha");
+    let payload = match mode {
+        1 => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Bytes::from_static(br#"{"message":"engine-private-error"}"#),
+            );
+        }
+        2 => return (StatusCode::OK, Bytes::from(vec![b' '; 4 * 1024 * 1024 + 1])),
+        3 => json!({"Volumes":vec![volume("shadow", "beta"); 1001]}),
+        4 => json!({"Volumes":[volume("../engine-private-path", "alpha")]}),
+        5 => json!({"Volumes":null}),
+        6 => json!({"Volumes":[owned.clone(), owned]}),
+        7 => {
+            json!({"Volumes": (0..129).map(|n| volume(&format!("data{n}"), "alpha")).collect::<Vec<_>>() })
+        }
+        8 => json!({"Volumes":[owned], "Warnings":["engine-private-incomplete"]}),
+        _ => json!({"Volumes":[
+            owned,
+            {"Name":"alpha_backup","Driver":"engine-private/plugin:1","Labels":{
+                "com.docker.compose.project":"alpha","com.docker.compose.volume":"_backup"
+            }},
+            volume("engine-private-foreign", "alpha-shadow"),
+            {"Name":"engine-private-unlabeled","Driver":"local","Labels":null},
+            {"Name":"engine-private-external","Driver":"local","Labels":{
+                "com.docker.compose.project":"alpha"
+            }},
+        ]}),
+    };
+    (
+        StatusCode::OK,
+        Bytes::from(serde_json::to_vec(&payload).unwrap()),
     )
 }
 
@@ -813,6 +861,10 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
                                     }"#)),
                                 }
                             }
+                            "/volumes" if req.uri().query().is_some() => {
+                                assert_eq!(req.uri().query(), Some("filters=%7B%22label%22%3A%5B%22com.docker.compose.project%3Dalpha%22%2C%22com.docker.compose.volume%22%5D%7D"));
+                                compose_volumes_fixture(container_mode.load(Ordering::Relaxed))
+                            }
                             "/volumes" => {
                                 assert!(req.uri().query().is_none());
                                 match container_mode.load(Ordering::Relaxed) {
@@ -973,6 +1025,7 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         PROCESSES,
         COMPOSE_PROJECTS,
         COMPOSE_SERVICES,
+        COMPOSE_VOLUMES,
         IMAGES,
         VOLUMES,
         NETWORKS,
@@ -1011,11 +1064,13 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         }
     }
     for name in ["Alpha", "alpha%2Fshadow", "alpha%3Dshadow", "_alpha"] {
-        let path = format!("{COMPOSE_PROJECTS}/{name}/services");
-        assert_eq!(
-            call(address, Method::GET, &path, Some(&reader)).await?.0,
-            StatusCode::BAD_REQUEST
-        );
+        for resource in ["services", "volumes"] {
+            let path = format!("{COMPOSE_PROJECTS}/{name}/{resource}");
+            assert_eq!(
+                call(address, Method::GET, &path, Some(&reader)).await?.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
     }
     assert!(
         call(address, Method::DELETE, &image_detail, Some(&writer))
@@ -1046,6 +1101,7 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         PROCESS_ROUTE,
         COMPOSE_PROJECTS,
         COMPOSE_SERVICES_ROUTE,
+        COMPOSE_VOLUMES_ROUTE,
         IMAGES,
         IMAGE_DETAIL_ROUTE,
         IMAGE_HISTORY_ROUTE,
@@ -1059,6 +1115,11 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         );
         assert!(document["paths"][path]["post"].is_null());
     }
+    assert_eq!(
+        document["paths"][COMPOSE_VOLUMES_ROUTE]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["properties"]["volumes"]["maxItems"],
+        128
+    );
     assert!(document["paths"][IMAGE_DETAIL_ROUTE]["delete"].is_null());
 
     let projects = format!("{COMPOSE_PROJECTS}?filters=ignored");
@@ -1139,6 +1200,35 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
             assert_eq!(serde_json::from_slice::<Value>(&body)?, json!([]));
         }
     }
+    container_mode.store(0, Ordering::Relaxed);
+
+    let volumes_query = format!("{COMPOSE_VOLUMES}?filters=ignored");
+    let (status, body) = call(address, Method::GET, &volumes_query, Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"project":"alpha","volumes":[
+            {"name":"alpha_backup","volumeKey":"_backup","driver":null},
+            {"name":"alpha_data","volumeKey":"data","driver":"local"},
+        ]})
+    );
+    for mode in [1, 2, 3, 4, 6, 7, 8] {
+        container_mode.store(mode, Ordering::Relaxed);
+        let (status, body) = call(address, Method::GET, COMPOSE_VOLUMES, Some(&reader)).await?;
+        assert_eq!(
+            status,
+            StatusCode::BAD_GATEWAY,
+            "Compose volume fixture mode {mode}"
+        );
+        assert!(!String::from_utf8_lossy(&body).contains("engine-private"));
+    }
+    container_mode.store(5, Ordering::Relaxed);
+    let (status, body) = call(address, Method::GET, COMPOSE_VOLUMES, Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"project":"alpha","volumes":[]})
+    );
     container_mode.store(0, Ordering::Relaxed);
 
     let (status, info) = call(address, Method::GET, "/api/docker/info", Some(&reader)).await?;

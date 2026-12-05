@@ -55,7 +55,7 @@ use crate::{
     websocket::{Handshake, Tunnel},
 };
 
-type UploadError = Box<dyn std::error::Error + Send + Sync>;
+type BodyError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The request bodies the proxy clients accept. Streaming bodies cannot be
 /// replayed after a dial failure; only buffered and empty bodies can be reused.
@@ -77,7 +77,7 @@ impl From<Either<DataBody, Empty<Bytes>>> for RequestBody {
     }
 }
 
-type OriginBody = Either<DataBody, UnsyncBoxBody<Bytes, hyper::Error>>;
+type OriginBody = Either<DataBody, UnsyncBoxBody<Bytes, BodyError>>;
 type ProxyBody = Either<OriginBody, LocalBody>;
 type Reply = Response<ProxyBody>;
 type UpgradedTunnel = (Tunnel, Option<Permit>);
@@ -1367,6 +1367,20 @@ impl Proxy {
                         response.map(|body| Either::Left(Either::Left(body)))
                     }
                 };
+                if let Some(idle) = route.options.upstream_read_idle {
+                    reply = reply.map(|body| match body {
+                        Either::Left(body) if !body.is_end_stream() => Either::Left(Either::Right(
+                            IdleOriginBody {
+                                body: Some(body),
+                                idle,
+                                timer: None,
+                                waiting: false,
+                            }
+                            .boxed_unsync(),
+                        )),
+                        other => other,
+                    });
+                }
                 if let Some(origin) = cors_origin.as_deref()
                     && let Some(cors) = route.options.cors.as_ref()
                 {
@@ -1634,7 +1648,7 @@ async fn gzip_proxy_response(
         let frames = prefix
             .chain(futures_util::stream::iter(trailer.map(Ok)))
             .chain(BodyStream::new(body));
-        let body = StreamBody::new(frames).boxed_unsync();
+        let body = StreamBody::new(frames).map_err(Into::into).boxed_unsync();
         return Ok(Response::from_parts(
             parts,
             Either::Left(Either::Right(body)),
@@ -2181,6 +2195,66 @@ fn upload_timeout_reply(downstream_h2: bool) -> Reply {
     response
 }
 
+/// Owns an upstream response only when that site's frame deadline is enabled.
+/// Wait for a frame on demand so client backpressure alone never arms a timer.
+struct IdleOriginBody {
+    body: Option<OriginBody>,
+    idle: Duration,
+    timer: Option<Pin<Box<Sleep>>>,
+    waiting: bool,
+}
+
+impl Body for IdleOriginBody {
+    type Data = Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let Some(body) = &mut self.body else {
+            return Poll::Ready(None);
+        };
+        let frame = Pin::new(body).poll_frame(cx);
+        if frame.is_ready() {
+            self.waiting = false;
+            return frame;
+        }
+        if !self.waiting {
+            self.waiting = true;
+            let deadline = time::Instant::now() + self.idle;
+            if let Some(timer) = &mut self.timer {
+                timer.as_mut().reset(deadline);
+            } else {
+                self.timer = Some(Box::pin(time::sleep_until(deadline)));
+            }
+        }
+        let timer = self.timer.as_mut().expect("a pending frame has a timer");
+        if timer.as_mut().poll(cx).is_ready() {
+            self.body = None;
+            tracing::debug!(idle = ?self.idle, "upstream response body idle timeout");
+            // Headers may already be delivered. Fail the stream rather than
+            // presenting a truncated response as an ordinary end-of-body.
+            return Poll::Ready(Some(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "idle upstream response body",
+            )
+            .into())));
+        }
+        Poll::Pending
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.as_ref().is_none_or(Body::is_end_stream)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body
+            .as_ref()
+            .map_or_else(|| SizeHint::with_exact(0), Body::size_hint)
+    }
+}
+
 pub(crate) struct IdleUploadBody {
     body: DataBody,
     idle: Duration,
@@ -2193,7 +2267,7 @@ impl IdleUploadBody {
     fn poll_frame(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, UploadError>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
         if self.signal.is_none() {
             return Poll::Ready(None);
         }
@@ -2231,7 +2305,7 @@ impl IdleUploadBody {
 
 impl Body for RequestBody {
     type Data = Bytes;
-    type Error = UploadError;
+    type Error = BodyError;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,

@@ -239,21 +239,54 @@ impl LocalDownloads {
             return Err(ManagerError::BadRequest("invalid backup filename".into()));
         }
         let (mut file, before) = open_archive(&self.config_dir, name)?;
-        let data = read_preflight_snapshot(&mut file, &before, cancel)?;
+        let data = read_preflight_snapshot(&mut file, &before, limits::MAX_UPLOAD_BYTES, cancel)?;
         let archive_sha256 = preflight_archive_digest(&data, cancel)?;
         let zip = restore::preflight_zip(data.into(), password)?;
         let preview =
             self.compare_restore_archive(&zip, archive_sha256, keep_account, cancel, |_| Ok(()))?;
         // Check the named archive again after comparing the configuration.
         // The original descriptor alone would still refer to a renamed file.
+        self.ensure_named_archive_snapshot(name, &before)?;
+        Ok(preview)
+    }
+
+    pub(crate) fn read_restore_candidate(
+        &self,
+        name: &str,
+        expected_revision: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>, ManagerError> {
+        ensure_preflight_running(cancel)?;
+        if parse_backup_timestamp(name).is_none() {
+            return Err(ManagerError::BadRequest("invalid backup filename".into()));
+        }
+        let (mut file, before) = open_archive(&self.config_dir, name)?;
+        if before.archive_revision(name) != expected_revision {
+            return Err(ManagerError::ArchiveRevisionChanged);
+        }
+        let data = read_preflight_snapshot(
+            &mut file,
+            &before,
+            limits::MAX_RESTORE_CANDIDATE_BYTES,
+            cancel,
+        )?;
+        self.ensure_named_archive_snapshot(name, &before)?;
+        Ok(data)
+    }
+
+    fn ensure_named_archive_snapshot(
+        &self,
+        name: &str,
+        before: &FileSnapshot,
+    ) -> Result<(), ManagerError> {
         let (_, after) = open_archive(&self.config_dir, name).map_err(|error| match error {
             ManagerError::NotFound(_) | ManagerError::Forbidden(_) => preflight_changed(),
             other => other,
         })?;
-        if after != before {
+        if &after != before {
             return Err(preflight_changed());
         }
-        Ok(preview)
+        Ok(())
     }
 
     pub(crate) fn compare_restore_archive(
@@ -460,10 +493,10 @@ pub(crate) fn preflight_archive_digest(
 fn read_preflight_snapshot(
     file: &mut File,
     before: &FileSnapshot,
+    limit: usize,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>, ManagerError> {
     ensure_preflight_running(cancel)?;
-    let limit = limits::MAX_UPLOAD_BYTES;
     if before.size > limit as u64 {
         return Err(RestoreError::PayloadTooLarge { max: limit }.into());
     }
@@ -1086,25 +1119,31 @@ mod tests {
         let cancel = CancellationToken::new();
 
         let (mut file, before) = open_archive(&downloads.config_dir, NAME)?;
+        assert!(matches!(
+            read_preflight_snapshot(&mut file, &before, 5, &cancel),
+            Err(ManagerError::Restore(RestoreError::PayloadTooLarge {
+                max: 5
+            }))
+        ));
         let mut writer = OpenOptions::new().write(true).open(&archive)?;
         writer.write_all(b"edited")?;
         writer.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(900))?;
         assert!(matches!(
-            read_preflight_snapshot(&mut file, &before, &cancel),
+            read_preflight_snapshot(&mut file, &before, limits::MAX_UPLOAD_BYTES, &cancel),
             Err(ManagerError::Conflict(reason)) if reason == "backup archive changed during preflight"
         ));
 
         let (mut file, before) = open_archive(&downloads.config_dir, NAME)?;
         writer.set_len(3)?;
         assert!(matches!(
-            read_preflight_snapshot(&mut file, &before, &cancel),
+            read_preflight_snapshot(&mut file, &before, limits::MAX_UPLOAD_BYTES, &cancel),
             Err(ManagerError::Conflict(reason)) if reason == "backup archive changed during preflight"
         ));
 
         let (mut file, before) = open_archive(&downloads.config_dir, NAME)?;
         cancel.cancel();
         assert!(matches!(
-            read_preflight_snapshot(&mut file, &before, &cancel),
+            read_preflight_snapshot(&mut file, &before, limits::MAX_UPLOAD_BYTES, &cancel),
             Err(ManagerError::Conflict(reason)) if reason == "backup preflight was canceled"
         ));
         Ok(())

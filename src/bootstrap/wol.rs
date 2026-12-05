@@ -5,7 +5,7 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, RawQuery},
-    http::{HeaderValue, Method, StatusCode},
+    http::{HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use fg_admin::{ApiError, ApiJson, ApiRouter, SettingsState};
@@ -72,7 +72,9 @@ pub(super) fn mount(router: ApiRouter, module: &ManagedWol) -> ApiRouter {
             "Show Wake-on-LAN device readiness",
             move |Path(key): Path<String>| async move {
                 let result = readiness.wake_readiness(&key).map_err(wake_error)?;
-                Ok::<_, ApiError>(Json(result).into_response())
+                Ok::<_, ApiError>(
+                    ([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response(),
+                )
             },
         )
         .route(

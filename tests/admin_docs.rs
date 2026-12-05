@@ -353,6 +353,21 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         ),
         ("/api/docker/images", "get", "docker:read"),
         ("/api/docker/compose/projects", "get", "docker:read"),
+        (
+            "/api/docker/compose/projects/{name}/volumes",
+            "get",
+            "docker:read",
+        ),
+        (
+            "/api/ddns/tasks/{key}/credentials/conditional",
+            "get",
+            "ddns:read",
+        ),
+        (
+            "/api/ddns/tasks/{key}/credentials/conditional",
+            "put",
+            "ddns:write",
+        ),
         ("/api/docker/containers/{id}/events", "get", "docker:read"),
         (
             "/api/docker/compose/projects/{name}/services/{service}/containers/{id}/stats",
@@ -460,6 +475,16 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
     );
     assert!(file_hash["responses"]["413"].is_object());
     let events = &spec["paths"]["/api/docker/containers/{id}/events"]["get"]["responses"];
+    let volumes = &spec["paths"]["/api/docker/compose/projects/{name}/volumes"]["get"]["responses"];
+    assert_eq!(
+        volumes["200"]["content"]["application/json"]["schema"]["properties"]["volumes"]["maxItems"],
+        128
+    );
+    let credentials = &spec["paths"]["/api/ddns/tasks/{key}/credentials/conditional"]["put"];
+    assert_eq!(credentials["x-upload-max-bytes"], 16 * 1024);
+    for status in ["409", "412"] {
+        assert!(credentials["responses"][status].is_object(), "{status}");
+    }
     let event_schema = &events["200"]["content"]["application/json"]["schema"];
     assert_eq!(event_schema["properties"]["containerId"]["type"], "string");
     assert_eq!(event_schema["properties"]["events"]["type"], "array");
@@ -797,6 +822,18 @@ fn api_docs_exports_selected_cron_and_performance_routes() -> Result<()> {
             ),
             (
                 "cron",
+                "/api/cron/tasks/{key}/command-timeout",
+                "get",
+                "cron:read",
+            ),
+            (
+                "cron",
+                "/api/cron/tasks/{key}/command-timeout",
+                "put",
+                "cron:write",
+            ),
+            (
+                "cron",
                 "/api/cron/tasks/{key}/cleanup/preview",
                 "post",
                 "cron:write",
@@ -904,7 +941,9 @@ fn api_docs_exports_selected_mesh_inventories() -> Result<()> {
             if selected.contains(&provider) {
                 assert_eq!(
                     routes.len(),
-                    expected_routes.len() + 1 + usize::from(provider == "netbird")
+                    expected_routes.len()
+                        + 1
+                        + usize::from(matches!(provider, "netbird" | "easytier"))
                 );
                 for route in &expected_routes {
                     assert!(markdown.contains(route.as_str()));
@@ -921,8 +960,8 @@ fn api_docs_exports_selected_mesh_inventories() -> Result<()> {
                     format!("{provider}:write")
                 );
                 assert_eq!(paths[&route]["put"]["x-token-allowed"], true);
-                if provider == "netbird" {
-                    let restart = &paths["/api/netbird/instance/restart"]["post"];
+                if matches!(provider, "netbird" | "easytier") {
+                    let restart = &paths[&format!("{prefix}instance/restart")]["post"];
                     assert_eq!(restart["x-required-scope"], "!denied");
                     assert_eq!(restart["x-token-allowed"], false);
                     assert_eq!(restart["x-upload-max-bytes"], 1024);
@@ -1192,6 +1231,7 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
         let upload_recheck = &spec["paths"]["/api/system/restore/preflight/recheck"]["post"];
         let recheck = &spec["paths"]["/api/backup/local/{name}/preflight/recheck"]["post"];
         let candidate_path = "/api/system/restore/candidate";
+        let local_candidate_path = "/api/system/restore/candidate/local/{name}";
         let candidate_recheck_path = "/api/system/restore/candidate/recheck";
         let apply_retention_path = "/api/system/restore/candidate/apply-backup-retention";
         let apply_schedule_path = "/api/system/restore/candidate/apply-backup-schedule";
@@ -1204,6 +1244,7 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             "/api/system/restore/candidate/preview-backup-schedule",
         ];
         let candidate = &spec["paths"][candidate_path];
+        let local_candidate = &spec["paths"][local_candidate_path]["post"];
         let candidate_recheck = &spec["paths"][candidate_recheck_path]["post"];
         let apply_retention = &spec["paths"][apply_retention_path]["post"];
         let apply_schedule = &spec["paths"][apply_schedule_path]["post"];
@@ -1226,6 +1267,13 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             assert_eq!(recheck["x-token-allowed"], false);
             assert_eq!(recheck["x-upload-max-bytes"], 4 * 1024);
             assert!(markdown.contains(candidate_path));
+            assert!(markdown.contains(local_candidate_path));
+            assert_eq!(local_candidate["x-token-allowed"], false);
+            assert_eq!(local_candidate["x-required-scope"], "!denied");
+            assert_eq!(local_candidate["x-upload-max-bytes"], 4 * 1024);
+            for status in ["201", "409", "413", "422"] {
+                assert!(local_candidate["responses"][status].is_object(), "{status}");
+            }
             assert!(markdown.contains(candidate_recheck_path));
             assert!(markdown.contains(apply_retention_path));
             assert!(markdown.contains(apply_schedule_path));
@@ -1276,6 +1324,7 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             assert!(upload_recheck.is_null());
             assert!(recheck.is_null());
             assert!(candidate.is_null());
+            assert!(local_candidate.is_null());
             assert!(candidate_recheck.is_null());
             assert!(apply_retention.is_null());
             assert!(apply_schedule.is_null());
@@ -1403,6 +1452,13 @@ fn api_docs_exports_selected_file_service_routes() -> Result<()> {
             spec["paths"]["/api/fileusers/summary"].is_object(),
             selected.contains(&"webdav")
         );
+        let staging = "/api/fileusers/staging";
+        assert_eq!(markdown.contains(staging), selected.contains(&"webdav"));
+        if selected.contains(&"webdav") {
+            let operation = &spec["paths"][staging]["get"];
+            assert_eq!(operation["x-required-scope"], "fileusers:read");
+            assert_eq!(operation["x-token-allowed"], true);
+        }
         if selected.contains(&"ftp") {
             assert_eq!(
                 spec["paths"]["/api/ftp/settings/preview"]["post"]["x-upload-max-bytes"],

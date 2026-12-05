@@ -1475,6 +1475,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "data-encoding",
  "fg-admin",
  "fg-config",
  "fg-core",
@@ -1482,6 +1483,7 @@ dependencies = [
  "fg-logging",
  "fg-net",
  "getrandom 0.4.3",
+ "hmac 0.13.0",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -1492,6 +1494,7 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "time",
  "tokio",

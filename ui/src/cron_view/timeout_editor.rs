@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
 
 use super::{
-    Error, HTTP_TIMEOUT_MAX, Task, TaskEdit, TaskKind, TaskList, api, task_by_key, task_path,
+    EXECUTION_TIMEOUT_MAX, Error, Task, TaskEdit, TaskKind, TaskList, api, task_by_key, task_path,
 };
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -19,9 +19,12 @@ struct TimeoutChange {
 }
 
 fn timeout_path(task: &Task) -> Option<String> {
-    matches!(task.kind, TaskKind::Http)
-        .then(|| task_path(&task.key, "http-timeout"))
-        .flatten()
+    let action = match task.kind {
+        TaskKind::Command => "command-timeout",
+        TaskKind::Http => "http-timeout",
+        TaskKind::Unknown => return None,
+    };
+    task_path(&task.key, action)
 }
 
 fn parse_timeout(value: &str) -> Option<u16> {
@@ -31,12 +34,12 @@ fn parse_timeout(value: &str) -> Option<u16> {
     value
         .parse::<u16>()
         .ok()
-        .filter(|seconds| (1..=HTTP_TIMEOUT_MAX).contains(seconds))
+        .filter(|seconds| (1..=EXECUTION_TIMEOUT_MAX).contains(seconds))
 }
 
 async fn read_timeout(path: &str) -> Result<Timeout, Error> {
     let value: Timeout = api::get(path).await?;
-    if !(1..=HTTP_TIMEOUT_MAX).contains(&value.timeout) {
+    if !(1..=EXECUTION_TIMEOUT_MAX).contains(&value.timeout) {
         return Err(Error::BadResponse);
     }
     Ok(value)
@@ -50,7 +53,8 @@ pub(super) fn button(
 ) -> Option<AnyView> {
     let path = timeout_path(task)?;
     let key = task.key.clone();
-    let label = format!("编辑 HTTP 超时 · {}", task.name);
+    let kind = task.kind;
+    let label = format!("编辑{}超时 · {}", kind.label(), task.name);
     Some(
         view! {
             <button type="button" class="quiet" aria-label=label disabled=move || saving.get()
@@ -62,7 +66,7 @@ pub(super) fn button(
                     batch(|| {
                         saving.set(true);
                         editing.set(None);
-                        notice.set(Some("正在读取 HTTP 超时…"));
+                        notice.set(Some("正在读取执行超时…"));
                     });
                     spawn_local(async move {
                         let result = read_timeout(&path).await;
@@ -70,8 +74,9 @@ pub(super) fn button(
                             match result {
                                 Ok(value) => {
                                     let _ = notice.try_set(None);
-                                    let _ = editing.try_set(Some(TaskEdit::HttpTimeout {
+                                    let _ = editing.try_set(Some(TaskEdit::Timeout {
                                         key,
+                                        kind,
                                         observed: value.timeout,
                                     }));
                                 }
@@ -82,7 +87,7 @@ pub(super) fn button(
                             let _ = saving.try_set(false);
                         });
                     });
-                }>"编辑 HTTP 超时"</button>
+                }>"编辑执行超时"</button>
         }
         .into_any(),
     )
@@ -98,7 +103,8 @@ pub(super) fn editor(
 ) -> Option<AnyView> {
     let path = timeout_path(task)?;
     let target = StoredValue::new((task.key.clone(), path));
-    let title = format!("编辑 HTTP 超时 · {}", task.name);
+    let kind = task.kind;
+    let title = format!("编辑{}超时 · {}", kind.label(), task.name);
     let draft = RwSignal::new(observed.to_string());
     let review = RwSignal::new(None::<u16>);
     let preview = move |event: leptos::ev::SubmitEvent| {
@@ -111,7 +117,7 @@ pub(super) fn editor(
             return;
         };
         if timeout == observed {
-            notice.set(Some("HTTP 超时尚未修改。"));
+            notice.set(Some("执行超时尚未修改。"));
             return;
         }
         notice.set(None);
@@ -126,20 +132,20 @@ pub(super) fn editor(
         };
         let (key, path) = target.get_value();
         saving.set(true);
-        notice.set(Some("正在核对、保存并回读 HTTP 超时…"));
+        notice.set(Some("正在核对、保存并回读执行超时…"));
         spawn_local(async move {
             let latest = read_timeout(&path).await;
             let selected = editing.try_with_untracked(|edit| {
-                matches!(edit, Some(TaskEdit::HttpTimeout { key: current, observed: value })
-                    if current == &key && *value == observed)
+                matches!(edit, Some(TaskEdit::Timeout { key: current, kind: current_kind, observed: value })
+                    if current == &key && *current_kind == kind && *value == observed)
             }) == Some(true);
-            let still_http = tasks.try_with_untracked(|list| {
+            let same_kind = tasks.try_with_untracked(|list| {
                 list.as_ref()
                     .and_then(|result| result.as_ref().ok())
                     .and_then(|rows| task_by_key(rows, &key))
-                    .is_some_and(|task| timeout_path(task).is_some())
+                    .is_some_and(|task| task.kind == kind)
             }) == Some(true);
-            if !selected || !still_http {
+            if !selected || !same_kind {
                 let _ = saving.try_set(false);
                 return;
             }
@@ -157,15 +163,16 @@ pub(super) fn editor(
                     let message = save_notice(outcome, &readback, timeout);
                     (readback, message)
                 }
-                Ok(value) => (Ok(value), "HTTP 超时已变化，请按最新值重新预览和确认。"),
+                Ok(value) => (Ok(value), "执行超时已变化，请按最新值重新预览和确认。"),
                 Err(error) => {
                     let message = read_notice(&error);
                     (Err(error), message)
                 }
             };
             batch(|| {
-                let _ = editing.try_set(readback.ok().map(|value| TaskEdit::HttpTimeout {
+                let _ = editing.try_set(readback.ok().map(|value| TaskEdit::Timeout {
                     key,
+                    kind,
                     observed: value.timeout,
                 }));
                 let _ = notice.try_set(Some(message));
@@ -174,26 +181,26 @@ pub(super) fn editor(
         });
     };
     Some(view! {
-        <section class="module-panel configuration-panel" aria-labelledby="cron-http-timeout-heading">
-            <h2 id="cron-http-timeout-heading">{title}</h2>
+        <section class="module-panel configuration-panel" aria-labelledby="cron-execution-timeout-heading">
+            <h2 id="cron-execution-timeout-heading">{title}</h2>
             <div class="perf-card-body">
-                <p>"当前 HTTP 超时 "{observed}" 秒"</p>
+                <p>"当前执行超时 "{observed}" 秒"</p>
                 {move || match review.get() {
                     Some(timeout) => view! {
-                        <p>"确认将 HTTP 超时从 "{observed}" 秒改为 "{timeout}" 秒。"</p>
+                        <p>"确认将执行超时从 "{observed}" 秒改为 "{timeout}" 秒。"</p>
                         <p>"下次执行使用新超时，已启动的执行沿用原超时。继续使用当前排程。"</p>
                         <button type="button" disabled=move || saving.get()
-                            on:click=confirm>"确认保存 HTTP 超时"</button>
+                            on:click=confirm>"确认保存执行超时"</button>
                         <button type="button" class="quiet" disabled=move || saving.get()
                             on:click=move |_| review.set(None)>"返回编辑"</button>
                     }.into_any(),
                     None => view! {
                         <form on:submit=preview>
-                            <label for="cron-http-timeout">"新 HTTP 超时（秒）"</label>
-                            <input id="cron-http-timeout" type="text" inputmode="numeric" maxlength="3"
+                            <label for="cron-execution-timeout">"新执行超时（秒）"</label>
+                            <input id="cron-execution-timeout" type="text" inputmode="numeric" maxlength="3"
                                 required prop:value=move || draft.get() disabled=move || saving.get()
                                 on:input=move |event| draft.set(event_target_value(&event))/>
-                            <button type="submit" disabled=move || saving.get()>"预览 HTTP 超时"</button>
+                            <button type="submit" disabled=move || saving.get()>"预览执行超时"</button>
                         </form>
                     }.into_any(),
                 }}
@@ -203,7 +210,7 @@ pub(super) fn editor(
                             editing.set(None);
                             notice.set(None);
                         }
-                    }>"关闭 HTTP 超时编辑"</button>
+                    }>"关闭执行超时编辑"</button>
             </div>
         </section>
     }.into_any())
@@ -212,8 +219,8 @@ pub(super) fn editor(
 fn read_notice(error: &Error) -> &'static str {
     match error {
         Error::Http(401) => "会话已失效，请重新登录。",
-        Error::Http(403) => "当前会话无权读取 HTTP 超时。",
-        Error::Http(404 | 405) => "任务不存在，或此实例未提供 HTTP 超时接口。",
+        Error::Http(403) => "当前会话无权读取执行超时。",
+        Error::Http(404 | 405) => "任务不存在，或此实例未提供执行超时接口。",
         Error::Http(409) => "任务已变化，请刷新任务列表后重新选择。",
         _ => error.notice(),
     }
@@ -230,17 +237,17 @@ fn save_notice(
                 .as_ref()
                 .is_ok_and(|value| value.timeout == desired)
             {
-                "HTTP 超时已保存并核对，下次执行生效。"
+                "执行超时已保存并核对，下次执行生效。"
             } else {
-                "服务已确认保存，请核对实际 HTTP 超时。"
+                "服务已确认保存，请核对实际执行超时。"
             }
         }
         Err(Error::Http(401)) => "会话已失效，请重新登录。",
-        Err(Error::Http(403)) => "当前会话无权保存 HTTP 超时。",
-        Err(Error::Http(404 | 405)) => "任务不存在，或此实例未提供 HTTP 超时写入接口。",
-        Err(Error::Http(409)) => "HTTP 超时或配置已变化，请按最新值重新预览和确认。",
-        Err(Error::Http(400 | 413 | 422)) => "服务拒绝了 HTTP 超时，请重新核对。",
-        _ => "无法确认保存结果，请核对实际 HTTP 超时。",
+        Err(Error::Http(403)) => "当前会话无权保存执行超时。",
+        Err(Error::Http(404 | 405)) => "任务不存在，或此实例未提供执行超时写入接口。",
+        Err(Error::Http(409)) => "执行超时或配置已变化，请按最新值重新预览和确认。",
+        Err(Error::Http(400 | 413 | 422)) => "服务拒绝了执行超时，请重新核对。",
+        _ => "无法确认保存结果，请核对实际执行超时。",
     }
 }
 
@@ -258,14 +265,18 @@ mod tests {
     }
 
     #[test]
-    fn timeout_edit_only_uses_one_observed_http_task_and_its_existing_fields() {
+    fn timeout_edit_uses_the_route_for_the_observed_task_type() {
         assert_eq!(
             timeout_path(&task("nightly", "http")).as_deref(),
             Some("api/cron/tasks/nightly/http-timeout")
         );
+        assert_eq!(
+            timeout_path(&task("nightly", "command")).as_deref(),
+            Some("api/cron/tasks/nightly/command-timeout")
+        );
         for (key, kind) in [
             ("../nightly", "http"),
-            ("nightly", "command"),
+            ("../nightly", "command"),
             ("nightly", "unknown"),
         ] {
             assert!(timeout_path(&task(key, kind)).is_none());

@@ -504,7 +504,7 @@ impl Scheduler {
         };
         let timeout = match task.kind {
             TaskKind::Http => task.http.as_ref().map(|http| http.timeout),
-            TaskKind::Command => cfg!(unix).then_some(limits::COMMAND_TIMEOUT.as_secs() as u32),
+            TaskKind::Command => cfg!(unix).then(|| task.command_timeout_seconds()),
         };
         let execution = timeout.and_then(|timeout| {
             let mut random = [0_u8; 16];

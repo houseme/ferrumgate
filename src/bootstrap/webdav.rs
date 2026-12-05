@@ -4,8 +4,9 @@ use anyhow::Result;
 use axum::{
     Json,
     extract::Path,
-    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
 };
+use data_encoding::BASE64URL_NOPAD;
 use fg_admin::{ApiError, ApiJson, ApiRouter, RouteModels, SettingsState};
 use fg_config::ConfigStore;
 use fg_core::events::EventBus;
@@ -13,11 +14,15 @@ use fg_webdav::{
     CONFIG_NAME, FileUsersStore, LocalUser, Module, RoutesState, RuntimeStatus, Settings,
     StageCreateError, StagePasswordError, StageReadOnlyError, StageRemarkError, routes,
 };
+use hmac::{KeyInit, Mac, SimpleHmac};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
+use sha2::Sha256;
 use tokio::sync::Semaphore;
 
 const SETTINGS_PATH: &str = "/api/webdav/settings";
 const SHARED_USER_ACCESS_PATH: &str = "/api/webdav/shared-user-access/{name}";
+const FILEUSERS_STAGING_PATH: &str = "/api/fileusers/staging";
+const FILEUSERS_REVISION: &str = "x-ferrumgate-config-revision";
 
 pub(super) fn prepare(
     store: Arc<ConfigStore>,
@@ -274,6 +279,10 @@ fn mount_fileusers(
     let policy_workers = workers.clone();
     let create = users.clone();
     let create_workers = workers.clone();
+    let staging = users.clone();
+    let staging_workers = workers.clone();
+    let mut key = [0; 32];
+    let revision_key = getrandom::fill(&mut key).ok().map(|()| key);
     router
         .route(
             Method::GET,
@@ -293,16 +302,23 @@ fn mount_fileusers(
             "Stage a new read-only shared file user",
             8 * 1024,
             RouteModels::default()
+                .optional_header("if-match", "Exact revision from shared file user staging")
                 .request::<CreateFileUser>()
                 .response::<CreatedFileUser>()
-                .response_status(StatusCode::CREATED),
-            move |ApiJson(input): ApiJson<CreateFileUser>| async move {
+                .response_status(StatusCode::CREATED)
+                .error_response(
+                    StatusCode::PRECONDITION_FAILED,
+                    "The saved shared file users have changed",
+                ),
+            move |headers: HeaderMap, ApiJson(input): ApiJson<CreateFileUser>| async move {
+                let matches = staging_precondition(&headers, revision_key)?;
                 let view = edit_fileuser(create_workers, move || {
                     create
-                        .stage_read_only_user(
+                        .stage_read_only_user_if(
                             &input.name,
                             &input.password,
                             FsPath::new(&input.root),
+                            matches,
                         )
                         .map_err(create_error)?;
                     Ok(CreatedFileUser {
@@ -325,6 +341,46 @@ fn mount_fileusers(
             "Summarize shared file service users",
             move || async move { Json(summary.summary()) },
         )
+        .modeled_route(
+            Method::GET,
+            FILEUSERS_STAGING_PATH,
+            "Read shared file user staging counts and the current saved revision",
+            RouteModels::default()
+                .response::<FileUsersStaging>()
+                .response_header(
+                    FILEUSERS_REVISION,
+                    "Strong revision of the exact saved shared file users",
+                )
+                .response_header("cache-control", "Staging metadata is not cached")
+                .error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Shared file user staging is unavailable",
+                ),
+            move || async move {
+                let key = revision_key.ok_or_else(staging_unavailable)?;
+                edit_fileuser(staging_workers, move || {
+                    let (status, tag) = staging
+                        .staging_status(|raw| staging_mac(&key, raw).finalize().into_bytes())
+                        .map_err(|_| staging_unavailable())?;
+                    let mut headers = HeaderMap::new();
+                    let revision = format!("\"{}\"", BASE64URL_NOPAD.encode(&tag));
+                    headers.insert(
+                        FILEUSERS_REVISION,
+                        HeaderValue::from_str(&revision).expect("quoted base64url revision"),
+                    );
+                    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    Ok((
+                        headers,
+                        Json(FileUsersStaging {
+                            saved_users: status.saved_users,
+                            loaded_users: status.loaded_users,
+                            pending: status.pending,
+                        }),
+                    ))
+                })
+                .await
+            },
+        )
         .route(
             Method::PUT,
             "/api/fileusers/{name}/remark",
@@ -346,14 +402,25 @@ fn mount_fileusers(
                 Ok::<_, ApiError>((headers, Json(serde_json::json!({ "remark": remark }))))
             },
         )
-        .route(
+        .modeled_upload_route(
             Method::PUT,
             "/api/fileusers/{name}/password",
             "Stage a password for a shared file user with a bcrypt password",
-            move |Path(name): Path<String>, ApiJson(update): ApiJson<PasswordUpdate>| async move {
+            1024,
+            RouteModels::default()
+                .optional_header("if-match", "Exact revision from shared file user staging")
+                .request::<PasswordUpdate>()
+                .error_response(
+                    StatusCode::PRECONDITION_FAILED,
+                    "The saved shared file users have changed",
+                ),
+            move |Path(name): Path<String>,
+                  headers: HeaderMap,
+                  ApiJson(update): ApiJson<PasswordUpdate>| async move {
+                let matches = staging_precondition(&headers, revision_key)?;
                 edit_fileuser(workers, move || {
                     users
-                        .stage_password(&name, &update.password)
+                        .stage_password_if(&name, &update.password, matches)
                         .map_err(password_error)
                 })
                 .await?;
@@ -388,6 +455,65 @@ fn mount_fileusers(
                 Ok::<_, ApiError>((headers, Json(serde_json::json!({ "readOnly": read_only }))))
             },
         )
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct FileUsersStaging {
+    saved_users: usize,
+    loaded_users: usize,
+    pending: bool,
+}
+
+fn staging_mac(key: &[u8; 32], raw: Option<&[u8]>) -> SimpleHmac<Sha256> {
+    let mut mac = SimpleHmac::new_from_slice(key).expect("fixed HMAC key");
+    mac.update(b"ferrumgate:fileusers-staging:v1\0");
+    mac.update(&[u8::from(raw.is_some())]);
+    mac.update(raw.unwrap_or_default());
+    mac
+}
+
+fn staging_precondition(
+    headers: &HeaderMap,
+    key: Option<[u8; 32]>,
+) -> Result<impl FnOnce(Option<&[u8]>) -> bool + use<>, ApiError> {
+    let mut tags = headers.get_all(header::IF_MATCH).iter();
+    let expected = if let Some(value) = tags.next() {
+        let invalid = || {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "expected one strong shared file user revision",
+            )
+        };
+        let mut tag = [0; 32];
+        let value = value.as_bytes();
+        if tags.next().is_some() || value.len() != 45 || value[0] != b'"' || value[44] != b'"' {
+            return Err(invalid());
+        }
+        BASE64URL_NOPAD
+            .decode_mut(&value[1..44], &mut tag)
+            .map_err(|_| invalid())?;
+        Some((key.ok_or_else(staging_unavailable)?, tag))
+    } else {
+        None
+    };
+    Ok(move |raw: Option<&[u8]>| {
+        expected.is_none_or(|(key, tag)| staging_mac(&key, raw).verify_slice(&tag).is_ok())
+    })
+}
+
+fn staging_unavailable() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "shared file user staging is unavailable",
+    )
+}
+
+fn staging_changed() -> ApiError {
+    ApiError::new(
+        StatusCode::PRECONDITION_FAILED,
+        "shared file user configuration changed; read it and retry",
+    )
 }
 
 async fn edit_fileuser<T: Send + 'static>(
@@ -449,6 +575,7 @@ fn create_error(error: StageCreateError) -> ApiError {
         StageCreateError::AlreadyExists => {
             (StatusCode::CONFLICT, "shared file username already exists")
         }
+        StageCreateError::PreconditionFailed => return staging_changed(),
         StageCreateError::Conflict => (
             StatusCode::CONFLICT,
             "shared file user configuration changed; read it and retry",
@@ -461,7 +588,7 @@ fn create_error(error: StageCreateError) -> ApiError {
     ApiError::new(status, message)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PasswordUpdate {
     password: String,
@@ -505,6 +632,7 @@ fn password_error(error: StagePasswordError) -> ApiError {
             StatusCode::CONFLICT,
             "only users with an existing bcrypt password can use this rotation endpoint",
         ),
+        StagePasswordError::PreconditionFailed => staging_changed(),
         StagePasswordError::Conflict => ApiError::new(
             StatusCode::CONFLICT,
             "shared file user configuration changed; read it and retry",

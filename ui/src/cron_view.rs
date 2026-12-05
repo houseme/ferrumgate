@@ -12,8 +12,8 @@ use crate::{
 mod cleanup;
 mod execution;
 mod history_filter;
-mod http_timeout_editor;
 mod schedule_editor;
+mod timeout_editor;
 
 const TASKS_PATH: &str = "api/cron/tasks";
 const RUN_LOG_SOURCE: &str = "fg_core::cron";
@@ -22,7 +22,7 @@ const REMARK_MAX_CHARS: usize = 512;
 const PREVIEW_MAX_OCCURRENCES: u8 = 5;
 const TASK_HISTORY_LIMIT: usize = 20;
 const SPEC_MAX_BYTES: usize = 256;
-const HTTP_TIMEOUT_MAX: u16 = 600;
+const EXECUTION_TIMEOUT_MAX: u16 = 600;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -82,7 +82,7 @@ impl Task {
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum TaskKind {
     Command,
@@ -320,7 +320,11 @@ type TaskList = RwSignal<Option<Result<Vec<Task>, Error>>>;
 enum TaskEdit {
     Remark(usize),
     Schedule(String),
-    HttpTimeout { key: String, observed: u16 },
+    Timeout {
+        key: String,
+        kind: TaskKind,
+        observed: u16,
+    },
     Cleanup(String),
 }
 
@@ -505,9 +509,10 @@ pub fn CronView(administrator: bool) -> impl IntoView {
                         let task = task_by_key(rows, &key)?;
                         schedule_editor::editor(task, tasks, editing, saving, notice)
                     }
-                    TaskEdit::HttpTimeout { key, observed } => {
+                    TaskEdit::Timeout { key, kind, observed } => {
                         let task = task_by_key(rows, &key)?;
-                        http_timeout_editor::editor(task, observed, tasks, editing, saving, notice)
+                        (task.kind == kind).then_some(())?;
+                        timeout_editor::editor(task, observed, tasks, editing, saving, notice)
                     }
                     TaskEdit::Cleanup(key) => {
                         let task = task_by_key(rows, &key)?;
@@ -626,7 +631,7 @@ fn task_row(
         }
     });
     let schedule = administrator.then(|| schedule_editor::button(task, editing, saving, notice));
-    let timeout = administrator.then(|| http_timeout_editor::button(task, editing, saving, notice));
+    let timeout = administrator.then(|| timeout_editor::button(task, editing, saving, notice));
     let cleanup = administrator.then(|| cleanup::button(task, editing, saving, notice));
     view! {
         <tr>

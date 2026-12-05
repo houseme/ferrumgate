@@ -30,7 +30,8 @@ pub async fn run_task(
 ) -> Outcome {
     match task.kind {
         TaskKind::Command => {
-            command::run(&task.command, &task.name, limits::COMMAND_TIMEOUT, cancel).await
+            let deadline = Duration::from_secs(u64::from(task.command_timeout_seconds()));
+            command::run(&task.command, &task.name, deadline, cancel).await
         }
         TaskKind::Http => {
             let Some(http_task) = &task.http else {

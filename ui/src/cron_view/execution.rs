@@ -2,7 +2,7 @@ use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
 
-use super::{Error, HTTP_TIMEOUT_MAX, Task, TaskKind, api, task_path, utc_timestamp_key};
+use super::{EXECUTION_TIMEOUT_MAX, Error, Task, TaskKind, api, task_path, utc_timestamp_key};
 
 const CHANGED: &str = "刚才查看的执行已结束或变更。请重新读取当前执行。";
 
@@ -29,7 +29,7 @@ impl Snapshot {
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
                 || utc_timestamp_key(&run.started).is_none()
-                || !(1..=HTTP_TIMEOUT_MAX).contains(&run.timeout)
+                || !(1..=EXECUTION_TIMEOUT_MAX).contains(&run.timeout)
         }) {
             return Err(Error::BadResponse);
         }

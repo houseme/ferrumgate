@@ -48,6 +48,8 @@ const MAX_ENGINE_EVENTS: usize = 256;
 const MAX_VISIBLE_EVENTS: usize = 32;
 const MAX_RESOURCE_LIST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESOURCE_LIST_ITEMS: usize = 1_000;
+const MAX_COMPOSE_VOLUMES: usize = 128;
+const COMPOSE_VOLUME_LABEL: &str = "com.docker.compose.volume";
 const MAX_ACTION_ALLOWED_IDS: usize = 64;
 
 /// The request-driven Docker inventory does not run Docker workers.
@@ -387,6 +389,44 @@ struct InventoryVolume {
     driver: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct EngineComposeVolumes {
+    volumes: Option<Vec<EngineComposeVolume>>,
+    warnings: Option<Vec<IgnoredAny>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct EngineComposeVolume {
+    name: String,
+    driver: String,
+    labels: Option<ComposeVolumeLabels>,
+}
+
+#[derive(Deserialize)]
+struct ComposeVolumeLabels {
+    #[serde(rename = "com.docker.compose.project")]
+    project: Option<String>,
+    #[serde(rename = "com.docker.compose.volume")]
+    volume: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct ComposeVolumeInventory {
+    project: String,
+    #[schemars(length(max = "MAX_COMPOSE_VOLUMES"))]
+    volumes: Vec<ComposeVolume>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct ComposeVolume {
+    name: String,
+    volume_key: String,
+    driver: Option<String>,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all(deserialize = "PascalCase"))]
 struct InventoryNetwork {
@@ -589,7 +629,7 @@ fn valid_container_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
 
-fn valid_compose_service_name(name: &str) -> bool {
+fn valid_compose_resource_name(name: &str) -> bool {
     !name.starts_with('/') && valid_container_name(name)
 }
 
@@ -671,6 +711,7 @@ impl Inventory {
         let compose = self.clone();
         let compose_services = self.clone();
         let compose_stats = self.clone();
+        let compose_volumes = self.clone();
         let images = self.clone();
         let image = self.clone();
         let image_history = self.clone();
@@ -739,6 +780,20 @@ impl Inventory {
                 "Read bounded service and container states for one local Compose project",
                 move |Path(name): Path<String>| async move {
                     compose_services.compose_services(&name).await.map(Json)
+                },
+            )
+            .modeled_route(
+                Method::GET,
+                "/api/docker/compose/projects/{name}/volumes",
+                "List bounded volumes labeled for one local Compose project",
+                RouteModels::default()
+                    .response::<ComposeVolumeInventory>()
+                    .error_response(StatusCode::BAD_REQUEST, "Invalid Compose project name")
+                    .error_response(StatusCode::BAD_GATEWAY, "Docker inventory unavailable")
+                    .error_response(StatusCode::SERVICE_UNAVAILABLE, "Docker inventory is busy")
+                    .error_response(StatusCode::GATEWAY_TIMEOUT, "Docker inventory timed out"),
+                move |Path(name): Path<String>| async move {
+                    compose_volumes.compose_volumes(&name).await.map(Json)
                 },
             )
             .modeled_route(
@@ -1233,7 +1288,7 @@ impl Inventory {
     ) -> Result<ComposeStatsSeries, ApiError> {
         validate_compose_project_name(project)
             .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid Compose project name"))?;
-        if !valid_compose_service_name(service) {
+        if !valid_compose_resource_name(service) {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "Invalid Compose service name",
@@ -1332,7 +1387,7 @@ impl Inventory {
                 project.counts.add_container(running);
                 if let Some(service) = labels
                     .service
-                    .filter(|name| valid_compose_service_name(name))
+                    .filter(|name| valid_compose_resource_name(name))
                 {
                     project
                         .services
@@ -1388,7 +1443,7 @@ impl Inventory {
                 project_found = true;
                 let Some(service) = labels
                     .service
-                    .filter(|name| valid_compose_service_name(name))
+                    .filter(|name| valid_compose_resource_name(name))
                 else {
                     continue;
                 };
@@ -1539,6 +1594,77 @@ impl Inventory {
             Ok(ImageDiskUsage {
                 total_bytes: usage.total_bytes,
                 image_count,
+            })
+        })
+        .await
+    }
+
+    async fn compose_volumes(&self, project: &str) -> Result<ComposeVolumeInventory, ApiError> {
+        validate_compose_project_name(project)
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid Compose project name"))?;
+        let filters = serde_json::json!({
+            "label": [format!("{COMPOSE_PROJECT_LABEL}={project}"), COMPOSE_VOLUME_LABEL]
+        });
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("filters", &filters.to_string())
+            .finish();
+        let path = format!("/volumes?{query}");
+        self.read(async {
+            let response: EngineComposeVolumes = self
+                .client
+                .inventory_json(&path, MAX_RESOURCE_LIST_BYTES)
+                .await?;
+            let volumes = response.volumes.unwrap_or_default();
+            if response
+                .warnings
+                .is_some_and(|warnings| !warnings.is_empty())
+                || volumes.len() > MAX_RESOURCE_LIST_ITEMS
+            {
+                return Err(DockerError::Protocol(
+                    "Incomplete Docker volume list".into(),
+                ));
+            }
+
+            let mut matching = BTreeMap::new();
+            for volume in volumes {
+                let Some(labels) = volume.labels else {
+                    continue;
+                };
+                if labels.project.as_deref() != Some(project) {
+                    continue;
+                }
+                let Some(volume_key) = labels.volume else {
+                    continue;
+                };
+                let valid_key = (1..=255).contains(&volume_key.len())
+                    && volume_key.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+                    });
+                if !valid_compose_resource_name(&volume.name)
+                    || !valid_key
+                    || matching.len() == MAX_COMPOSE_VOLUMES
+                {
+                    return Err(DockerError::Protocol(
+                        "Invalid or excessive Compose volumes".into(),
+                    ));
+                }
+                let driver = valid_compose_resource_name(&volume.driver).then_some(volume.driver);
+                if matching.insert(volume.name, (volume_key, driver)).is_some() {
+                    return Err(DockerError::Protocol(
+                        "Duplicate Compose volume name".into(),
+                    ));
+                }
+            }
+            Ok(ComposeVolumeInventory {
+                project: project.to_owned(),
+                volumes: matching
+                    .into_iter()
+                    .map(|(name, (volume_key, driver))| ComposeVolume {
+                        name,
+                        volume_key,
+                        driver,
+                    })
+                    .collect(),
             })
         })
         .await

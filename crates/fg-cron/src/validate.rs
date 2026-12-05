@@ -33,7 +33,7 @@ pub(crate) fn validate_spec(key: &str, spec: &str) -> Result<(), Problem> {
 
 /// Applies defaults and trims user-entered text: HTTP timeouts normalize to
 /// [`limits::HTTP_TIMEOUT_DEFAULT`] and clamp to [`limits::HTTP_TIMEOUT_MAX`];
-/// a `command` task drops a stray `http` block.
+/// Each task retains timeout settings for its own kind.
 pub fn normalize(mut config: FileConfig) -> FileConfig {
     for task in &mut config.tasks {
         task.key = task.key.trim().to_owned();
@@ -42,10 +42,14 @@ pub fn normalize(mut config: FileConfig) -> FileConfig {
         task.spec = task.spec.trim().to_owned();
         task.command = task.command.trim().to_owned();
         task.remark = task.remark.trim().to_owned();
-        match (&mut task.http, task.kind) {
-            (Some(http), TaskKind::Http) => normalize_http(http),
-            (http, TaskKind::Command) => *http = None,
-            (None, TaskKind::Http) => {}
+        match task.kind {
+            TaskKind::Http => {
+                task.command_timeout = None;
+                if let Some(http) = &mut task.http {
+                    normalize_http(http);
+                }
+            }
+            TaskKind::Command => task.http = None,
         }
     }
     config
@@ -116,6 +120,18 @@ pub fn validate(config: &FileConfig) -> Vec<Problem> {
             TaskKind::Command => {
                 if task.command.is_empty() {
                     problems.push(Problem::new(format!("{prefix}.command"), "命令不能为空"));
+                }
+                if task
+                    .command_timeout
+                    .is_some_and(|seconds| !(1..=limits::COMMAND_TIMEOUT_MAX).contains(&seconds))
+                {
+                    problems.push(Problem::new(
+                        format!("{prefix}.commandTimeout"),
+                        format!(
+                            "command timeout must be between 1 and {} seconds",
+                            limits::COMMAND_TIMEOUT_MAX
+                        ),
+                    ));
                 }
             }
             TaskKind::Http => {
@@ -195,6 +211,25 @@ mod tests {
             tasks: vec![base_task()],
         });
         assert!(validate(&config).is_empty());
+    }
+
+    #[test]
+    fn command_timeout_accepts_legacy_and_rejects_out_of_range_values() {
+        let mut task = base_task();
+        assert_eq!(task.command_timeout_seconds(), 600);
+        assert!(
+            serde_json::to_value(&task)
+                .unwrap()
+                .get("commandTimeout")
+                .is_none()
+        );
+        for (seconds, valid) in [(0, false), (1, true), (600, true), (601, false)] {
+            task.command_timeout = Some(seconds);
+            let config = normalize(FileConfig {
+                tasks: vec![task.clone()],
+            });
+            assert_eq!(validate(&config).is_empty(), valid, "{seconds} seconds");
+        }
     }
 
     #[test]

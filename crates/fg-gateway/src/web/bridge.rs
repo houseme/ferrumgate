@@ -297,6 +297,7 @@ fn compile_wp23_options(
     };
     let connect_timeout = checked_timeout(site.connect_timeout());
     let response_header_timeout = checked_timeout(site.response_header_timeout());
+    let upstream_read_idle = checked_timeout(site.upstream_read_idle_timeout());
     let client_read_idle = if site.client_idle_read_secs <= 3_600 {
         (site.client_idle_read_secs != 0)
             .then(|| Duration::from_secs(u64::from(site.client_idle_read_secs)))
@@ -326,6 +327,7 @@ fn compile_wp23_options(
         upstream_tls: None,
         upstream_clients: None,
         response_header_timeout,
+        upstream_read_idle,
         client_read_idle,
         identity,
         rewrites,

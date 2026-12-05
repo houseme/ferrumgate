@@ -10,6 +10,7 @@ use crate::{
     list::{DEFAULT_PAGE_SIZE, filter_sorted, paginate},
 };
 
+mod credentials;
 mod provider_catalog;
 mod record_edit;
 mod task_draft;
@@ -1110,6 +1111,9 @@ fn SavedTasksView(administrator: bool, group_edit: GroupEditState) -> impl IntoV
                     })}
                     {task_timing_details(task.timing(), "已保存时间选项", "自动")}
                     {administrator.then(|| saved_metadata_editor(task, busy, saving_metadata, result, list, metadata_notice, group_edit))}
+                    {(administrator && !task.enable && task.provider == "cloudflare").then(|| view! {
+                        <credentials::CloudflareCredentials task_key=task.key.clone() busy pending=detail_pending/>
+                    })}
                     <SavedTaskComparison task_key=task.key.clone() summary_busy=busy pending=detail_pending/>
                     <SavedRecords task_key=task.key.clone() administrator summary_busy=busy pending=detail_pending/>
                     <SavedRecordsComparison task_key=task.key.clone() summary_busy=busy pending=detail_pending/>

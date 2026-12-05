@@ -256,6 +256,13 @@ pub fn validate(config: &FileConfig) -> Vec<Problem> {
 fn validate_site(site: &Site, path: &str, problems: &mut Vec<Problem>) {
     let field = |name: &str| format!("{path}.{name}");
 
+    if let Err(reason) = site.upstream_read_idle_timeout() {
+        problems.push(Problem {
+            field: field("upstreamIdleReadSecs"),
+            reason: reason.to_owned(),
+        });
+    }
+
     if site.domains.is_empty() {
         problems.push(Problem {
             field: field("domains"),
@@ -1030,6 +1037,7 @@ mod tests {
         bad.timeouts_tls_secs = 301;
         bad.timeouts_response_secs = 86_401;
         bad.client_idle_read_secs = 3601;
+        bad.upstream_idle_read_secs = Some(3601);
         let problems = validate(&config(vec![listener("a", 8080, vec![bad])]));
         for name in [
             "lbPolicy",
@@ -1037,6 +1045,7 @@ mod tests {
             "timeoutsTlsSecs",
             "timeoutsResponseSecs",
             "clientIdleReadSecs",
+            "upstreamIdleReadSecs",
         ] {
             assert!(
                 problems

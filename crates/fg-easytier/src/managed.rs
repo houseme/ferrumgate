@@ -1,15 +1,18 @@
 use std::{
     collections::BTreeSet,
     net::{IpAddr, SocketAddr},
+    num::NonZeroU32,
     path::Path,
     sync::Arc,
+    time::SystemTime,
 };
 
 use anyhow::{Context as _, Result, ensure};
 use fg_config::ConfigStore;
 use fg_core::settings::Settings;
 use fg_proc::{
-    ManagedProcess, Owner, PinnedExecutable, ProcessStatus, Spec, resolve::trusted_executable,
+    ManagedProcess, ObservedRestartError, Owner, PinnedExecutable, ProcessStatus, Spec,
+    resolve::trusted_executable,
 };
 use tokio::sync::watch;
 
@@ -29,6 +32,35 @@ impl ManagedInstance {
     /// Current supervisor state, including the actual child PID when running.
     pub fn status(&self) -> ProcessStatus {
         self.process.status()
+    }
+
+    /// Returns process metadata and the matching start time from a single snapshot.
+    pub fn observed_status(&self) -> (ProcessStatus, Option<SystemTime>) {
+        self.process.observed_status()
+    }
+
+    /// Restarts the observed process from its verified program and loaded settings.
+    ///
+    /// # Errors
+    /// Returns an error for stale identity, an unpinned executable, blocked outbound,
+    /// a paused or draining supervisor, or a failed restart.
+    pub async fn restart_observed(
+        &self,
+        pid: NonZeroU32,
+        since: SystemTime,
+        mut outbound: watch::Receiver<Arc<Settings>>,
+    ) -> Result<(), ObservedRestartError> {
+        if self.program_snapshot.is_none() {
+            return Err(ObservedRestartError::Stale);
+        }
+        let mut paused = self.paused.subscribe();
+        // The effective supervisor policy may still be catching up to these channels.
+        tokio::select! {
+            biased;
+            _ = outbound.wait_for(|settings| settings.restrict_outbound) => Err(ObservedRestartError::Unavailable),
+            _ = paused.wait_for(|paused| *paused) => Err(ObservedRestartError::Unavailable),
+            result = self.process.restart_observed(pid, since) => result,
+        }
     }
 
     /// Whether this process retains a verified copy for the startup program pin.
@@ -240,11 +272,15 @@ mod tests {
     use super::local_peer;
 
     #[cfg(unix)]
-    #[test]
-    fn managed_program_pin_rejects_a_wrong_digest_and_is_optional() -> anyhow::Result<()> {
-        use std::{fs, os::unix::fs::PermissionsExt as _};
+    #[tokio::test]
+    async fn managed_program_pin_rejects_bad_digest_and_unpinned_restart() -> anyhow::Result<()> {
+        use std::{
+            fs, num::NonZeroU32, os::unix::fs::PermissionsExt as _, sync::Arc, time::SystemTime,
+        };
 
         use fg_config::ConfigStore;
+        use fg_core::settings::Settings;
+        use fg_proc::ObservedRestartError;
 
         use crate::{FileConfig, Instance, ProgramSettings, VipMode};
 
@@ -275,7 +311,15 @@ mod tests {
         };
         assert!(error.to_string().contains("does not match programSha256"));
         configuration.settings.program_sha256 = None;
-        assert!(!super::prepare(&store, configuration)?.program_pin_configured());
+        let unpinned = super::prepare(&store, configuration)?;
+        assert!(!unpinned.program_pin_configured());
+        let (_policy, outbound) = tokio::sync::watch::channel(Arc::new(Settings::default()));
+        assert_eq!(
+            unpinned
+                .restart_observed(NonZeroU32::MIN, SystemTime::now(), outbound)
+                .await,
+            Err(ObservedRestartError::Stale)
+        );
         Ok(())
     }
 

@@ -527,11 +527,21 @@ async fn configured_unicast_wake_is_scoped_and_follows_live_outbound_policy() ->
         .0,
         StatusCode::NOT_FOUND
     );
-    let (status, readiness, _) = call(admin, Method::GET, READINESS, read, Bytes::new()).await?;
+    let (status, readiness, _) =
+        call(admin, Method::GET, READINESS, read.clone(), Bytes::new()).await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        readiness,
-        json!({"enable":true,"wakeAvailable":true,"outboundRestricted":false,"ready":true})
+    assert_eq!(readiness["ready"], true);
+    assert_eq!(readiness["lastReachability"]["status"], "reachable");
+    assert!(
+        readiness["lastReachability"]["ageSeconds"]
+            .as_u64()
+            .is_some_and(|age| age < 30)
+    );
+    assert!(!readiness.to_string().contains(&check_addr));
+    assert!(
+        timeout(Duration::from_millis(50), status_peer.accept())
+            .await
+            .is_err()
     );
     for key in ["112345abcdef", "212345abcdef"] {
         assert_eq!(
@@ -558,6 +568,10 @@ async fn configured_unicast_wake_is_scoped_and_follows_live_outbound_policy() ->
     }
 
     update_policy(admin, &cookie, true).await?;
+    let (status, readiness, _) =
+        call(admin, Method::GET, READINESS, read.clone(), Bytes::new()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(readiness["lastReachability"].is_null());
     assert_eq!(
         call(admin, Method::POST, WAKE, write, Bytes::new())
             .await?
@@ -569,6 +583,11 @@ async fn configured_unicast_wake_is_scoped_and_follows_live_outbound_policy() ->
             .await
             .is_err()
     );
+    update_policy(admin, &cookie, false).await?;
+    let (status, readiness, _) = call(admin, Method::GET, READINESS, read, Bytes::new()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(readiness["ready"], true);
+    assert!(readiness["lastReachability"].is_null());
     fgate.kill().await?;
     Ok(())
 }

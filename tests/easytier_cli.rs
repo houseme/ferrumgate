@@ -13,6 +13,7 @@ use mesh_inventory::{request, request_with_credentials, start, token};
 
 const INSTANCES: &str = "/api/easytier/instances";
 const PAUSE: &str = "/api/easytier/instance/pause";
+const RESTART: &str = "/api/easytier/instance/restart";
 const STATUS: &str = "/api/easytier/status";
 
 #[tokio::test]
@@ -35,6 +36,7 @@ async fn explicit_easytier_inventory_is_scoped_readonly_and_filtered() -> Result
     assert_eq!(status, StatusCode::OK);
     assert!(openapi["paths"][INSTANCES].is_null());
     assert!(openapi["paths"][PAUSE].is_null());
+    assert!(openapi["paths"][RESTART].is_null());
     child.kill().await?;
 
     store.save(
@@ -93,6 +95,7 @@ async fn explicit_easytier_inventory_is_scoped_readonly_and_filtered() -> Result
         openapi["paths"][PAUSE]["put"]["x-required-scope"],
         "easytier:write"
     );
+    assert_eq!(openapi["paths"][RESTART]["post"]["x-token-allowed"], false);
     assert_eq!(
         request_with_credentials(
             admin,
@@ -211,7 +214,24 @@ async fn managed_easytier_pauses_and_drains_local_peer_under_outbound_policy() -
     let pause = |credentials, body| {
         request_with_credentials(admin, Method::PUT, PAUSE, credentials, Some(body))
     };
+    let restart = |credentials, body| {
+        request_with_credentials(admin, Method::POST, RESTART, credentials, Some(body))
+    };
     let writer = || Some((header::AUTHORIZATION, format!("Bearer {write}")));
+    let administrator = || Some((header::COOKIE, cookie.clone()));
+    let stale = json!({"expectedPid": 1, "expectedSince": "2000-01-01T00:00:00Z"});
+    assert_eq!(
+        restart(None, stale.clone()).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        restart(writer(), stale.clone()).await?.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        restart(administrator(), stale.clone()).await?.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     assert_eq!(
         pause(None, json!({"paused": true})).await?.0,
         StatusCode::UNAUTHORIZED
@@ -257,6 +277,36 @@ async fn managed_easytier_pauses_and_drains_local_peer_under_outbound_policy() -
     assert!(!running.to_string().contains("fixture-mesh-secret"));
     assert!(!running.to_string().contains(&digest));
     assert!(!running.to_string().contains(".easytier-core-program-"));
+    let observation = json!({
+        "expectedPid": running["instance"]["pid"],
+        "expectedSince": running["instance"]["since"].as_str().context("process start time")?,
+    });
+    let wrong_time =
+        json!({"expectedPid": observation["expectedPid"], "expectedSince": stale["expectedSince"]});
+    assert_eq!(
+        restart(administrator(), wrong_time).await?.0,
+        StatusCode::CONFLICT
+    );
+
+    let original_program = directory.path().join("trusted-fixture");
+    std::fs::rename(&binary, &original_program)?;
+    std::fs::write(&binary, b"replaced startup executable")?;
+    assert_eq!(
+        restart(administrator(), observation.clone()).await?,
+        (StatusCode::OK, json!({"ok": true}))
+    );
+    assert_eq!(timeout(DEADLINE, socket.read(&mut ready)).await??, 0);
+    let (mut socket, _) = timeout(DEADLINE, peer.accept()).await??;
+    timeout(DEADLINE, socket.read_exact(&mut ready)).await??;
+    assert_eq!(&ready, b"ready");
+    let (code, running) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_ne!(running["instance"]["pid"], observation["expectedPid"]);
+    assert_eq!(running["instance"]["runningProgramVerified"], true);
+    assert_eq!(
+        restart(administrator(), observation.clone()).await?.0,
+        StatusCode::CONFLICT
+    );
     let pid = running["instance"]["pid"]
         .as_u64()
         .context("managed EasyTier pid")?;
@@ -269,6 +319,10 @@ async fn managed_easytier_pauses_and_drains_local_peer_under_outbound_policy() -
             (StatusCode::OK, json!({"paused": true}))
         );
     }
+    assert_eq!(
+        restart(administrator(), observation).await?.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     assert_eq!(timeout(DEADLINE, socket.read(&mut ready)).await??, 0);
     timeout(DEADLINE, async {
         loop {
@@ -305,7 +359,6 @@ async fn managed_easytier_pauses_and_drains_local_peer_under_outbound_policy() -
             .is_err()
     );
 
-    std::fs::write(&binary, b"replaced startup executable")?;
     policy(false).await?;
     let (mut socket, _) = timeout(DEADLINE, peer.accept()).await??;
     timeout(DEADLINE, socket.read_exact(&mut ready)).await??;

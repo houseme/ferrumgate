@@ -13,9 +13,10 @@ pub mod limits {
     pub const HISTORY_PER_TASK: usize = 20;
     /// Upstream: merged command/HTTP output summary length cap.
     pub const OUTPUT_MAX_CHARS: usize = 4000;
-    /// FerrumGate protection: upstream has no per-task command timeout
-    /// field, so the module applies a fixed ceiling to every command run.
-    pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
+    /// Command tasks may set a shorter deadline than this ceiling, in seconds.
+    pub const COMMAND_TIMEOUT_MAX: u32 = 600;
+    /// Default deadline for commands without an explicit timeout.
+    pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(COMMAND_TIMEOUT_MAX as u64);
     /// HTTP tasks: `timeout: 0` normalizes to this many seconds.
     pub const HTTP_TIMEOUT_DEFAULT: u32 = 30;
     /// HTTP tasks: ceiling for `timeout` in seconds.
@@ -67,9 +68,21 @@ pub struct Task {
     pub kind: TaskKind,
     /// Shell command for `kind: command`, run through `sh -c`.
     pub command: String,
+    /// Optional command deadline in seconds. Omission uses the 600-second default.
+    #[serde(rename = "commandTimeout", skip_serializing_if = "Option::is_none")]
+    pub command_timeout: Option<u32>,
     /// Request configuration for `kind: http`.
     pub http: Option<HttpTask>,
     pub remark: String,
+}
+
+impl Task {
+    /// Returns the bounded deadline for this task when it runs as a command.
+    pub fn command_timeout_seconds(&self) -> u32 {
+        self.command_timeout
+            .unwrap_or(limits::COMMAND_TIMEOUT_MAX)
+            .clamp(1, limits::COMMAND_TIMEOUT_MAX)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

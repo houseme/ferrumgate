@@ -153,6 +153,8 @@ pub(crate) struct SiteProxyOptions {
     /// Per-site response header deadline; None falls back to the
     /// settings-level timeout.
     pub response_header_timeout: Option<Duration>,
+    /// Explicit deadline while waiting for the next upstream response frame.
+    pub upstream_read_idle: Option<Duration>,
     /// Explicit timeout while waiting for the visitor's next upload frame.
     pub client_read_idle: Option<Duration>,
     /// Stripped from every request on this site (forgery guard).
@@ -214,6 +216,7 @@ impl Default for SiteProxyOptions {
             upstream_tls: None,
             upstream_clients: None,
             response_header_timeout: None,
+            upstream_read_idle: None,
             client_read_idle: None,
             identity: Vec::new(),
             rewrites: Vec::new(),

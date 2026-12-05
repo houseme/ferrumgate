@@ -9,7 +9,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use crate::{archive, restore::RestorePreflight, runtime::ManagerError};
 
 /// The observed archive and configuration identities plus redacted file classifications.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreCandidate {
     pub candidate_id: String,

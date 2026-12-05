@@ -2113,6 +2113,127 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     );
     assert_eq!(store.versions("ddns")?.len(), versions_before + 1);
 
+    check_conditional_credentials(address, &store, &token, &writer).await?;
     child.kill().await?;
+    Ok(())
+}
+
+async fn check_conditional_credentials(
+    address: SocketAddr,
+    store: &ConfigStore,
+    reader: &str,
+    writer: &str,
+) -> Result<()> {
+    const FIRST: &str = "/api/ddns/tasks/012345abcdef/credentials/conditional";
+    const SECOND: &str = "/api/ddns/tasks/212345abcdef/credentials/conditional";
+    let mut document: Value = serde_json::from_slice(
+        &store
+            .load_raw("ddns")?
+            .context("saved DDNS configuration")?,
+    )?;
+    for task in document["tasks"]
+        .as_array_mut()
+        .context("saved DDNS tasks")?
+    {
+        task["enable"] = false.into();
+    }
+    store.save("ddns", &document)?;
+    let get_revision = |path| async move {
+        let (status, headers, body) =
+            request_with_body(address, Method::GET, path, Some(reader), None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        let observed: Value = serde_json::from_slice(&body)?;
+        assert_eq!(observed.as_object().unwrap().len(), 2);
+        assert_eq!(observed["provider"], "cloudflare");
+        let revision = observed["revision"].as_str().context("DDNS revision")?;
+        assert_eq!(revision.len(), 43);
+        Ok::<_, anyhow::Error>(revision.to_owned())
+    };
+    assert_eq!(
+        request(address, Method::GET, FIRST, None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let revision = get_revision(FIRST).await?;
+    let active = request(address, Method::GET, "/api/ddns/tasks", Some(reader)).await?;
+    assert_eq!(active.0, StatusCode::OK);
+    let mut body = json!({
+        "revision": revision,
+        "replacement": {
+            "provider": "cloudflare", "credentials": {"secret": "fixture-conditional-secret"}
+        },
+    });
+    let put = |path, credential, body: String| async move {
+        let (status, headers, bytes) =
+            request_with_body(address, Method::PUT, path, credential, Some(&body)).await?;
+        assert!(!std::str::from_utf8(&bytes)?.contains("fixture-conditional-secret"));
+        Ok::<_, anyhow::Error>((status, headers, bytes))
+    };
+    let before = store.load_raw("ddns")?;
+    let history_before = store.versions("ddns")?.len();
+    for (path, credential, expected) in [
+        (FIRST, None, StatusCode::UNAUTHORIZED),
+        (FIRST, Some(reader), StatusCode::FORBIDDEN),
+        (SECOND, Some(writer), StatusCode::PRECONDITION_FAILED),
+    ] {
+        let (status, headers, _) = put(path, credential, body.to_string()).await?;
+        assert_eq!(status, expected);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+    }
+    assert_eq!(store.load_raw("ddns")?, before);
+    assert_eq!(store.versions("ddns")?.len(), history_before);
+
+    // Edit only a secret while keeping the provider and public metadata intact.
+    let tasks = document["tasks"]
+        .as_array_mut()
+        .context("saved DDNS tasks")?;
+    let first_index = tasks
+        .iter()
+        .position(|task| task["key"] == "012345abcdef")
+        .context("observed DDNS task")?;
+    tasks[first_index]["credentials"]["secret"] = "fixture-other-editor-secret".into();
+    store.save("ddns", &document)?;
+    let drifted = store.load_raw("ddns")?;
+    let history_drifted = store.versions("ddns")?.len();
+    let (status, headers, _) = put(FIRST, Some(writer), body.to_string()).await?;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(store.load_raw("ddns")?, drifted);
+    assert_eq!(store.versions("ddns")?.len(), history_drifted);
+
+    body["revision"] = get_revision(FIRST).await?.into();
+    let (status, headers, result) = put(FIRST, Some(writer), body.to_string()).await?;
+    assert_eq!(status, StatusCode::OK, "{result:?}");
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result)?,
+        json!({"ok":true})
+    );
+    document["tasks"][first_index]["credentials"] =
+        json!({"id":"", "secret":"fixture-conditional-secret", "extra":{}});
+    let saved = store.load_raw("ddns")?.context("staged credentials")?;
+    assert_eq!(serde_json::from_slice::<Value>(&saved)?, document);
+    assert_eq!(
+        request(address, Method::GET, "/api/ddns/tasks", Some(reader)).await?,
+        active
+    );
+
+    body["revision"] = get_revision(FIRST).await?.into();
+    let (status, headers, _) = put(FIRST, Some(writer), body.to_string()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(store.load_raw("ddns")?.as_deref(), Some(saved.as_slice()));
+    assert_eq!(store.versions("ddns")?.len(), history_drifted + 1);
+
+    document["tasks"][first_index]["enable"] = true.into();
+    store.save("ddns", &document)?;
+    assert_eq!(
+        request(address, Method::GET, FIRST, Some(reader)).await?.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        put(FIRST, Some(writer), body.to_string()).await?.0,
+        StatusCode::CONFLICT
+    );
     Ok(())
 }

@@ -14,6 +14,9 @@ use fg_admin::update::{
 use fg_release_sig::ChecksumEntry;
 use serde::Serialize;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod upgrade;
+
 const LAYOUT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Args)]
@@ -48,6 +51,23 @@ pub(super) struct VerifyReleaseArgs {
         value_name = "PATH"
     )]
     prepare_binary: Option<PathBuf>,
+    /// Publish an offline upgrade bundle with verified candidate and rollback binaries.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[arg(
+        long,
+        requires_all = ["expect_target", "inspect_layout", "current_binary", "expected_current_sha256"],
+        conflicts_with_all = ["directory", "prepare_binary"],
+        value_name = "DIR"
+    )]
+    prepare_upgrade: Option<PathBuf>,
+    /// Current local executable to include as the rollback copy.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[arg(long, requires = "prepare_upgrade", value_name = "PATH")]
+    current_binary: Option<PathBuf>,
+    /// Independently recorded SHA-256 of the current executable.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[arg(long, requires = "prepare_upgrade", value_name = "DIGEST", value_parser = upgrade::parse_sha256)]
+    expected_current_sha256: Option<String>,
     /// Emit one JSON document after all selected artifacts are verified.
     #[arg(long)]
     json: bool,
@@ -137,6 +157,7 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
         let mut candidate = args
             .prepare_binary
             .as_deref()
+            .or(args.prepare_upgrade.as_deref())
             .map(BinaryCandidate::new)
             .transpose()?;
         let layout = read_regular(path, |file, metadata| {
@@ -153,12 +174,34 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
         })?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(candidate) = candidate {
-            candidate.publish(
-                layout
-                    .as_ref()
-                    .context("missing release layout")?
-                    .binary_bytes,
-            )?;
+            let size = layout
+                .as_ref()
+                .context("missing release layout")?
+                .binary_bytes;
+            if let Some(directory) = args.prepare_upgrade {
+                let receipt = upgrade::publish(
+                    candidate,
+                    size,
+                    &key_id,
+                    args.expect_target
+                        .as_deref()
+                        .context("missing release target")?,
+                    entry,
+                    args.current_binary
+                        .as_deref()
+                        .context("missing current binary")?,
+                    args.expected_current_sha256
+                        .as_deref()
+                        .context("missing current binary SHA-256")?,
+                )?;
+                if args.json {
+                    println!("{receipt}");
+                } else {
+                    println!("Prepared verified upgrade bundle {directory:?}");
+                }
+                return Ok(());
+            }
+            candidate.publish(size)?;
         }
         let digest = &entry.sha256;
         if args.json {
@@ -313,32 +356,15 @@ impl BinaryCandidate {
     }
 
     fn publish(self, size: u64) -> Result<()> {
-        use rustix::fs::{
-            AtFlags, Mode, RenameFlags, fchmod, fstat, fsync, lstat, renameat_with, statat,
-        };
+        use rustix::fs::{RenameFlags, fsync, renameat_with};
 
         ensure!(
             self.file.metadata()?.len() == size,
             "prepared binary differs from the inspected length"
         );
-        fchmod(&self.file, Mode::RUSR | Mode::WUSR | Mode::XUSR)?;
-        self.file.sync_all().context("sync the prepared binary")?;
-        let anchored = fstat(&self.parent)?;
-        let parent_path = self
-            .destination
-            .parent()
-            .context("locate the binary parent")?;
-        let named = lstat(parent_path)?;
-        ensure!(
-            (named.st_dev, named.st_ino) == (anchored.st_dev, anchored.st_ino),
-            "prepared binary parent moved"
-        );
-        let written = fstat(&self.file)?;
-        let staged = statat(&self.directory, "candidate", AtFlags::SYMLINK_NOFOLLOW)?;
-        ensure!(
-            (staged.st_dev, staged.st_ino) == (written.st_dev, written.st_ino),
-            "prepared binary staging file changed"
-        );
+        sync_executable(&self.file)?;
+        self.check_parent()?;
+        self.check_entry("candidate", &self.file)?;
         let filename = self
             .destination
             .file_name()
@@ -360,6 +386,42 @@ impl BinaryCandidate {
         })?;
         Ok(())
     }
+
+    fn check_parent(&self) -> Result<()> {
+        use rustix::fs::{fstat, lstat};
+
+        let anchored = fstat(&self.parent)?;
+        let parent_path = self
+            .destination
+            .parent()
+            .context("locate the binary parent")?;
+        let named = lstat(parent_path)?;
+        ensure!(
+            (named.st_dev, named.st_ino) == (anchored.st_dev, anchored.st_ino),
+            "prepared binary parent moved"
+        );
+        Ok(())
+    }
+
+    fn check_entry(&self, name: &str, file: &File) -> Result<()> {
+        use rustix::fs::{AtFlags, fstat, statat};
+
+        let written = fstat(file)?;
+        let staged = statat(&self.directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        ensure!(
+            (staged.st_dev, staged.st_ino) == (written.st_dev, written.st_ino),
+            "prepared binary staging file changed"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sync_executable(file: &File) -> Result<()> {
+    use rustix::fs::{Mode, fchmod};
+
+    fchmod(file, Mode::RUSR | Mode::WUSR | Mode::XUSR)?;
+    file.sync_all().context("sync the prepared binary")
 }
 
 #[cfg(all(

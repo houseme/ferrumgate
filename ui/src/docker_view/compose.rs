@@ -18,10 +18,12 @@ use crate::{
 const PROJECTS_PATH: &str = "api/docker/compose/projects";
 const PROJECTS_NOT_FOUND: &str = "此实例未提供 Compose 项目清单接口。";
 const SERVICES_NOT_FOUND: &str = "Compose 项目不存在，或服务快照接口不可用。";
+const VOLUMES_NOT_FOUND: &str = "Compose 项目卷接口不可用。";
 const STATS_NOT_FOUND: &str = "容器或统计接口不存在。";
 const SERIES_NOT_FOUND: &str = "副本已离开当前 Compose 服务，或短时采样接口不可用。";
 // The Engine inventory endpoints accept at most this many input containers.
 const MAX_CONTAINERS: usize = 1_000;
+const MAX_VOLUMES: usize = 128;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -151,6 +153,43 @@ fn replica_health_counts(containers: &[Container]) -> [(ReplicaHealth, usize); 4
 struct Selection {
     name: String,
     snapshot: Load<Vec<Service>>,
+    volumes: Option<Load<VolumeSnapshot>>,
+}
+
+#[derive(Deserialize)]
+struct VolumeSnapshot {
+    project: String,
+    volumes: Vec<ComposeVolume>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ComposeVolume {
+    name: String,
+    volume_key: String,
+    driver: Option<String>,
+}
+
+impl VolumeSnapshot {
+    fn checked(self, name: &str) -> Result<Self, Error> {
+        let mut names = BTreeSet::new();
+        if self.project != name
+            || self.volumes.len() > MAX_VOLUMES
+            || self.volumes.iter().any(|volume| {
+                let valid_key = (1..=255).contains(&volume.volume_key.len())
+                    && volume.volume_key.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+                    });
+                !valid_resource_name(&volume.name)
+                    || !valid_key
+                    || !volume.driver.as_deref().is_none_or(valid_resource_name)
+                    || !names.insert(&volume.name)
+            })
+        {
+            return Err(Error::BadResponse);
+        }
+        Ok(self)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -223,7 +262,7 @@ impl Selection {
     }
 
     fn series_path(&self, target: &ReplicaTarget) -> Option<String> {
-        (self.replica(target)?.state == "running" && valid_service_name(&target.service))
+        (self.replica(target)?.state == "running" && valid_resource_name(&target.service))
             .then_some(())?;
         let path = services_path(&target.project)?;
         Some(format!(
@@ -242,7 +281,7 @@ fn valid_project_name(name: &str) -> bool {
             .all(|byte| alphanumeric(byte) || matches!(byte, b'_' | b'-'))
 }
 
-fn valid_service_name(name: &str) -> bool {
+fn valid_resource_name(name: &str) -> bool {
     name.len() <= 255
         && name
             .as_bytes()
@@ -279,7 +318,7 @@ fn project_snapshot(rows: Vec<Project>) -> Result<Vec<Project>, Error> {
         let mut running = 0;
         let mut stopped = 0;
         for (name, counts) in &row.services {
-            if !valid_service_name(name) || !counts.valid() {
+            if !valid_resource_name(name) || !counts.valid() {
                 return Err(Error::BadResponse);
             }
             running += counts.running_containers;
@@ -302,7 +341,7 @@ fn service_snapshot(rows: Vec<Service>) -> Result<Vec<Service>, Error> {
     let mut names = BTreeSet::new();
     let mut ids = BTreeSet::new();
     for row in &rows {
-        if !valid_service_name(&row.name)
+        if !valid_resource_name(&row.name)
             || !names.insert(&row.name)
             || !row.counts.valid()
             || row.counts.status() != row.status
@@ -365,6 +404,7 @@ pub(super) fn ComposeInventory() -> impl IntoView {
             selected.set(Some(Selection {
                 name: name.clone(),
                 snapshot: Load::Pending,
+                volumes: None,
             }));
         });
         spawn_local(async move {
@@ -384,6 +424,50 @@ pub(super) fn ComposeInventory() -> impl IntoView {
                                     Ok(rows) => Load::Ready(rows),
                                     Err(error) => Load::Failed(notice(error, SERVICES_NOT_FOUND)),
                                 };
+                            }
+                        });
+                    }
+                }
+                let _ = busy.try_set(false);
+            });
+        });
+    });
+    let load_volumes = Callback::new(move |name: String| {
+        if !can_select.get_untracked()
+            || !valid_project_name(&name)
+            || !selected.with_untracked(|item| item.as_ref().is_some_and(|item| item.name == name))
+        {
+            return;
+        }
+        let path = format!("{PROJECTS_PATH}/{name}/volumes");
+        batch(|| {
+            busy.set(true);
+            selected.update(|item| {
+                if let Some(item) = item {
+                    item.volumes = Some(Load::Pending);
+                }
+            });
+        });
+        spawn_local(async move {
+            let result = api::get::<VolumeSnapshot>(&path)
+                .await
+                .and_then(|snapshot| snapshot.checked(&name));
+            batch(|| {
+                match result {
+                    Err(error @ Error::Http(401 | 403)) => {
+                        let _ = selected.try_set(None);
+                        let _ = replica.try_set(None);
+                        finish_inventory_read(projects, read, Err(error), PROJECTS_NOT_FOUND);
+                    }
+                    result => {
+                        let _ = selected.try_update(|selection| {
+                            if let Some(item) = selection
+                                && item.name == name
+                            {
+                                item.volumes = Some(match result {
+                                    Ok(snapshot) => Load::Ready(snapshot),
+                                    Err(error) => Load::Failed(notice(error, VOLUMES_NOT_FOUND)),
+                                });
                             }
                         });
                     }
@@ -529,26 +613,36 @@ pub(super) fn ComposeInventory() -> impl IntoView {
             }))}
             {move || selected.with(|selection| selection.as_ref().map(|item| {
                 let name = item.name.clone();
+                let volume_project = name.clone();
                 let title = format!("Compose 服务 · {name}");
                 let content = match &item.snapshot {
                     Load::Pending => view! { <p role="status">"正在读取 Compose 服务…"</p> }.into_any(),
                     Load::Failed(reason) => view! { <p role="status">{*reason}</p> }.into_any(),
                     Load::Ready(rows) => service_table(rows, service_page, &name, load_replica, can_select),
                 };
+                let volume_action = if item.volumes.is_none() { "读取项目卷" } else { "刷新项目卷" };
+                let volumes = item.volumes.as_ref().map(|state| match state {
+                    Load::Pending => view! { <p role="status">"正在读取项目卷…"</p> }.into_any(),
+                    Load::Failed(reason) => view! { <p role="status">{*reason}</p> }.into_any(),
+                    Load::Ready(snapshot) => volume_table(&snapshot.volumes),
+                });
                 view! {
                     <section class="perf-card-body" aria-labelledby="docker-compose-services-heading">
                         <h3 id="docker-compose-services-heading">{title}</h3>
                         <div class="list-toolbar">
                             <button type="button" class="quiet" disabled=move || !can_select.get()
                                 on:click=move |_| select.run(name.clone())>"刷新服务"</button>
+                            <button type="button" class="quiet" disabled=move || !can_select.get()
+                                on:click=move |_| load_volumes.run(volume_project.clone())>{volume_action}</button>
                             <button type="button" class="quiet"
                                 on:click=move |_| batch(|| {
                                     cancel_series();
                                     selected.set(None);
                                     replica.set(None);
-                                })>"关闭服务清单"</button>
+                                })>"关闭项目详情"</button>
                         </div>
                         {content}
+                        {volumes}
                     </section>
                 }
             }))}
@@ -594,6 +688,35 @@ pub(super) fn ComposeInventory() -> impl IntoView {
             }))}
         </section>
     }
+}
+
+fn volume_table(volumes: &[ComposeVolume]) -> AnyView {
+    if volumes.is_empty() {
+        return view! { <p class="list-empty" role="status">"该项目暂无带 Compose 标记的卷。"</p> }
+            .into_any();
+    }
+    let rows = volumes
+        .iter()
+        .map(|volume| {
+            view! {
+                <tr><th scope="row">{volume.volume_key.clone()}</th>
+                    <td>{volume.name.clone()}</td>
+                    <td>{volume.driver.clone().unwrap_or_else(|| "未报告".into())}</td>
+                </tr>
+            }
+        })
+        .collect_view();
+    view! {
+        <div class="table-scroll">
+            <table>
+                <caption>"Compose 项目卷"</caption>
+                <thead><tr><th scope="col">"卷键"</th><th scope="col">"名称"</th>
+                    <th scope="col">"驱动"</th></tr></thead>
+                <tbody>{rows}</tbody>
+            </table>
+        </div>
+    }
+    .into_any()
 }
 
 fn series_view(series: &StatsSeries) -> impl IntoView + use<> {
@@ -777,6 +900,21 @@ mod tests {
     use serde_json::{Value, json};
 
     #[test]
+    fn volume_snapshot_requires_the_selected_project_and_unique_safe_rows() {
+        let volume = json!({"name":"alpha_data","volumeKey":"_data","driver":null});
+        let check = |project: &str, rows: Vec<Value>| {
+            serde_json::from_value::<VolumeSnapshot>(json!({"project":project,"volumes":rows}))
+                .unwrap()
+                .checked("alpha")
+        };
+        assert!(check("alpha", vec![volume.clone()]).is_ok());
+        assert!(check("alpha-shadow", vec![volume.clone()]).is_err());
+        assert!(check("alpha", vec![volume.clone(), volume.clone()]).is_err());
+        assert!(check("alpha", vec![volume; MAX_VOLUMES + 1]).is_err());
+        assert!(check("alpha", vec![json!({"name":"../data","volumeKey":"data"})]).is_err());
+    }
+
+    #[test]
     fn service_requests_accept_only_the_production_project_name_grammar() {
         assert_eq!(
             services_path("a_2-z"),
@@ -848,6 +986,7 @@ mod tests {
         let mut selection = Selection {
             name: "alpha".into(),
             snapshot: Load::Ready(service_snapshot(rows).unwrap()),
+            volumes: None,
         };
         let target = ReplicaTarget {
             project: "alpha".into(),

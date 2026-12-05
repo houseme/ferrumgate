@@ -534,6 +534,133 @@ fn verifies_one_local_artifact_using_independent_minisign_trust() -> Result<()> 
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn publishes_an_upgrade_bundle_bound_to_the_signed_archive_and_current_binary() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    let name = "fgate_v1.0.0_linux_amd64.tar.gz";
+    let archive = root.join(name);
+    let current = root.join("installed");
+    let bundle = root.join("upgrade");
+    let elf = hex::decode(RELEASE_ELF_GZIP)?;
+    let archive_sha256 = sha256_reader(elf.as_slice())?;
+    let manifest = format!("{archive_sha256}  {name}\n");
+    let key_id = KeyId([75; 8]);
+    let key = SecretKey::from_seed(key_id, [27; 32]);
+    fs::write(&archive, &elf)?;
+    fs::write(root.join("checksums.txt"), &manifest)?;
+    fs::write(
+        root.join("checksums.txt.minisig"),
+        key.sign(manifest.as_bytes(), "fixture signature", "upgrade bundle")?,
+    )?;
+    fs::write(
+        root.join("trusted.pub"),
+        key.public_key().to_pub_file("test trust"),
+    )?;
+    let mut candidate = [0; 64];
+    candidate[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    candidate[16..20].copy_from_slice(&[2, 0, 62, 0]);
+    let mut old = candidate;
+    old[63] = 1;
+    fs::write(&current, old)?;
+    fs::set_permissions(&current, fs::Permissions::from_mode(0o755))?;
+    let current_sha256 = sha256_reader(old.as_slice())?;
+
+    let command = |installed: &Path| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fgate"));
+        command
+            .current_dir(root)
+            .args([
+                "verify-release",
+                name,
+                "--inspect-layout",
+                "--expect-target",
+                "linux-amd64",
+                "--checksums",
+                "checksums.txt",
+                "--signature",
+                "checksums.txt.minisig",
+                "--public-key",
+                "trusted.pub",
+                "--prepare-upgrade",
+                "upgrade",
+                "--current-binary",
+            ])
+            .arg(installed)
+            .arg("--json");
+        command
+    };
+    let run = |installed: &Path, digest: &str| {
+        command(installed)
+            .args(["--expected-current-sha256", digest])
+            .output()
+    };
+    assert_eq!(command(&current).output()?.status.code(), Some(2));
+    assert_eq!(run(&current, "xyz")?.status.code(), Some(2));
+    let mismatch = run(&current, &"0".repeat(64))?;
+    assert!(!mismatch.status.success());
+    assert!(
+        String::from_utf8_lossy(&mismatch.stderr).contains("current executable SHA-256 mismatch")
+    );
+    fs::write(&archive, b"tampered release")?;
+    let tampered = run(&current, &current_sha256)?;
+    assert!(!tampered.status.success());
+    assert!(String::from_utf8_lossy(&tampered.stderr).contains("SHA-256 mismatch for artifact"));
+    fs::write(&archive, elf)?;
+    let alias = root.join("installed-symlink");
+    symlink(&current, &alias)?;
+    assert!(!run(&alias, &current_sha256)?.status.success());
+    assert!(!bundle.exists());
+
+    symlink("missing-target", &bundle)?;
+    assert!(!run(&current, &current_sha256)?.status.success());
+    assert_eq!(fs::read_link(&bundle)?, Path::new("missing-target"));
+    fs::remove_file(&bundle)?;
+    let prepared = run(&current, &current_sha256.to_ascii_uppercase())?;
+    assert!(prepared.status.success(), "{prepared:?}");
+    assert_eq!(fs::read(bundle.join("receipt.json"))?, prepared.stdout);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&prepared.stdout)?,
+        serde_json::json!({
+            "version": 1,
+            "signingKeyId": key_id.to_string(),
+            "target": "linux-amd64",
+            "archiveFilename": name,
+            "archiveSha256": archive_sha256,
+            "candidate": {"filename": "candidate", "bytes": 64, "sha256": sha256_reader(candidate.as_slice())?},
+            "rollback": {"filename": "rollback", "bytes": 64, "sha256": current_sha256},
+        })
+    );
+    assert_eq!(fs::read(bundle.join("candidate"))?, candidate);
+    assert_eq!(fs::read(bundle.join("rollback"))?, old);
+    for path in [&bundle, &bundle.join("candidate"), &bundle.join("rollback")] {
+        assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o700);
+    }
+    assert_eq!(
+        fs::metadata(bundle.join("receipt.json"))?
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let occupied = run(&current, &current_sha256)?;
+    assert!(!occupied.status.success());
+    assert!(occupied.stdout.is_empty());
+    assert_eq!(fs::read(bundle.join("receipt.json"))?, prepared.stdout);
+    assert_eq!(fs::read(&current)?, old);
+    assert_eq!(fs::metadata(&current)?.permissions().mode() & 0o777, 0o755);
+    assert!(!fs::read_dir(root)?.filter_map(Result::ok).any(|entry| {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".ferrumgate-binary-")
+    }));
+    Ok(())
+}
+
 #[test]
 fn verifies_only_the_signed_members_of_an_explicit_release_directory() -> Result<()> {
     let scratch = tempfile::tempdir()?;

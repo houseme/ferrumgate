@@ -35,8 +35,9 @@
 //!   rewrites into a baseline);
 //! - failures: writes are retried on the next poll; after
 //!   [`MAX_CONSECUTIVE_FAILURES`] the sync degrades (application layer
-//!   bans keep working, [`FwStatus::degraded`] says so) and retries only
-//!   after [`BACKOFF`]. Probe failures (no permission, no command, not
+//!   bans keep working, [`FwStatus::degraded`] says so). A degraded
+//!   lease-backed mirror retries every [`POLL_INTERVAL`], other mirrors
+//!   every [`BACKOFF`]. Probe failures (no permission, no command, not
 //!   Linux) are sticky until [`FirewallSync::reprobe`] (settings save).
 //!
 //! Only Linux touches the system; every other platform compiles the
@@ -93,7 +94,7 @@ pub const REFRESH_MARGIN: Duration = Duration::from_secs(600);
 /// Consecutive write failures before degrading to the application layer
 /// with a status notice.
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 3;
-/// Retry cadence while degraded (application layer bans keep working).
+/// Retry cadence for non-owned backends while degraded.
 pub const BACKOFF: Duration = Duration::from_secs(300);
 /// Elements per nft / ipset invocation on the incremental path.
 pub const ELEMENTS_PER_CALL: usize = 512;
@@ -233,7 +234,7 @@ pub struct FwStatus {
     pub last_error: Option<String>,
     pub dropped: BTreeMap<String, u64>,
     /// Consecutive write failures exhausted; application layer bans keep
-    /// working, the next attempt happens after [`BACKOFF`].
+    /// working while the mirror retries at its backend's cadence.
     pub degraded: bool,
     #[serde(skip_serializing)]
     pub last_rewrite: Option<SystemTime>,
@@ -553,8 +554,8 @@ impl FirewallSync {
         self.nudge();
     }
 
-    /// Re-runs capability detection on the next tick (settings save,
-    /// operator retry).
+    /// Rechecks the firewall on the next tick (settings save, operator retry).
+    /// An installed owned backend reconciles while holding its existing lock.
     pub fn reprobe(&self) {
         lock(&self.inner).needs_probe = true;
         self.nudge();
@@ -586,25 +587,34 @@ impl FirewallSync {
     pub fn tick(&self) {
         let _run = lock(&self.run);
         let now = (self.clock)();
-        {
-            let state = lock(&self.inner);
+        let needs_probe = {
+            let mut state = lock(&self.inner);
             if !state.enabled || state.exiting {
                 return;
             }
-            if !state.needs_probe {
-                if state.backend.is_none() {
-                    // Sticky probe failure: only `reprobe` retries.
-                    return;
-                }
-                if state.degraded && state.next_retry.is_some_and(|at| now < at) {
-                    return;
-                }
+            let reprobe = std::mem::take(&mut state.needs_probe);
+            if !reprobe
+                && (state.backend.is_none()
+                    || state.degraded && state.next_retry.is_some_and(|at| now < at))
+            {
+                return;
             }
-        }
-        if lock(&self.inner).needs_probe {
+            if reprobe
+                && state
+                    .backend
+                    .as_ref()
+                    .is_some_and(|backend| backend.atomic_replacement())
+            {
+                // The installed backend owns the lock. A new probe would try to reacquire it.
+                state.needs_full = true;
+                false
+            } else {
+                reprobe
+            }
+        };
+        if needs_probe {
             let outcome = (self.factory)();
             let mut state = lock(&self.inner);
-            state.needs_probe = false;
             match outcome {
                 Ok(backend) => {
                     state.backend = Some(backend);
@@ -625,11 +635,13 @@ impl FirewallSync {
             return;
         };
         let kind = backend.kind();
+        let owned = backend.atomic_replacement();
+        let retry_delay = if owned { POLL_INTERVAL } else { BACKOFF };
         let desired = render::elements_from_entries(&self.table.active_entries(now), now, SET_SIZE);
         let structure_ok = match backend.rules_present() {
             Ok(present) => present,
             Err(error) => {
-                Self::record_failure_locked(&mut lock(&self.inner), error, now);
+                Self::record_failure_locked(&mut lock(&self.inner), error, now, retry_delay);
                 return;
             }
         };
@@ -638,7 +650,7 @@ impl FirewallSync {
         }
         let (mut applied, force_full) = {
             let state = lock(&self.inner);
-            let lease_due = backend.atomic_replacement()
+            let lease_due = owned
                 && !desired.is_empty()
                 && state.last_rewrite.is_none_or(|last| {
                     !now.duration_since(last)
@@ -658,7 +670,7 @@ impl FirewallSync {
         let mut baseline_delta: Option<BTreeMap<String, u64>> = None;
         let (mut adds, mut dels, mut rewrites) = (0u64, 0u64, 0u64);
         if plan.full
-            || backend.atomic_replacement()
+            || owned
                 && (!plan.adds.is_empty() || !plan.dels.is_empty() || !plan.replaces.is_empty())
         {
             // Counters reset with the table: fold what is on screen now
@@ -783,17 +795,22 @@ impl FirewallSync {
             }
         } else if let Some(failure) = failure {
             state.needs_full = true;
-            Self::record_failure_locked(&mut state, failure, now);
+            Self::record_failure_locked(&mut state, failure, now, retry_delay);
         }
     }
 
-    fn record_failure_locked(state: &mut SyncState, error: FwError, now: SystemTime) {
+    fn record_failure_locked(
+        state: &mut SyncState,
+        error: FwError,
+        now: SystemTime,
+        retry_delay: Duration,
+    ) {
         state.last_error = Some(error.to_string());
         state.stats.failures += 1;
         state.consecutive_failures = state.consecutive_failures.saturating_add(1);
         if state.consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
             state.degraded = true;
-            state.next_retry = Some(now + BACKOFF);
+            state.next_retry = Some(now + retry_delay);
         }
     }
 
@@ -911,6 +928,7 @@ mod tests {
 
     struct FakeBackend {
         kind: Option<FwBackend>,
+        owned: bool,
         state: Mutex<FakeBackendState>,
     }
 
@@ -918,6 +936,7 @@ mod tests {
         fn new(kind: Option<FwBackend>, present: bool) -> Self {
             Self {
                 kind,
+                owned: false,
                 state: Mutex::new(FakeBackendState {
                     present,
                     ..FakeBackendState::default()
@@ -943,6 +962,10 @@ mod tests {
     impl BanBackend for FakeBackend {
         fn kind(&self) -> Option<FwBackend> {
             self.kind
+        }
+
+        fn atomic_replacement(&self) -> bool {
+            self.owned
         }
 
         fn rules_present(&self) -> Result<bool, FwError> {
@@ -1394,6 +1417,71 @@ mod tests {
             sync.status().unavailable.as_ref().unwrap().code,
             "no_permission"
         );
+    }
+
+    #[test]
+    fn owned_sync_reconciles_on_reprobe_without_reacquiring_its_lock() {
+        let (_fake_clock, clock) = clock(1000);
+        let table = table(&clock);
+        ban_v4(&table, "203.0.113.5", (clock)());
+        let backend = Arc::new(FakeBackend {
+            owned: true,
+            ..FakeBackend::new(Some(FwBackend::Nftables), false)
+        });
+        let initially_available = Arc::clone(&backend);
+        let attempted = AtomicBool::new(false);
+        let factory: BackendFactory = Arc::new(move || {
+            // An installed backend still holds the exclusive ownership lock.
+            if attempted.swap(true, Ordering::Relaxed) {
+                return Err(FwUnavailable::new("owner_lock", "guard.fwhint.owner_lock"));
+            }
+            Ok(Arc::clone(&initially_available) as Arc<dyn BanBackend>)
+        });
+        let sync = sync_with(table, clock, factory);
+        sync.tick();
+        sync.reprobe();
+        sync.tick();
+
+        assert_eq!(backend.calls(), ["full:1", "full:1"]);
+        let status = sync.status();
+        assert_eq!(status.backend, Some(FwBackend::Nftables));
+        assert!(status.unavailable.is_none());
+        assert!(status.rules_present);
+        sync.shutdown_remove();
+        assert_eq!(backend.calls(), ["full:1", "full:1", "remove"]);
+    }
+
+    #[test]
+    fn owned_sync_retries_before_the_previous_lease_can_expire() {
+        let (fake_clock, clock) = clock(1000);
+        let table = table(&clock);
+        ban_v4(&table, "203.0.113.5", (clock)());
+        let backend = Arc::new(FakeBackend {
+            owned: true,
+            ..FakeBackend::new(Some(FwBackend::Nftables), false)
+        });
+        let sync = sync_with(table, clock.clone(), fake_factory(Arc::clone(&backend)));
+        sync.tick();
+
+        backend.state.lock().unwrap().fail_writes = true;
+        fake_clock.advance(OWNED_LEASE_REFRESH);
+        for _ in 0..MAX_CONSECUTIVE_FAILURES {
+            sync.tick();
+        }
+        assert!(sync.status().degraded);
+        let writes_before = backend.calls().len();
+
+        backend.state.lock().unwrap().fail_writes = false;
+        fake_clock.advance(POLL_INTERVAL - Duration::from_secs(1));
+        sync.tick();
+        assert_eq!(backend.calls().len(), writes_before);
+
+        fake_clock.advance(Duration::from_secs(1));
+        assert!((clock)() < at(1000) + OWNED_LEASE);
+        sync.tick();
+        assert_eq!(backend.calls().len(), writes_before + 1);
+        assert!(!sync.status().degraded);
+        assert!(sync.status().last_error.is_none());
     }
 
     #[test]

@@ -295,6 +295,9 @@ pub struct Site {
     pub timeouts_response_secs: u32,
     /// Idle upload reads in seconds; 0 keeps the existing proxy behavior.
     pub client_idle_read_secs: u32,
+    /// Upstream response body idle timeout in seconds. Omitted or zero disables it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_idle_read_secs: Option<u32>,
     /// Visitor write idle timeout, reserved for transport integration.
     pub client_idle_write_secs: u32,
     /// WP-23 traffic features.
@@ -444,6 +447,7 @@ impl Default for Site {
             timeouts_tls_secs: 0,
             timeouts_response_secs: 0,
             client_idle_read_secs: 0,
+            upstream_idle_read_secs: None,
             client_idle_write_secs: 0,
             rewrites: Vec::new(),
             request_headers: Vec::new(),
@@ -504,6 +508,17 @@ impl Site {
         let seconds = self.timeouts_response_secs;
         if seconds > 86_400 {
             return Err("timeoutsResponseSecs 范围是 1..=86400（0 表示使用默认值）");
+        }
+        Ok((seconds != 0).then(|| Duration::from_secs(u64::from(seconds))))
+    }
+
+    pub(crate) fn upstream_read_idle_timeout(&self) -> Result<Option<Duration>, &'static str> {
+        let seconds = self.upstream_idle_read_secs.unwrap_or_default();
+        if seconds > 3_600 {
+            return Err("upstreamIdleReadSecs must be in 0..=3600");
+        }
+        if seconds != 0 && self.site_type.trim() != "proxy" {
+            return Err("upstreamIdleReadSecs requires a proxy site");
         }
         Ok((seconds != 0).then(|| Duration::from_secs(u64::from(seconds))))
     }

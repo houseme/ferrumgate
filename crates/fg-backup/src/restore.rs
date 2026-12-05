@@ -84,7 +84,7 @@ pub type DiscardPendingFn = dyn Fn() + Send + Sync;
 
 /// The result of validating the backup's archive and JSON without applying it.
 #[cfg(unix)]
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RestorePreflight {
     pub entry_count: usize,
@@ -100,7 +100,7 @@ pub struct RestorePreflight {
 
 /// Observed file changes under the chosen account preservation policy.
 #[cfg(unix)]
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct RestoreChanges {
     pub added: Vec<String>,
     pub replaced: Vec<String>,
