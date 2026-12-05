@@ -304,16 +304,58 @@ impl DirectoryEntry {
             && cert.source == crate::certs::model::CertSource::Acme
             && cert.acme == self.params
     }
+
+    fn matches_deployments(&self, cert: &crate::certs::model::Cert) -> bool {
+        self.matches(cert)
+            && serde_json::to_value(&cert.deploys).is_ok_and(|deploys| deploys == self.deploys)
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Managed {
     pub certificate: ArcSwapOption<ManagedCertificate>,
     pub identity_changed: tokio::sync::Notify,
-    directory_registration: OnceLock<(DirectoryEntry, bool)>,
+    directory_registration: OnceLock<DirectoryRegistration>,
+    local_deployment: ArcSwapOption<LocalDeploymentObservation>,
     #[cfg(unix)]
     deployment_changed: tokio::sync::Notify,
     challenges: RwLock<HashMap<String, (String, Bytes)>>,
+}
+
+struct DirectoryRegistration {
+    entry: DirectoryEntry,
+    can_order: bool,
+    local_targets: usize,
+}
+
+struct LocalDeploymentObservation {
+    identity: std::sync::Weak<ManagedCertificate>,
+    verified: usize,
+    checked_at_unix: i64,
+}
+
+#[derive(Serialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum LocalDeploymentStatus {
+    Unavailable {
+        targets: usize,
+    },
+    ConfigurationChanged {
+        targets: usize,
+    },
+    Pending {
+        targets: usize,
+    },
+    Checked {
+        targets: usize,
+        verified: usize,
+        checked_at_unix: i64,
+        fingerprint: String,
+    },
 }
 
 pub(crate) struct ManagedCertificate {
@@ -326,9 +368,17 @@ pub(crate) struct ManagedCertificate {
 }
 
 impl Managed {
-    pub fn register_directory(&self, config: &AcmeConfig, ready: bool) {
+    pub fn register_directory(&self, config: &AcmeConfig, prepared: bool) {
         if let Some(entry) = &config.directory_entry {
-            let _ = self.directory_registration.set((entry.clone(), ready));
+            let _ = self.directory_registration.set(DirectoryRegistration {
+                entry: entry.clone(),
+                can_order: prepared && config.can_order(),
+                local_targets: if prepared && cfg!(unix) {
+                    config.deploy.len()
+                } else {
+                    0
+                },
+            });
         }
     }
 
@@ -337,9 +387,46 @@ impl Managed {
         cert: &crate::certs::model::Cert,
     ) -> (bool, Option<Arc<ManagedCertificate>>) {
         match self.directory_registration.get() {
-            Some((entry, ready)) if entry.matches(cert) => (*ready, self.certificate.load_full()),
+            Some(registration) if registration.entry.matches(cert) => {
+                (registration.can_order, self.certificate.load_full())
+            }
             _ => (false, None),
         }
+    }
+
+    pub fn local_deployment_status(
+        &self,
+        cert: &crate::certs::model::Cert,
+        targets: usize,
+        installed: Option<&Arc<ManagedCertificate>>,
+    ) -> LocalDeploymentStatus {
+        let Some(registration) = self
+            .directory_registration
+            .get()
+            .filter(|registration| registration.entry.key == cert.key)
+        else {
+            return LocalDeploymentStatus::Unavailable { targets };
+        };
+        if !registration.entry.matches_deployments(cert) {
+            return LocalDeploymentStatus::ConfigurationChanged { targets };
+        }
+        if registration.local_targets != targets {
+            return LocalDeploymentStatus::Unavailable { targets };
+        }
+        let observation = self.local_deployment.load();
+        if let Some(installed) = installed
+            && let Some(observation) = observation.as_ref()
+            && observation.identity.ptr_eq(&Arc::downgrade(installed))
+            && let Some(certificate) = &installed.directory
+        {
+            return LocalDeploymentStatus::Checked {
+                targets,
+                verified: observation.verified,
+                checked_at_unix: observation.checked_at_unix,
+                fingerprint: certificate.info.fingerprint.clone(),
+            };
+        }
+        LocalDeploymentStatus::Pending { targets }
     }
 }
 
@@ -960,11 +1047,10 @@ impl AcmeConfig {
             && !crate::certs::read_config(&entry.config_dir)
                 .await
                 .is_ok_and(|config| {
-                    config.certs.iter().any(|cert| {
-                        entry.matches(cert)
-                            && serde_json::to_value(&cert.deploys)
-                                .is_ok_and(|deploys| deploys == entry.deploys)
-                    })
+                    config
+                        .certs
+                        .iter()
+                        .any(|cert| entry.matches_deployments(cert))
                 })
         {
             return Ok(());
@@ -972,13 +1058,32 @@ impl AcmeConfig {
         let Some(installed) = managed.certificate.load_full() else {
             return Ok(());
         };
+        let result = self.deploy_identity(&installed, lock).await;
+        if self.directory_entry.is_some() && !matches!(result, Ok(None)) {
+            managed
+                .local_deployment
+                .store(Some(Arc::new(LocalDeploymentObservation {
+                    identity: Arc::downgrade(&installed),
+                    verified: result.as_ref().ok().and_then(|count| *count).unwrap_or(0),
+                    checked_at_unix: unix_now(),
+                })));
+        }
+        result.map(|_| ())
+    }
+
+    #[cfg(unix)]
+    async fn deploy_identity(
+        &self,
+        installed: &ManagedCertificate,
+        lock: &Arc<std::fs::File>,
+    ) -> Result<Option<usize>> {
         let bundle = read_saved(&self.state_dir.join(IDENTITY_FILE))
             .await?
             .context("missing installed ACME identity")?;
         let (candidate, _) = self.parse_identity(&bundle)?;
         // A newer issuance can become durable while the worker is reading.
         if candidate.key.cert != installed.key.cert {
-            return Ok(());
+            return Ok(None);
         }
         let material = crate::cert_deploy::Materials::from_bundle(&bundle)?;
         let targets = self.deploy.clone();
@@ -986,15 +1091,20 @@ impl AcmeConfig {
         let lock = lock.clone();
         tokio::task::spawn_blocking(move || {
             let _lock = lock;
+            let mut verified = 0;
             for (index, target) in targets.iter().enumerate() {
                 match target.deploy(&material, &state_dir) {
-                    Ok(true) => tracing::info!(target = index, "ACME certificate deployed"),
-                    Ok(false) => {},
+                    Ok(changed) => {
+                        verified += 1;
+                        if changed {
+                            tracing::info!(target = index, "ACME certificate deployed");
+                        }
+                    }
                     Err(error) => tracing::warn!(target = index, %error, "ACME certificate deployment will retry"),
                 }
             }
-        }).await.context("ACME deployment worker")?;
-        Ok(())
+            Some(verified)
+        }).await.context("ACME deployment worker")
     }
 
     async fn cleanup_dns(&self, lock: &Arc<std::fs::File>) -> bool {

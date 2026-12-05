@@ -14,7 +14,10 @@ use fg_backup::{ManagerError, Module, model::LocalSettingsUpdate};
 #[cfg(unix)]
 use fg_backup::{
     RestoreOptions,
-    model::{ArchiveVerificationReceipt, LocalBackupPolicy, LocalBackupPolicyPreview},
+    model::{
+        ArchiveVerificationReceipt, LocalAutomaticBackupPolicyPreview, LocalBackupPolicy,
+        LocalBackupPolicyPreview,
+    },
     runtime::LocalBackupFields,
 };
 use fg_config::ConfigStore;
@@ -66,6 +69,14 @@ const RESTORE_CANDIDATE_RETENTION_PREVIEW_PATH: &str =
 #[cfg(unix)]
 const RESTORE_CANDIDATE_SCHEDULE_PREVIEW_PATH: &str =
     "/api/system/restore/candidate/preview-backup-schedule";
+
+#[cfg(unix)]
+const RESTORE_CANDIDATE_AUTOMATIC_PREVIEW_PATH: &str =
+    "/api/system/restore/candidate/preview-backup-local-policy";
+
+#[cfg(unix)]
+const RESTORE_CANDIDATE_AUTOMATIC_PATH: &str =
+    "/api/system/restore/candidate/apply-backup-local-policy";
 
 #[cfg(unix)]
 const UPLOAD_PREFLIGHT_PASSWORD: &str = "x-backup-password";
@@ -641,6 +652,8 @@ fn mount_restore_candidates(
     let retain = manager.clone();
     let schedule = manager.clone();
     let schedule_and_retention = manager.clone();
+    let preview_automatic = manager.clone();
+    let apply_automatic = manager.clone();
     router
         .modeled_upload_route(
             Method::POST,
@@ -822,6 +835,58 @@ fn mount_restore_candidates(
                 let password = upload_preflight_password(&headers)?;
                 let changed = schedule_and_retention
                     .restore_candidate_schedule_and_retention(
+                        request.candidate_id,
+                        password,
+                        &request.archive_sha256,
+                        &request.configuration_revision,
+                    )
+                    .await
+                    .map_err(candidate_error)?;
+                Ok::<_, ApiError>(restore_candidate_receipt(changed))
+            },
+        )
+        .modeled_upload_route(
+            Method::POST,
+            RESTORE_CANDIDATE_AUTOMATIC_PREVIEW_PATH,
+            "Compare saved and archived local backup enablement, schedule and retention settings",
+            1024,
+            RouteModels::default()
+                .request::<RestoreCandidateRetention>()
+                .response::<LocalAutomaticBackupPolicyPreview>()
+                .response_header("cache-control", "Policy preview responses are not stored")
+                .error_response(StatusCode::CONFLICT, "Candidate or configuration changed, or a transaction is pending"),
+            move |headers: HeaderMap, ApiJson(request): ApiJson<RestoreCandidateRetention>| async move {
+                validate_candidate_id(&request.candidate_id)?;
+                validate_preview_identities(&request.archive_sha256, &request.configuration_revision)?;
+                let password = upload_preflight_password(&headers)?;
+                let policy = preview_automatic
+                    .preview_candidate_automatic_policy(
+                        request.candidate_id,
+                        password,
+                        &request.archive_sha256,
+                        &request.configuration_revision,
+                    )
+                    .await
+                    .map_err(candidate_error)?;
+                Ok::<_, ApiError>(([(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"))], Json(policy)))
+            },
+        )
+        .modeled_upload_route(
+            Method::POST,
+            RESTORE_CANDIDATE_AUTOMATIC_PATH,
+            "Restore local backup enablement, schedule and retention after rechecking the candidate",
+            1024,
+            RouteModels::default()
+                .request::<RestoreCandidateRetention>()
+                .response::<RestoreCandidateReceipt>()
+                .response_header("x-ferrumgate-activation", "Changed backup policy takes effect after restart")
+                .error_response(StatusCode::CONFLICT, "Candidate or configuration changed, or a transaction is pending"),
+            move |headers: HeaderMap, ApiJson(request): ApiJson<RestoreCandidateRetention>| async move {
+                validate_candidate_id(&request.candidate_id)?;
+                validate_preview_identities(&request.archive_sha256, &request.configuration_revision)?;
+                let password = upload_preflight_password(&headers)?;
+                let changed = apply_automatic
+                    .restore_candidate_automatic_policy(
                         request.candidate_id,
                         password,
                         &request.archive_sha256,

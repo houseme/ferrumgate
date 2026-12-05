@@ -1,5 +1,10 @@
 use super::*;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
+
+use futures_util::{StreamExt, stream};
+use http_body_util::StreamBody;
+use hyper::{Request, Response, body::Frame};
+use tokio::sync::Notify;
 
 #[tokio::test]
 async fn directory_site_timeouts_preserve_inheritance_and_validate_staging() -> Result<()> {
@@ -83,5 +88,228 @@ async fn directory_site_timeouts_preserve_inheritance_and_validate_staging() -> 
         let stderr = String::from_utf8_lossy(&check.stderr);
         assert!(stderr.contains(field), "{stderr}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn upstream_read_idle_is_conditional_and_resets_only_the_stalled_h2_stream() -> Result<()> {
+    const SITE: &str = "/api/webservice/listeners/edge/sites/primary/upstream-read-idle";
+    const SIBLING: &str = "/api/webservice/listeners/edge/sites/sibling/upstream-read-idle";
+    const HOST: &str = "idle.test";
+    let release = Arc::new(Notify::new());
+    let origin = common::Origin::spawn({
+        let release = release.clone();
+        move |stream| {
+            let release = release.clone();
+            common::serve_http(stream, move |request| {
+                let release = release.clone();
+                async move {
+                    if request.uri().path() == "/stalled" {
+                        let parts =
+                            stream::once(async { Ok(Frame::data(Bytes::from_static(b"a"))) })
+                                .chain(stream::once(async move {
+                                    release.notified().await;
+                                    Ok(Frame::data(Bytes::from_static(b"b")))
+                                }));
+                        Response::builder()
+                            .header("content-length", "2")
+                            .body(StreamBody::new(parts).boxed_unsync())
+                            .expect("fixture streaming response")
+                    } else {
+                        common::response("healthy")
+                    }
+                }
+            })
+        }
+    })
+    .await?;
+    let directory = tempfile::tempdir()?;
+    let ca = common::Ca::new()?;
+    let identity = ca.identity(HOST)?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save(
+        "ssl",
+        &json!({"certs":[{
+            "key":"fixture", "enable":true, "source":"upload", "remark":"h2-upstream-read-idle",
+            "certPem":identity.cert.pem(), "keyPem":identity.key.serialize_pem()
+        }]}),
+    )?;
+    let tokens = TokenManager::open(store.clone(), ["webservice".into()], Instant::now())?;
+    let read = token(&tokens, "read")?;
+    let write = token(&tokens, "write")?;
+    drop(tokens);
+    let port = free_tcp_ports(1)?[0];
+    let endpoint = format!("http://{}", origin.addr);
+    let mut config = json!({
+        "settings": {"enable":true},
+        "listeners":[{"key":"edge","enable":true,"listenIp":"127.0.0.1","port":port,"tls":true,"sites":[
+            {"key":"primary","domains":[HOST],"siteType":"proxy","targets":[endpoint]},
+            {"key":"sibling","domains":["sibling.test"],"siteType":"proxy","targets":[endpoint]}
+        ]}]
+    });
+    store.save("webservice", &config)?;
+    let (child, mut logs, address) = start(directory.path()).await?;
+    let mut admin = http_client(connect(address).await?).await?;
+    let (status, _, saved) = api(&mut admin, Method::GET, SITE, Some(&read), Value::Null).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["seconds"], 0);
+    let revision = saved["revision"].as_str().context("management revision")?;
+    let before = store.load_raw("webservice")?;
+    // The authorization rejection may close HTTP/1 before reading the PUT body.
+    let (denied, activated, _) = api(
+        &mut http_client(connect(address).await?).await?,
+        Method::PUT,
+        SITE,
+        Some(&read),
+        json!({"seconds":1,"revision":revision}),
+    )
+    .await?;
+    assert_eq!(denied, StatusCode::FORBIDDEN);
+    assert!(!activated);
+    assert_eq!(store.load_raw("webservice")?, before);
+    for (path, auth, seconds, status) in [
+        (SITE, &write, 3_601, StatusCode::BAD_REQUEST),
+        (SIBLING, &write, 1, StatusCode::CONFLICT),
+    ] {
+        let (actual, activated, _) = api(
+            &mut admin,
+            Method::PUT,
+            path,
+            Some(auth),
+            json!({"seconds":seconds,"revision":revision}),
+        )
+        .await
+        .with_context(|| format!("PUT {path}, expected {status}"))?;
+        assert_eq!(actual, status);
+        assert!(!activated);
+        assert_eq!(store.load_raw("webservice")?, before);
+    }
+    config["listeners"][0]["sites"][1]["group"] = json!("saved elsewhere");
+    store.save("webservice", &config)?;
+    assert_eq!(
+        api(
+            &mut admin,
+            Method::PUT,
+            SITE,
+            Some(&write),
+            json!({"seconds":1,"revision":revision})
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT
+    );
+    let saved = api(&mut admin, Method::GET, SITE, Some(&read), Value::Null)
+        .await?
+        .2;
+    assert_ne!(saved["revision"], revision);
+    let (status, activation, receipt) = api(
+        &mut admin,
+        Method::PUT,
+        SITE,
+        Some(&write),
+        json!({"seconds":1,"revision":saved["revision"]}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(activation);
+    assert_eq!(receipt, json!({"seconds":1}));
+    assert_eq!(
+        api(&mut admin, Method::GET, SITE, Some(&read), Value::Null)
+            .await?
+            .2["seconds"],
+        1
+    );
+    config["listeners"][0]["sites"][0]["upstreamIdleReadSecs"] = json!(1);
+    let loaded: fg_gateway::web::FileConfig = serde_json::from_slice(
+        &store
+            .load_raw("webservice")?
+            .context("saved Web configuration")?,
+    )?;
+    assert_eq!(loaded, serde_json::from_value(config)?);
+
+    let h2 = || async {
+        let stream = ca
+            .connect(([127, 0, 0, 1], port).into(), HOST, b"h2")
+            .await?;
+        let (sender, connection) = timeout(DEADLINE, h2::client::handshake(stream)).await??;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        Ok::<_, anyhow::Error>(sender)
+    };
+    let request = |path: &str| {
+        Request::builder()
+            .uri(format!("https://{HOST}{path}"))
+            .body(())
+    };
+    let mut client = timeout(DEADLINE, h2().await?.ready()).await??;
+    let (response, _) = client.send_request(request("/stalled")?, true)?;
+    let mut before_reload = timeout(DEADLINE, response).await??.into_body();
+    assert_eq!(
+        timeout(DEADLINE, before_reload.data())
+            .await?
+            .context("prefix before reload")??,
+        "a"
+    );
+    tokio::time::sleep(Duration::from_millis(1_250)).await;
+    release.notify_one();
+    assert_eq!(
+        timeout(DEADLINE, before_reload.data())
+            .await?
+            .context("tail before reload")??,
+        "b"
+    );
+
+    assert!(
+        Command::new("kill")
+            .args(["-HUP", &child.id().context("fgate PID")?.to_string()])
+            .status()
+            .await?
+            .success()
+    );
+    timeout(DEADLINE, async {
+        while let Some(line) = logs.next_line().await? {
+            if line.contains("configuration reloaded") {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+        anyhow::bail!("gateway exited before the timeout was loaded")
+    })
+    .await??;
+    let mut client = timeout(DEADLINE, h2().await?.ready()).await??;
+    let (response, _) = client.send_request(request("/stalled")?, true)?;
+    let stalled = timeout(DEADLINE, response).await??;
+    assert_eq!(stalled.status(), StatusCode::OK);
+    let mut stalled = stalled.into_body();
+    assert_eq!(
+        timeout(DEADLINE, stalled.data())
+            .await?
+            .context("stalled prefix")??,
+        "a"
+    );
+    let healthy = async |response: h2::client::ResponseFuture| -> Result<()> {
+        let reply = timeout(DEADLINE, response).await??;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(
+            timeout(DEADLINE, reply.into_body().data())
+                .await?
+                .context("healthy response")??,
+            "healthy"
+        );
+        Ok(())
+    };
+    client = timeout(DEADLINE, client.ready()).await??;
+    let (concurrent, _) = client.send_request(request("/healthy")?, true)?;
+    healthy(concurrent).await?;
+    let error = timeout(DEADLINE, stalled.data())
+        .await?
+        .context("expected a stream reset, not a clean EOF")?
+        .expect_err("stalled stream must reset");
+    assert!(error.is_reset(), "{error}");
+    client = timeout(DEADLINE, client.ready())
+        .await?
+        .context("same H2 connection ready after stalled stream reset")?;
+    let (after_reset, _) = client.send_request(request("/healthy")?, true)?;
+    healthy(after_reset).await?;
     Ok(())
 }

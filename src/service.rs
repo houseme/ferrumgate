@@ -41,6 +41,9 @@ enum ServiceAction {
         /// Check a specified descriptor instead of the installed file (Unix only).
         #[arg(long)]
         registration: Option<PathBuf>,
+        /// Also check the installed unit loaded by the manager (Linux systemd).
+        #[arg(long, conflicts_with = "registration")]
+        loaded: bool,
         /// Print registration state and drift fields as JSON.
         #[arg(long)]
         json: bool,
@@ -92,8 +95,18 @@ pub(crate) fn run(args: ServiceArgs) -> Result<()> {
             config_dir,
             listen,
             registration,
+            loaded,
             json,
         } => {
+            if loaded {
+                return fg_service::check_loaded_registration(
+                    config_dir,
+                    listen,
+                    args.user,
+                    json,
+                    &mut io::stdout().lock(),
+                );
+            }
             let check = if json {
                 fg_service::check_registration_json
             } else {

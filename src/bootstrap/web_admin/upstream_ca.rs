@@ -66,6 +66,26 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
 }
 
 async fn read(state: Arc<WebAdmin>, keys: [String; 2]) -> Result<Json<SavedCa>, ApiError> {
+    read_proxy_setting(state, keys, DOMAIN, |config, keys, revision| {
+        Ok(SavedCa {
+            ca_file: eligible_site(config, keys)?
+                .upstream_ca_file
+                .trim()
+                .to_owned(),
+            revision,
+        })
+    })
+    .await
+}
+
+pub(super) async fn read_proxy_setting<T: Send + 'static>(
+    state: Arc<WebAdmin>,
+    keys: [String; 2],
+    domain: &'static [u8],
+    read: impl FnOnce(&mut FileConfig, &[String; 2], Option<String>) -> Result<T, Failure>
+    + Send
+    + 'static,
+) -> Result<Json<T>, ApiError> {
     let permit = state
         .workers
         .clone()
@@ -80,21 +100,19 @@ async fn read(state: Arc<WebAdmin>, keys: [String; 2]) -> Result<Json<SavedCa>, 
             .transpose()
             .map_err(|_| internal())?
             .unwrap_or_default();
-        let site = eligible_site(&mut config, &keys).map_err(|failure| match failure {
-            Failure::Api(status, reason) => ApiError::new(status, reason),
-            Failure::Problems(_) => internal(),
-        })?;
         let revision = state.preview_key.map(|key| {
             BASE64URL_NOPAD.encode(
-                &preview_mac(DOMAIN, &key, raw.as_deref(), false, &keys)
+                &preview_mac(domain, &key, raw.as_deref(), false, &keys)
                     .finalize()
                     .into_bytes(),
             )
         });
-        Ok(Json(SavedCa {
-            ca_file: site.upstream_ca_file.trim().to_owned(),
-            revision,
-        }))
+        read(&mut config, &keys, revision)
+            .map(Json)
+            .map_err(|failure| match failure {
+                Failure::Api(status, reason) => ApiError::new(status, reason),
+                Failure::Problems(_) => internal(),
+            })
     })
     .await
     .map_err(|_| internal())?
@@ -147,9 +165,10 @@ async fn update_ca(state: Arc<WebAdmin>, keys: [String; 2], update: Update) -> R
     .await
 }
 
-fn eligible_site<'a>(
+pub(super) fn enabled_proxy_site<'a>(
     config: &'a mut FileConfig,
     [listener, site]: &[String; 2],
+    ineligible: &'static str,
 ) -> Result<&'a mut fg_gateway::web::Site, Failure> {
     if [listener, site].into_iter().any(|key| {
         !(1..=64).contains(&key.len())
@@ -185,11 +204,20 @@ fn eligible_site<'a>(
     if matches.next().is_some() {
         return Err(Failure::Api(StatusCode::CONFLICT, "ambiguous Web site key"));
     }
-    if !config.settings.enable
-        || !found.enable
-        || !site.enable
-        || site.site_type.trim() != "proxy"
-        || site.upstream_h2c
+    if !config.settings.enable || !found.enable || !site.enable || site.site_type.trim() != "proxy"
+    {
+        return Err(Failure::Api(StatusCode::CONFLICT, ineligible));
+    }
+    Ok(site)
+}
+
+fn eligible_site<'a>(
+    config: &'a mut FileConfig,
+    keys: &[String; 2],
+) -> Result<&'a mut fg_gateway::web::Site, Failure> {
+    const INELIGIBLE: &str = "upstream CA edits require an enabled, verified HTTPS proxy";
+    let site = enabled_proxy_site(config, keys, INELIGIBLE)?;
+    if site.upstream_h2c
         || site.insecure_skip_verify
         || site.upstream_sni_from_host
         || site.targets.is_empty()
@@ -206,10 +234,7 @@ fn eligible_site<'a>(
                     .is_some_and(|uri| uri.scheme_str() == Some("https"))
             })
     {
-        return Err(Failure::Api(
-            StatusCode::CONFLICT,
-            "upstream CA edits require an enabled, verified HTTPS proxy",
-        ));
+        return Err(Failure::Api(StatusCode::CONFLICT, INELIGIBLE));
     }
     Ok(site)
 }

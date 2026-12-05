@@ -289,7 +289,7 @@ async fn reordered_dual_transport_rules_reload_on_their_original_listeners() -> 
 
 #[cfg(unix)]
 #[tokio::test]
-async fn directory_reload_appends_one_loopback_udp_listener_with_the_live_session_pool()
+async fn directory_reload_adds_and_removes_one_loopback_udp_listener_with_the_live_session_pool()
 -> Result<()> {
     async fn reload(
         child: &Child,
@@ -422,7 +422,7 @@ async fn directory_reload_appends_one_loopback_udp_listener_with_the_live_sessio
         .is_err()
     );
 
-    let mut additional = candidate;
+    let mut additional = candidate.clone();
     let unused_address = unused.local_addr()?;
     drop(unused);
     additional.push(rule(
@@ -441,6 +441,48 @@ async fn directory_reload_appends_one_loopback_udp_listener_with_the_live_sessio
         relay(&third_client, appended, &origins[1]).await?,
         third_peer
     );
+
+    // Dropping a startup listener is forbidden even if the candidate keeps
+    // just the same number of listeners that were present at startup.
+    save(vec![candidate[0].clone()])?;
+    reload(&child, &mut logs, "module settings require restart").await?;
+    assert_eq!(
+        relay(&first_client, initial, &origins[0]).await?,
+        first_peer
+    );
+    assert_eq!(
+        relay(&third_client, appended, &origins[1]).await?,
+        third_peer
+    );
+
+    save(vec![candidate[1].clone()])?;
+    reload(&child, &mut logs, "configuration reloaded").await?;
+    let released = timeout(DEADLINE, async {
+        loop {
+            match UdpSocket::bind(appended).await {
+                Ok(socket) => return Ok::<_, std::io::Error>(socket),
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await??;
+    assert_eq!(
+        relay(&first_client, initial, &origins[0]).await?,
+        first_peer
+    );
+    let (status, _, headers) =
+        call_with_headers(admin, Method::GET, SETTINGS, Some(&token), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[UDP_STARTUP_LISTENERS], "1");
+    assert_eq!(headers[UDP_SESSION_USAGE], "2/3");
+
+    drop(released);
+    save(candidate)?;
+    reload(&child, &mut logs, "configuration reloaded").await?;
+    relay(&extra_client, appended, &origins[1]).await?;
 
     assert!(
         Command::new("kill")

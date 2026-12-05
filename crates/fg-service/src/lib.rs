@@ -316,6 +316,41 @@ pub fn check_registration_json(
     check_registration_with_format(config_dir, listen, user, registration, true, out)
 }
 
+/// Compare the installed Linux systemd descriptor and loaded registration with the install plan.
+///
+/// Writes fixed drift fields for an unexpected unit source, drop-ins or a pending daemon reload.
+/// # Errors
+/// Returns an error on unsupported platforms, invalid install arguments, or a failed read-only query.
+pub fn check_loaded_registration(
+    config_dir: Option<PathBuf>,
+    listen: Option<SocketAddr>,
+    user: bool,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let platform = Platform::detect();
+        ensure!(
+            platform == Platform::Linux,
+            "--loaded requires Linux systemd"
+        );
+        let spec = resolve_preview_spec(platform, config_dir, listen, user)?;
+        manage::systemd::check_loaded_registration(
+            &runner::SystemRunner,
+            std::path::Path::new(unit::SYSTEMD_UNIT_PATH),
+            unit::systemd_unit(&spec).as_bytes(),
+            json,
+            out,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (config_dir, listen, user, json, out);
+        anyhow::bail!("--loaded requires Linux systemd")
+    }
+}
+
 fn check_registration_with_format(
     config_dir: Option<PathBuf>,
     listen: Option<SocketAddr>,

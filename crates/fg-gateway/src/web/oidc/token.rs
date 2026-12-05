@@ -19,7 +19,7 @@ use tracing::warn;
 
 use crate::web::auth::shared::{AuthUser, cred_fingerprint};
 
-use super::jwt::{Claims, compute_at_hash, sign_rs256};
+use super::jwt::{Claims, compute_at_hash, sign_rs256, verify_rs256};
 use super::keys::KeyPair;
 use super::model::{ACCESS_TOKEN_TTL_SECS, ID_TOKEN_TTL_SECS, MAX_FORM_BYTES, OidcClient};
 use super::revocation::{NewRefreshToken, RefreshToken, Revocation};
@@ -95,10 +95,12 @@ pub fn handle_token(
     }
 }
 
-/// Handles confidential client refresh-token revocation (RFC 7009).
+/// Handles confidential client refresh- and access-token revocation (RFC 7009).
 pub(super) fn handle_revoke(
     req: &OidcRequest<'_>,
     clients: &[OidcClient],
+    key_pair: &KeyPair,
+    issuer: &str,
     revocation: &Revocation,
 ) -> OidcResponse {
     if !req.is_tls {
@@ -140,7 +142,7 @@ pub(super) fn handle_revoke(
         return oauth_error(
             400,
             "unauthorized_client",
-            "public clients do not hold refresh tokens",
+            "revocation requires a confidential client",
             false,
         );
     }
@@ -148,6 +150,15 @@ pub(super) fn handle_revoke(
     // The token type hint is advisory. Unknown tokens and ownership mismatches
     // deliberately receive the same success response as a valid revocation.
     revocation.revoke_refresh_token(&client.id, token);
+    if let Ok(claims) = verify_rs256(key_pair, token, unix_seconds(req.now), true)
+        && claims.iss == issuer
+        && claims.aud == client.id
+        && claims.azp == client.id
+        && claims.at_hash.is_none()
+        && claims.has_scope("openid")
+    {
+        revocation.revoke_access_token(&claims);
+    }
     OidcResponse {
         status: 200,
         headers: vec![

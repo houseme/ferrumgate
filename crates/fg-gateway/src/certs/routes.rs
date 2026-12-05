@@ -151,7 +151,7 @@ fn view_cert(
             Value::String(MASK.to_owned())
         }
     };
-    json!({
+    let mut value = json!({
         "key": cert.key,
         "remark": cert.remark,
         "group": cert.group,
@@ -177,7 +177,22 @@ fn view_cert(
             "reason": renewal_reason,
         })),
         "updatedAt": cert.updated_at.map(humantime),
-    })
+    });
+    if is_acme && cert.enable {
+        let targets = cert
+            .deploys
+            .iter()
+            .filter(|target| target.enable && target.kind == Some(super::model::DeployKind::Local))
+            .count();
+        if targets != 0 {
+            let status = runtime.and_then(|state| state.managed.as_ref()).map_or(
+                crate::acme::LocalDeploymentStatus::Unavailable { targets },
+                |manager| manager.local_deployment_status(cert, targets, managed.as_ref()),
+            );
+            value["localDeployment"] = json!(status);
+        }
+    }
+    value
 }
 
 fn acme_view(cert: &Cert) -> serde_json::Map<String, Value> {

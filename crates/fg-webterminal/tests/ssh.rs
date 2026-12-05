@@ -698,6 +698,94 @@ async fn sftp_check_requires_a_pin_and_the_startup_configuration() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn sftp_accepts_a_configured_inline_ed25519_key_after_checking_the_pin() {
+    use std::fs;
+
+    let client_key = ed25519_key_from_seed(5);
+    let server = start_ssh_server(
+        vec![ed25519_key_from_seed(3)],
+        "alice",
+        "unused-password",
+        Some(client_key.public_key().clone()),
+    )
+    .await;
+    let reports = server.sftp_root.join("reports");
+    fs::create_dir(&reports).unwrap();
+    fs::write(reports.join("file"), b"fixture entry").unwrap();
+
+    let mut pinned = make_ssh_conn(server.port, "");
+    pinned.sftp_directory = Some("/reports".into());
+    pinned.host_key = Some(HostKey {
+        key_type: Some(HostKeyType::Ed25519),
+        fingerprint: server.host_key_fp.clone(),
+    });
+    pinned.auth.kind = AuthKind::Key;
+    pinned.auth.pasted = client_key.to_openssh(LineEnding::LF).unwrap().to_string();
+
+    let mut mismatched = pinned.clone();
+    mismatched.key = "aabbccddeefe".into();
+    mismatched.host_key.as_mut().unwrap().fingerprint = format!("SHA256:{}", "A".repeat(43));
+    let mut file_only = pinned.clone();
+    file_only.key = "aabbccddeefd".into();
+    file_only.auth.pasted.clear();
+    file_only.auth.key_file = "unused-key-file".into();
+    let mut passphrase = pinned.clone();
+    passphrase.key = "aabbccddeefc".into();
+    passphrase.auth.passphrase = "unused-passphrase".into();
+    let mut malformed = pinned.clone();
+    malformed.key = "aabbccddeefb".into();
+    malformed.auth.pasted = "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture-invalid".into();
+    let mut rejected = pinned.clone();
+    rejected.key = "aabbccddeefa".into();
+    rejected.auth.pasted = ed25519_key_from_seed(6)
+        .to_openssh(LineEnding::LF)
+        .unwrap()
+        .to_string();
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = ConfigStore::open(directory.path()).unwrap();
+    let (inventory, _policy) = host_key_probe_inventory(
+        &store,
+        vec![
+            pinned, mismatched, file_only, passphrase, malformed, rejected,
+        ],
+    );
+    assert_eq!(
+        inventory.check_sftp("aabbccddeefe").await,
+        Err(SftpCheckError::HostKey(HostKeyCheckError::Mismatch))
+    );
+    for key in ["aabbccddeefd", "aabbccddeefc", "aabbccddeefb"] {
+        assert_eq!(
+            inventory.check_sftp(key).await,
+            Err(SftpCheckError::HostKey(HostKeyCheckError::NotConfigured)),
+            "{key}"
+        );
+    }
+    assert_eq!(server.auth_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        inventory.check_sftp("aabbccddeefa").await,
+        Err(SftpCheckError::AuthenticationFailed)
+    );
+    let entries = inventory.list_sftp_directory("aabbccddeeff").await.unwrap();
+    assert_eq!(
+        serde_json::to_value(entries).unwrap(),
+        json!([{"name":"file","kind":"file"}])
+    );
+    let file = inventory
+        .stat_sftp_file("aabbccddeeff", "file")
+        .await
+        .unwrap();
+    assert_eq!(file.size, 13);
+    assert!(server.exec_log.lock().unwrap().is_empty());
+    let inventory = serde_json::to_value(&inventory.connections).unwrap();
+    assert_eq!(inventory[0]["sftpDirectoryConfigured"], true);
+    assert!(!inventory.to_string().contains("PRIVATE KEY"));
+    assert!(!inventory.to_string().contains("unused-key-file"));
+    assert!(!inventory.to_string().contains("unused-passphrase"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn sftp_directory_check_observes_only_the_configured_canonical_path() {
     use fg_webterminal::model::FileConfig;
     use std::{fs, os::unix::fs::symlink};

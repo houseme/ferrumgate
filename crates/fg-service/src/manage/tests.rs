@@ -130,6 +130,127 @@ fn systemd_status_reports_inactivity_without_privileges() -> Result<()> {
 }
 
 #[test]
+fn systemd_loaded_registration_checks_disk_and_manager_without_writes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let unit = dir.path().join("ferrumgate.service");
+    let want = b"expected descriptor";
+    let path = unit.to_str().unwrap();
+    let cases = [
+        (
+            Some(want.as_slice()),
+            "loaded",
+            path,
+            "",
+            "no",
+            "current",
+            &[][..],
+        ),
+        (
+            Some(want.as_slice()),
+            "loaded",
+            path,
+            "/private/override.conf",
+            "yes",
+            "drifted",
+            &["dropInPaths", "needDaemonReload"][..],
+        ),
+        (
+            Some(b"changed".as_slice()),
+            "loaded",
+            "/private/other.service",
+            "",
+            "no",
+            "drifted",
+            &["descriptor", "fragmentPath"][..],
+        ),
+        (
+            Some(want.as_slice()),
+            "not-found",
+            "",
+            "",
+            "no",
+            "drifted",
+            &["loadState"][..],
+        ),
+        (None, "not-found", "", "", "no", "missing", &[][..]),
+        (
+            None,
+            "loaded",
+            path,
+            "",
+            "yes",
+            "drifted",
+            &["descriptor", "needDaemonReload"][..],
+        ),
+    ];
+    for (contents, load, fragment, drop_ins, reload, state, drift) in cases {
+        if let Some(contents) = contents {
+            fs::write(&unit, contents)?;
+        } else if unit.exists() {
+            fs::remove_file(&unit)?;
+        }
+        let reply = format!(
+            "FragmentPath={fragment}\nDropInPaths={drop_ins}\nNeedDaemonReload={reload}\nLoadState={load}\n"
+        );
+        let mut runner = Runner::new(systemd::SYSTEMCTL, [CommandOutput::ok(reply)]);
+        runner.root = false;
+        let mut out = Vec::new();
+        systemd::check_loaded_registration(&runner, &unit, want, true, &mut out)?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out)?,
+            serde_json::json!({"state":state, "drift":drift})
+        );
+        assert_eq!(fs::read(&unit).ok().as_deref(), contents);
+        assert_eq!(
+            runner.calls.into_inner(),
+            [[
+                "show",
+                "--no-pager",
+                "--no-ask-password",
+                "--all",
+                "--property=LoadState,FragmentPath,DropInPaths,NeedDaemonReload",
+                "ferrumgate.service"
+            ]]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn systemd_loaded_registration_rejects_incomplete_or_ambiguous_manager_output() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let unit = dir.path().join("ferrumgate.service");
+    fs::write(&unit, b"expected descriptor")?;
+    for reply in [
+        CommandOutput::ok(
+            "LoadState=loaded\nFragmentPath=/private/other.service\nNeedDaemonReload=no\n",
+        ),
+        CommandOutput::ok(
+            "LoadState=loaded\nLoadState=not-found\nFragmentPath=\nDropInPaths=\nNeedDaemonReload=no\n",
+        ),
+        CommandOutput::ok(
+            "LoadState=loaded\nFragmentPath=\nDropInPaths=\nNeedDaemonReload=/private/value\n",
+        ),
+        CommandOutput::ok("a".repeat(64 * 1024 + 1)),
+        CommandOutput::err(1, "/private/manager-error"),
+    ] {
+        let runner = Runner::new(systemd::SYSTEMCTL, [reply]);
+        let mut out = Vec::new();
+        let error = systemd::check_loaded_registration(
+            &runner,
+            &unit,
+            b"expected descriptor",
+            true,
+            &mut out,
+        )
+        .expect_err("cannot certify incomplete manager observations");
+        assert!(out.is_empty());
+        assert!(!error.to_string().contains("/private/"));
+    }
+    Ok(())
+}
+
+#[test]
 fn systemd_json_projects_only_fixed_unit_states_without_root() -> Result<()> {
     let cases = [
         (

@@ -14,6 +14,7 @@ use mesh_inventory::{request, start, token};
 const INSTANCES: &str = "/api/tailscale/instances";
 const STATUS: &str = "/api/tailscale/status";
 const PAUSE: &str = "/api/tailscale/instance/pause";
+const RESTART: &str = "/api/tailscale/instance/restart";
 
 #[tokio::test]
 async fn tailscale_inventory_is_opt_in_scoped_and_secret_free() -> Result<()> {
@@ -33,6 +34,7 @@ async fn tailscale_inventory_is_opt_in_scoped_and_secret_free() -> Result<()> {
     let (mut child, admin) = start(&store).await?;
     let (_, openapi) = request(admin, Method::GET, "/api/openapi.json", Some(&read)).await?;
     assert!(openapi["paths"][INSTANCES].is_null());
+    assert!(openapi["paths"][RESTART].is_null());
     child.kill().await?;
 
     store.save(
@@ -90,6 +92,9 @@ async fn tailscale_inventory_is_opt_in_scoped_and_secret_free() -> Result<()> {
         openapi["paths"][PAUSE]["put"]["x-required-scope"],
         "tailscale:write"
     );
+    let restart = &openapi["paths"][RESTART]["post"];
+    assert_eq!(restart["x-token-allowed"], false);
+    assert_eq!(restart["x-upload-max-bytes"], 1024);
     assert_eq!(
         mesh_inventory::request_with_credentials(
             admin,
@@ -201,6 +206,16 @@ async fn managed_tailscale_runs_userspace_and_preserves_private_state() -> Resul
     let pause = |bearer, body| {
         mesh_inventory::request_with_credentials(admin, Method::PUT, PAUSE, bearer, Some(body))
     };
+    let restart = |credentials, body| {
+        mesh_inventory::request_with_credentials(
+            admin,
+            Method::POST,
+            RESTART,
+            credentials,
+            Some(body),
+        )
+    };
+    let administrator = || Some((header::COOKIE, cookie.clone()));
     let set_outbound = |restricted| {
         mesh_inventory::request_with_credentials(
             admin,
@@ -211,6 +226,19 @@ async fn managed_tailscale_runs_userspace_and_preserves_private_state() -> Resul
         )
     };
     let writer = || Some((header::AUTHORIZATION, format!("Bearer {write}")));
+    let stale = json!({"expectedPid":1,"expectedSince":"2000-01-01T00:00:00Z"});
+    assert_eq!(
+        restart(None, stale.clone()).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        restart(writer(), stale.clone()).await?.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        restart(administrator(), stale.clone()).await?.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     assert_eq!(
         pause(None, json!({"paused":true})).await?.0,
         StatusCode::UNAUTHORIZED
@@ -257,9 +285,53 @@ async fn managed_tailscale_runs_userspace_and_preserves_private_state() -> Resul
         .context("managed tailscaled pid")?;
     assert_eq!(state_dir.metadata()?.permissions().mode() & 0o777, 0o700);
     let before = store.load_raw("tailscale")?;
+    let observation = json!({
+        "expectedPid":pid,
+        "expectedSince":running["instance"]["since"].as_str().context("daemon start time")?,
+    });
+    let wrong_since = json!({"expectedPid":pid, "expectedSince":stale["expectedSince"]});
+    assert_eq!(
+        restart(administrator(), wrong_since).await?.0,
+        StatusCode::CONFLICT
+    );
+
+    std::fs::rename(&binary, directory.path().join("original-fixture"))?;
+    std::fs::write(&binary, b"replaced startup executable")?;
+    assert_eq!(
+        restart(administrator(), observation.clone()).await?,
+        (StatusCode::OK, json!({"ok":true}))
+    );
+    assert_eq!(timeout(DEADLINE, connection.read(&mut ready)).await??, 0);
+    let mut connection = timeout(DEADLINE, connect()).await?;
+    timeout(DEADLINE, connection.read_exact(&mut ready)).await??;
+    assert_eq!(&ready, b"ready");
+    let competing_lease = std::fs::File::open(&state_dir)?;
+    assert!(
+        matches!(
+            competing_lease.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ),
+        "restart must retain the original state directory lease"
+    );
+    let (code, replacement) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(replacement["instance"]["runningProgramVerified"], true);
+    let replacement_pid = replacement["instance"]["pid"]
+        .as_u64()
+        .context("replacement tailscaled pid")?;
+    assert_ne!(replacement_pid, pid);
+    assert_eq!(
+        restart(administrator(), observation.clone()).await?.0,
+        StatusCode::CONFLICT
+    );
+
     assert_eq!(
         pause(writer(), json!({"paused":true})).await?,
         (StatusCode::OK, json!({"paused":true})),
+    );
+    assert_eq!(
+        restart(administrator(), observation).await?.0,
+        StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(timeout(DEADLINE, connection.read(&mut ready)).await??, 0);
     timeout(DEADLINE, async {
@@ -291,7 +363,6 @@ async fn managed_tailscale_runs_userspace_and_preserves_private_state() -> Resul
             .is_err()
     );
 
-    std::fs::write(&binary, b"replaced startup executable")?;
     let (code, body) = set_outbound(false).await?;
     assert_eq!(code, StatusCode::OK, "{body}");
     let mut connection = timeout(DEADLINE, connect()).await?;
@@ -314,10 +385,11 @@ async fn managed_tailscale_runs_userspace_and_preserves_private_state() -> Resul
             .success()
     );
     assert!(timeout(DEADLINE, child.wait()).await??.success());
+    competing_lease.try_lock()?;
     assert!(!snapshot.exists());
     assert_eq!(timeout(DEADLINE, connection.read(&mut ready)).await??, 0);
     assert_eq!(std::fs::read(&state)?, b"fixture-private-state");
-    for pid in [pid, restarted_pid] {
+    for pid in [pid, replacement_pid, restarted_pid] {
         assert!(
             !Command::new("kill")
                 .args(["-0", &pid.to_string()])

@@ -398,7 +398,8 @@ impl PendingQueue {
         let mut bytes = serde_json::to_vec_pretty(self)
             .map_err(|error| SaveError::Serialize(error.to_string()))?;
         bytes.push(b'\n');
-        let save = || -> std::io::Result<()> {
+        let mut published = false;
+        let mut save = || -> std::io::Result<()> {
             if let Some(parent) = path
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
@@ -427,11 +428,18 @@ impl PendingQueue {
             std::io::Write::write_all(&mut temp, &bytes)?;
             temp.as_file().sync_all()?;
             temp.persist(path).map_err(|error| error.error)?;
+            published = true;
             #[cfg(unix)]
             std::fs::File::open(temp_dir)?.sync_all()?;
             Ok(())
         };
-        save().map_err(SaveError::Io)
+        save().map_err(|error| {
+            if published {
+                SaveError::DirectorySync(error)
+            } else {
+                SaveError::Io(error)
+            }
+        })
     }
 }
 
@@ -460,6 +468,8 @@ impl std::error::Error for LoadError {}
 pub enum SaveError {
     Serialize(String),
     Io(std::io::Error),
+    /// The new queue is visible, but syncing the directory failed.
+    DirectorySync(std::io::Error),
 }
 
 impl std::fmt::Display for SaveError {
@@ -467,6 +477,7 @@ impl std::fmt::Display for SaveError {
         match self {
             SaveError::Serialize(detail) => write!(f, "待补推队列文件无法序列化：{detail}"),
             SaveError::Io(error) => write!(f, "待补推队列文件写入失败：{error}"),
+            SaveError::DirectorySync(error) => write!(f, "待补推队列目录同步失败：{error}"),
         }
     }
 }

@@ -369,6 +369,12 @@ fn write_admin_ui_fixture(root: &Path) {
 #[cfg(unix)]
 #[test]
 fn tar_cli_adds_published_ui_members_in_order_and_preserves_bytes() {
+    use std::{
+        fs::{File, Permissions, set_permissions},
+        os::unix::fs::PermissionsExt,
+        time::{Duration, UNIX_EPOCH},
+    };
+
     let temp = TempDir::new().unwrap();
     let binary = temp.path().join("binary");
     let bundle = temp.path().join("published-ui");
@@ -383,22 +389,50 @@ fn tar_cli_adds_published_ui_members_in_order_and_preserves_bytes() {
     assert!(gzip.status.success());
     std::fs::write(bundle.join("assets/fg-ui.js.gz"), gzip.stdout).unwrap();
 
-    let result = Command::new(env!("CARGO_BIN_EXE_xtask"))
-        .current_dir(repo_root())
-        .args(["package", "tar", "--binary"])
-        .arg(&binary)
-        .args(["--version", "v0.5.4", "--target", "darwin-arm64", "--out"])
-        .arg(&out)
-        .arg("--admin-ui-dir")
-        .arg(&bundle)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    let pack = || {
+        let result = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .current_dir(repo_root())
+            .args(["package", "tar", "--binary"])
+            .arg(&binary)
+            .args(["--version", "v0.5.4", "--target", "darwin-arm64", "--out"])
+            .arg(&out)
+            .arg("--admin-ui-dir")
+            .arg(&bundle)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    pack();
     let archive = out.join(tar_asset_name("v0.5.4", "darwin-arm64"));
+    let first = std::fs::read(&archive).unwrap();
+    for source in [&binary, &bundle.join("boot.mjs")] {
+        set_permissions(source, Permissions::from_mode(0o700)).unwrap();
+        File::open(source)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(123))
+            .unwrap();
+    }
+    pack();
+    assert!(
+        std::fs::read(&archive).unwrap() == first,
+        "source permission or timestamp changes affected the archive bytes"
+    );
+    let gzip = flate2::read::GzDecoder::new(first.as_slice());
+    let gzip_header = gzip.header().expect("archive has a gzip header");
+    assert_eq!(gzip_header.mtime(), 0);
+    assert_eq!(gzip_header.operating_system(), 255);
+    assert!(gzip_header.filename().is_none());
+    let mut tar = tar::Archive::new(gzip);
+    for entry in tar.entries().unwrap() {
+        let entry = entry.unwrap();
+        assert_eq!(entry.header().mtime().unwrap(), 0, "{:?}", entry.path());
+        assert_eq!(entry.header().uid().unwrap(), 0);
+        assert_eq!(entry.header().gid().unwrap(), 0);
+    }
     let entries = inspect_tar_gz(&archive).unwrap();
     assert_eq!(
         entries

@@ -481,6 +481,42 @@ async fn directory_oidc_uses_tls_issuer_and_rotates_live_signing_state() -> Resu
         let body = response.into_body().collect().await?.to_bytes();
         assert!(!String::from_utf8_lossy(&body).contains(refresh));
     }
+    let access = tokens["access_token"].as_str().context("access token")?;
+    let id_token = tokens["id_token"].as_str().context("ID token")?;
+    let use_access = || -> Result<_> {
+        let mut request = request(Method::GET, USERINFO_PATH, &authority, full(""));
+        request
+            .headers_mut()
+            .insert(AUTHORIZATION, format!("Bearer {access}").parse()?);
+        Ok(request)
+    };
+    let foreign_client = post_form(
+        REVOKE_PATH,
+        format!("client_id=local-other&client_secret={OTHER_SECRET}&token={access}"),
+    );
+    let response = send(&mut secure, foreign_client).await?;
+    assert_eq!(response.status(), 200);
+    assert!(response.into_body().collect().await?.to_bytes().is_empty());
+    let revoke_with_basic = |token| -> Result<_> {
+        let mut revoke = post_form(
+            REVOKE_PATH,
+            format!("token={token}&token_type_hint=refresh_token"),
+        );
+        revoke.headers_mut().insert(AUTHORIZATION, BASIC.parse()?);
+        Ok(revoke)
+    };
+    let response = send(&mut secure, revoke_with_basic(id_token)?).await?;
+    assert_eq!(response.status(), 200);
+    assert!(response.into_body().collect().await?.to_bytes().is_empty());
+    assert_eq!(send(&mut secure, use_access()?).await?.status(), 200);
+    for _ in 0..2 {
+        let response = send(&mut secure, revoke_with_basic(access)?).await?;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        assert!(response.into_body().collect().await?.to_bytes().is_empty());
+        assert_eq!(send(&mut secure, use_access()?).await?.status(), 401);
+    }
+
     let refreshed = send(&mut secure, refresh_request()).await?;
     assert_eq!(refreshed.status(), 200);
     let refreshed: Value =

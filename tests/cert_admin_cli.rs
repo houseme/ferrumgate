@@ -1,5 +1,8 @@
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     net::SocketAddr,
+    path::Path,
     process::Stdio,
     sync::Arc,
     time::{Duration, Instant},
@@ -16,9 +19,9 @@ use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs, pki_types::ServerNa
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, BufReader, Lines},
     net::{TcpListener, TcpStream},
-    process::Command,
+    process::{Child, ChildStderr, Command},
     time::timeout,
 };
 use tokio_rustls::TlsConnector;
@@ -82,6 +85,151 @@ async fn call_with_headers(
         ))
     })
     .await?
+}
+
+async fn start_gateway(
+    directory: &Path,
+) -> Result<(Child, SocketAddr, Lines<BufReader<ChildStderr>>)> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["run", "--config-dir"])
+        .arg(directory)
+        .args(["--admin-listen", "127.0.0.1:0"])
+        .env_remove("FERRUMGATE_APPLY_DIR")
+        .env_remove("FERRUMGATE_LOG_LEVEL")
+        .env_remove("FERRUMGATE_INITIAL_PASSWORD")
+        .env_remove("FERRUMGATE_DEMO")
+        .env("TOKIO_WORKER_THREADS", "2")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut lines = BufReader::new(child.stderr.take().context("fgate stderr")?).lines();
+    let admin = timeout(DEADLINE, async {
+        while let Some(line) = lines.next_line().await? {
+            if line.contains("management ready")
+                && let Some(address) = line
+                    .split_whitespace()
+                    .find_map(|part| part.strip_prefix("listen="))
+            {
+                return Ok::<SocketAddr, anyhow::Error>(address.parse()?);
+            }
+        }
+        anyhow::bail!("management listener did not start")
+    })
+    .await??;
+    Ok((child, admin, lines))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn certificate_list_observes_acme_local_deployment_at_the_exact_saved_configuration()
+-> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let deployed = tempfile::tempdir()?;
+    let blocked = tempfile::tempdir()?;
+    let state = directory.path().join("issuer");
+    std::fs::create_dir(&state)?;
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))?;
+    let key = KeyPair::generate()?;
+    let cert = CertificateParams::new(vec!["certificate.test".into()])?.self_signed(&key)?;
+    let fingerprint = fg_gateway::certs::info::CertInfo::parse(&cert.pem())?.fingerprint;
+    let identity = state.join("identity.pem");
+    std::fs::write(
+        &identity,
+        format!("{}\n{}", cert.pem(), key.serialize_pem()),
+    )?;
+    std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::write(blocked.path().join("current"), b"existing external file")?;
+
+    let store = ConfigStore::open(directory.path())?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash("Fixture-ssl$123", 4)?,
+            "sessionSecret": "fixture-session-secret-for-ssl-tests"
+        }),
+    )?;
+    let mut config = json!({"settings":{"enable":false},"certs":[{
+        "key":"issuer","remark":"issuer","enable":true,"source":"acme",
+        "acme":{"challenge":"http","domains":["certificate.test"],"stateDir":"issuer",
+            "email":"operator@certificate.test","acceptTerms":true,
+            "directoryUrl":"https://127.0.0.1:9/directory","httpPort":18080},
+        "deploys":[
+            {"key":"primary","enable":true,"type":"local","dir":deployed.path()},
+            {"key":"blocked","enable":true,"type":"local","dir":blocked.path()}
+        ]
+    }]});
+    store.save("ssl", &config)?;
+    store.save(
+        "webservice",
+        &json!({"settings":{"enable": true},"listeners":[{
+            "key":"local","enable":true,"tls":true,"listenIp":"127.0.0.1","port":0
+        }]}),
+    )?;
+    let tokens = TokenManager::open(store.clone(), ["ssl".into()], Instant::now())?;
+    let (_, read) = tokens.create(
+        TokenInput {
+            name: "certificate deployment observer".into(),
+            scopes: vec!["ssl:read".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    drop(tokens);
+    let (mut child, admin, _lines) = start_gateway(directory.path()).await?;
+    let observation = async || -> Result<Value> {
+        let (status, response) = call(admin, Method::GET, CERTS, Some(&read)).await?;
+        assert_eq!(status, StatusCode::OK);
+        let text = std::str::from_utf8(&response)?;
+        assert!(!text.contains("-----BEGIN"));
+        assert!(!text.contains(deployed.path().to_str().context("deployment path")?));
+        assert!(!text.contains(blocked.path().to_str().context("blocked path")?));
+        Ok(serde_json::from_slice::<Value>(&response)?["certs"][0]["localDeployment"].clone())
+    };
+    let checked = timeout(DEADLINE, async {
+        loop {
+            let view = observation().await?;
+            if view["state"] == "checked" {
+                return Ok::<_, anyhow::Error>(view);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    assert_eq!(checked["targets"], 2);
+    assert_eq!(checked["verified"], 1);
+    assert_eq!(checked["fingerprint"], fingerprint);
+    assert!(
+        checked["checkedAtUnix"]
+            .as_i64()
+            .is_some_and(|timestamp| timestamp > 0)
+    );
+    assert_eq!(
+        std::fs::read(blocked.path().join("current"))?,
+        b"existing external file"
+    );
+    let active = std::fs::read_link(deployed.path().join("current"))?;
+    assert_eq!(
+        std::fs::metadata(deployed.path().join("current/privkey.pem"))?
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    config["certs"][0]["deploys"][0]["certName"] = "renamed.crt".into();
+    config["certs"][0]["deploys"][0]["keyName"] = "renamed.key".into();
+    store.save("ssl", &config)?;
+    assert_eq!(
+        observation().await?,
+        json!({"state":"configurationChanged","targets":2})
+    );
+    assert_eq!(std::fs::read_link(deployed.path().join("current"))?, active);
+    child.kill().await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -164,33 +312,7 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
     let unrelated = make_token("status:read")?;
     drop(tokens);
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
-        .args(["run", "--config-dir"])
-        .arg(directory.path())
-        .args(["--admin-listen", "127.0.0.1:0"])
-        .env_remove("FERRUMGATE_APPLY_DIR")
-        .env_remove("FERRUMGATE_LOG_LEVEL")
-        .env_remove("FERRUMGATE_INITIAL_PASSWORD")
-        .env_remove("FERRUMGATE_DEMO")
-        .env("TOKIO_WORKER_THREADS", "2")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut lines = BufReader::new(child.stderr.take().context("fgate stderr")?).lines();
-    let admin = timeout(DEADLINE, async {
-        while let Some(line) = lines.next_line().await? {
-            if line.contains("management ready")
-                && let Some(address) = line
-                    .split_whitespace()
-                    .find_map(|part| part.strip_prefix("listen="))
-            {
-                return Ok::<SocketAddr, anyhow::Error>(address.parse()?);
-            }
-        }
-        anyhow::bail!("management listener did not start")
-    })
-    .await??;
+    let (mut child, admin, mut lines) = start_gateway(directory.path()).await?;
 
     assert_eq!(
         call(admin, Method::GET, CERTS, None).await?.0,

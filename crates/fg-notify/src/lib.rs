@@ -95,6 +95,7 @@ pub struct Dispatcher {
     kick: Arc<Notify>,
     root: CancellationToken,
     sends: Arc<tokio::sync::Semaphore>,
+    backfill_attempt: tokio::sync::Mutex<()>,
 }
 
 impl Dispatcher {
@@ -124,6 +125,7 @@ impl Dispatcher {
             kick: Arc::new(Notify::new()),
             root: CancellationToken::new(),
             sends: Arc::new(tokio::sync::Semaphore::new(limits::SEND_CONCURRENCY_MAX)),
+            backfill_attempt: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -568,6 +570,9 @@ impl Dispatcher {
                 if self.root.is_cancelled() || self.outbound_restricted() {
                     break;
                 }
+                let Ok(_attempt) = self.backfill_attempt.try_lock() else {
+                    break;
+                };
                 let Ok(_permit) = self.sends.try_acquire() else {
                     break;
                 };

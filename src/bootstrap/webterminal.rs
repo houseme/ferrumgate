@@ -182,7 +182,7 @@ fn sftp_check_error(error: SftpCheckError) -> ApiError {
     let (status, message) = match error {
         SftpCheckError::HostKey(HostKeyCheckError::NotConfigured) => (
             StatusCode::NOT_FOUND,
-            "direct numeric SSH target with a pinned host key and password is not configured",
+            "direct numeric SSH target with a pinned host key and supported authentication is not configured",
         ),
         SftpCheckError::HostKey(error) => return host_key_error(error),
         SftpCheckError::ConfigurationChanged => (

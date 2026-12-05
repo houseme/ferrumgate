@@ -953,7 +953,7 @@ fn mount_api_docs_modules(
         )?;
         let inventory = fg_tailscale::TailscaleInventory::configured(store)?
             .context("prepare Tailscale documentation fixture")?;
-        tailscale::mount(router, &inventory, None)
+        tailscale::mount(router, &inventory, None, None)
     } else {
         router
     };

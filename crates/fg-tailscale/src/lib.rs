@@ -36,6 +36,7 @@ use anyhow::Result;
 use fg_config::{ConfigStore, Loaded};
 use tokio::sync::{RwLock, watch};
 
+pub use fg_proc::ObservedRestartError;
 pub use inventory::TailscaleInventory;
 pub use managed::ManagedInstance;
 pub use model::{ExitNodeRole, ExtraEnv, FileConfig, Instance, ProgramSettings};

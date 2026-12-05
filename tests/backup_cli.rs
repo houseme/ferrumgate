@@ -1896,6 +1896,8 @@ async fn restores_observed_local_backup_policy_and_can_roll_it_back() -> Result<
     const APPLY_SCHEDULE: &str = "/api/system/restore/candidate/apply-backup-schedule";
     const APPLY_COMBINED: &str =
         "/api/system/restore/candidate/apply-backup-schedule-and-retention";
+    const PREVIEW_AUTOMATIC: &str = "/api/system/restore/candidate/preview-backup-local-policy";
+    const APPLY_AUTOMATIC: &str = "/api/system/restore/candidate/apply-backup-local-policy";
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
     store.save("storage", &json!({}))?;
@@ -2011,7 +2013,12 @@ async fn restores_observed_local_backup_policy_and_can_roll_it_back() -> Result<
     disk.extend_from_slice(b"\n ");
     std::fs::write(directory.path().join("backup.json"), &disk)?;
     assert_eq!(apply(admin, &stale).await?.0.status, StatusCode::CONFLICT);
-    for path in [PREVIEW_COMBINED, PREVIEW_RETENTION, PREVIEW_SCHEDULE] {
+    for path in [
+        PREVIEW_COMBINED,
+        PREVIEW_RETENTION,
+        PREVIEW_SCHEDULE,
+        PREVIEW_AUTOMATIC,
+    ] {
         assert_eq!(
             preview_fields(path, admin, &stale).await?.0.status,
             StatusCode::CONFLICT,
@@ -2043,7 +2050,13 @@ async fn restores_observed_local_backup_policy_and_can_roll_it_back() -> Result<
         ),
     ] {
         assert_eq!(apply(identity, &selected).await?.0.status, expected);
-        for path in [PREVIEW_COMBINED, PREVIEW_RETENTION, PREVIEW_SCHEDULE] {
+        for path in [
+            PREVIEW_COMBINED,
+            PREVIEW_RETENTION,
+            PREVIEW_SCHEDULE,
+            PREVIEW_AUTOMATIC,
+            APPLY_AUTOMATIC,
+        ] {
             assert_eq!(
                 preview_fields(path, identity, &selected).await?.0.status,
                 expected,
@@ -2408,6 +2421,113 @@ async fn restores_observed_local_backup_policy_and_can_roll_it_back() -> Result<
     );
     assert_eq!(store.versions("backup")?.len(), 3);
 
+    let before_automatic = store.load_raw("backup")?.context("saved combined policy")?;
+    std::fs::write(
+        source.path().join("backup.json"),
+        br#"{"settings":{"schedule":"@every 2h","keepCount":9,"keepDays":15}}"#,
+    )?;
+    let implicit = Bytes::from(fg_backup::archive::pack_config_dir(
+        source.path(),
+        OffsetDateTime::now_utc(),
+    )?);
+    let selected = stage_archive(&implicit).await?;
+    for path in [PREVIEW_AUTOMATIC, APPLY_AUTOMATIC] {
+        assert_eq!(
+            preview_fields(path, admin, &selected).await?.0.status,
+            StatusCode::BAD_REQUEST,
+            "{path} requires explicit enablement"
+        );
+    }
+    assert_eq!(store.load_raw("backup")?, Some(before_automatic.clone()));
+    assert_eq!(store.versions("backup")?.len(), 3);
+    let discard = format!(
+        "{CANDIDATE_PATH}?candidateId={}",
+        selected["candidateId"]
+            .as_str()
+            .context("implicit enablement candidate ID")?
+    );
+    assert_eq!(
+        call(Method::DELETE, &discard, admin, Bytes::new())
+            .await?
+            .0
+            .status,
+        StatusCode::NO_CONTENT
+    );
+
+    std::fs::write(
+        source.path().join("backup.json"),
+        br#"{"settings":{"enable":true,"schedule":"@every 2h","keepCount":9,"keepDays":15,"password":"archived-fixture-password"}}"#,
+    )?;
+    let automatic = Bytes::from(fg_backup::archive::pack_config_dir(
+        source.path(),
+        OffsetDateTime::now_utc(),
+    )?);
+    let selected = stage_archive(&automatic).await?;
+    let (parts, body) = preview_fields(PREVIEW_AUTOMATIC, admin, &selected).await?;
+    assert_eq!(parts.status, StatusCode::OK);
+    assert_eq!(parts.headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({
+            "current":{"enable":false,"schedule":"@daily","keepCount":5,"keepDays":8},
+            "archived":{"enable":true,"schedule":"@every 2h","keepCount":9,"keepDays":15}
+        })
+    );
+    assert_eq!(store.load_raw("backup")?, Some(before_automatic.clone()));
+    assert_eq!(store.versions("backup")?.len(), 3);
+    let (parts, body) = preview_fields(APPLY_AUTOMATIC, admin, &selected).await?;
+    assert_eq!(parts.status, StatusCode::OK);
+    assert_eq!(parts.headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"changed":true})
+    );
+    assert_eq!(
+        preview_fields(APPLY_AUTOMATIC, admin, &selected)
+            .await?
+            .0
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    restored["settings"]["enable"] = json!(true);
+    restored["settings"]["schedule"] = json!("@every 2h");
+    restored["settings"]["keepCount"] = json!(9);
+    restored["settings"]["keepDays"] = json!(15);
+    assert_eq!(
+        serde_json::from_slice::<Value>(
+            &store
+                .load_raw("backup")?
+                .context("restored automatic policy")?
+        )?,
+        restored
+    );
+    assert_eq!(store.load_raw("account")?, account);
+    assert_eq!(store.load_raw("tokens")?, tokens);
+    assert_eq!(store.load_raw("ferrumgate")?, settings);
+    let automatic_versions = store.versions("backup")?;
+    assert_eq!(automatic_versions.len(), 4);
+    let automatic_version = automatic_versions
+        .into_iter()
+        .find(|version| {
+            version.id != versions[0].id
+                && version.id != schedule_version.id
+                && version.id != combined_version.id
+        })
+        .context("automatic restore history")?;
+    assert_eq!(
+        store.read_version("backup", &automatic_version.id)?,
+        before_automatic
+    );
+    let (parts, body) =
+        preview_fields(APPLY_AUTOMATIC, admin, &stage_archive(&automatic).await?).await?;
+    assert_eq!(parts.status, StatusCode::OK);
+    assert!(!parts.headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"changed":false})
+    );
+    assert_eq!(store.versions("backup")?.len(), 4);
+
     let active_schedule = async |address: SocketAddr| -> Result<Value> {
         let (parts, body) = send_once(
             address,
@@ -2435,18 +2555,19 @@ async fn restores_observed_local_backup_policy_and_can_roll_it_back() -> Result<
         Ok(serde_json::from_slice(&body)?)
     };
     assert_eq!(active(address).await?["keepCount"], 7);
+    assert_eq!(active_schedule(address).await?["enabled"], false);
     assert_eq!(
         active_schedule(address).await?["schedule"],
         fg_backup::model::limits::DEFAULT_SCHEDULE
     );
     stop_backup(&mut child).await?;
     let (mut child, address, _logs) = start_backup(directory.path(), &[]).await?;
-    assert_eq!(active(address).await?["keepCount"], 5);
-    assert_eq!(active(address).await?["keepDays"], 8);
+    assert_eq!(active(address).await?["keepCount"], 9);
+    assert_eq!(active(address).await?["keepDays"], 15);
     let status = active_schedule(address).await?;
-    assert_eq!(status["schedule"], "@daily");
-    assert_eq!(status["enabled"], false);
-    assert!(status["nextRunAt"].is_null());
+    assert_eq!(status["schedule"], "@every 2h");
+    assert_eq!(status["enabled"], true);
+    assert!(status["nextRunAt"].is_string());
     stop_backup(&mut child).await?;
 
     let rollback_to = async |version: &str| -> Result<()> {
@@ -2462,6 +2583,8 @@ async fn restores_observed_local_backup_policy_and_can_roll_it_back() -> Result<
         assert!(rollback.status.success(), "{:?}", rollback.stderr);
         Ok(())
     };
+    rollback_to(&automatic_version.id.to_string()).await?;
+    assert_eq!(store.load_raw("backup")?, Some(before_automatic));
     rollback_to(&combined_version.id.to_string()).await?;
     assert_eq!(store.load_raw("backup")?, Some(before_combined));
     rollback_to(&schedule_version.id.to_string()).await?;

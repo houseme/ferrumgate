@@ -40,6 +40,7 @@ struct Snapshot {
 }
 
 struct PendingChannel {
+    key: String,
     name: String,
     count: usize,
     next_attempt: Option<String>,
@@ -56,7 +57,7 @@ impl PendingResponse {
         let mut channels = Vec::with_capacity(self.channels.len());
         for channel in self.channels {
             if !valid_item_key(&channel.key)
-                || !keys.insert(channel.key)
+                || !keys.insert(channel.key.clone())
                 || !(1..=MAX_COUNT).contains(&channel.count)
             {
                 return Err(Error::BadResponse);
@@ -67,6 +68,7 @@ impl PendingResponse {
                 .as_ref()
                 .and(channel.retry_delay_seconds.as_u64());
             channels.push(PendingChannel {
+                key: channel.key,
                 name: display_label(channel.name, 128, "未命名渠道"),
                 count: channel.count,
                 next_attempt: channel.next_attempt,
@@ -125,7 +127,9 @@ pub(super) fn PendingDeliveries() -> impl IntoView {
                         let configured = if snapshot.channels.is_empty() {
                             view! { <p class="list-empty" role="status">"已配置渠道暂无待补推。"</p> }.into_any()
                         } else {
-                            queue_table(snapshot, page).into_any()
+                            queue_table(snapshot, page, Callback::new(move |()| {
+                                summary.dispatch(());
+                            })).into_any()
                         };
                         view! {
                             <p class="help" role="status">{note}</p>
@@ -141,7 +145,11 @@ pub(super) fn PendingDeliveries() -> impl IntoView {
     }
 }
 
-fn queue_table(snapshot: &Snapshot, pager: Pager) -> impl IntoView + use<> {
+fn queue_table(
+    snapshot: &Snapshot,
+    pager: Pager,
+    refreshed: Callback<()>,
+) -> impl IntoView + use<> {
     let page = pager.page(&snapshot.channels);
     let total = snapshot.total;
     let controls = pager.controls(
@@ -154,6 +162,7 @@ fn queue_table(snapshot: &Snapshot, pager: Pager) -> impl IntoView + use<> {
         .rows
         .iter()
         .map(|channel| {
+            let key = channel.key.clone();
             let name = channel.name.clone();
             let count = channel.count;
             let next_attempt = channel.next_attempt.clone();
@@ -174,6 +183,7 @@ fn queue_table(snapshot: &Snapshot, pager: Pager) -> impl IntoView + use<> {
                         None => "—".into_any(),
                     }}</td>
                     <td>{retry_delay}</td>
+                    <td><DiscardBacklog key=key refreshed=refreshed/></td>
                 </tr>
             }
         })
@@ -184,11 +194,97 @@ fn queue_table(snapshot: &Snapshot, pager: Pager) -> impl IntoView + use<> {
             <table aria-label="待补推渠道">
                 <thead><tr><th scope="col">"渠道"</th><th scope="col">"待补推"</th>
                     <th scope="col">"下次重试（UTC）"</th>
-                    <th scope="col">"退避剩余时间（读取时）"</th></tr></thead>
+                    <th scope="col">"退避剩余时间（读取时）"</th>
+                    <th scope="col">"操作"</th></tr></thead>
                 <tbody>{rows}</tbody>
             </table>
         </div>
         {controls}
+    }
+}
+
+#[derive(Deserialize)]
+struct DiscardReview {
+    count: usize,
+    revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DiscardReceipt {
+    ok: bool,
+    cleared: usize,
+}
+
+impl DiscardReview {
+    fn validate(self) -> Result<Self, Error> {
+        match (self.count, self.revision.as_deref()) {
+            (0, None) => Ok(self),
+            (1..=MAX_COUNT, Some(revision))
+                if revision.len() == 43
+                    && revision.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+                    }) =>
+            {
+                Ok(self)
+            }
+            _ => Err(Error::BadResponse),
+        }
+    }
+}
+
+#[component]
+fn DiscardBacklog(key: String, refreshed: Callback<()>) -> impl IntoView {
+    let path = format!("api/notify/pending/channels/{key}");
+    let discard_path = format!("{path}/discard");
+    let review = Action::new_local(move |_: &()| {
+        let path = path.clone();
+        async move { api::get::<DiscardReview>(&path).await?.validate() }
+    });
+    let discard = Action::new_local(move |(revision, count): &(String, usize)| {
+        let path = discard_path.clone();
+        let payload = serde_json::json!({"revision": revision});
+        let expected = *count;
+        async move {
+            let receipt = api::post::<DiscardReceipt>(&path, &payload).await?;
+            if !receipt.ok || receipt.cleared != expected {
+                return Err(Error::BadResponse);
+            }
+            refreshed.run(());
+            Ok::<(), Error>(())
+        }
+    });
+    let busy = move || review.pending().get() || discard.pending().get();
+    view! {
+        <button type="button" class="quiet" disabled=busy on:click=move |_| {
+            discard.value().set(None);
+            review.dispatch(());
+        }>"检查待补推"</button>
+        {move || {
+            if busy() { return ().into_any(); }
+            let failure = discard.value().with(|result| result.as_ref().and_then(|result| result.as_ref().err()).map(|error| match error {
+                    Error::Http(409) => "有补推在途，请重新检查。",
+                    Error::Http(412) => "队列已变化，请重新检查。",
+                    _ => "无法确认放弃结果，请重新检查。",
+            }));
+            if let Some(message) = failure {
+                return view! { <span role="status">{message}</span> }.into_any();
+            }
+            review.value().with(|result| match result {
+                Some(Ok(DiscardReview { count, revision: Some(revision) })) => {
+                    let revision = revision.clone();
+                    let count = *count;
+                    view! {
+                    <button type="button" class="quiet" on:click=move |_| {
+                        if !discard.pending().get_untracked() { discard.dispatch((revision.clone(), count)); }
+                    }>{format!("确认放弃 {count} 条")}</button>
+                    <button type="button" class="quiet" on:click=move |_| review.value().set(None)>"取消"</button>
+                    }.into_any()
+                }
+                Some(Ok(_)) => view! { <span role="status">"队列已空"</span> }.into_any(),
+                Some(Err(_)) => view! { <span role="status">"无法读取渠道队列"</span> }.into_any(),
+                None => ().into_any(),
+            })
+        }}
     }
 }
 

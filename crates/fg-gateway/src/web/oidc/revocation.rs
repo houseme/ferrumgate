@@ -408,6 +408,22 @@ impl Revocation {
         self.lock().access_tokens.remove(jti);
     }
 
+    /// Removes the live issuance record for these verified access-token claims.
+    pub(super) fn revoke_access_token(&self, claims: &Claims) {
+        let Some(jti) = claims.jti.as_deref() else {
+            return;
+        };
+        let mut guard = self.lock();
+        if guard.access_tokens.get(jti).is_some_and(|record| {
+            record.client_id == claims.client_id()
+                && record.user_id == claims.sub
+                && record.issued_at == claims.iat
+                && record.expires_at == claims.exp
+        }) {
+            guard.access_tokens.remove(jti);
+        }
+    }
+
     /// Revokes all authorization codes, refresh tokens, and access tokens for
     /// `user_id` (password/TOTP change, username rename, or user deletion).
     pub fn revoke_user(&self, user_id: &str) {
@@ -499,18 +515,18 @@ impl Revocation {
     }
 
     /// Checks whether an access token's verified JWT [`Claims`] are still valid
-    /// (not revoked by user, client, user+client, or group+client).
+    /// (not individually revoked or revoked by user, client, user+client, or group+client).
     pub fn is_access_token_valid(&self, claims: &Claims) -> bool {
         let guard = self.lock();
-        if let Some(jti) = claims.jti.as_deref()
-            && let Some(record) = guard.access_tokens.get(jti)
-        {
-            return !guard.is_revoked_by_seq(
-                &record.user_id,
-                &record.client_id,
-                &record.groups,
-                record.seq,
-            );
+        if let Some(jti) = claims.jti.as_deref() {
+            return guard.access_tokens.get(jti).is_some_and(|record| {
+                !guard.is_revoked_by_seq(
+                    &record.user_id,
+                    &record.client_id,
+                    &record.groups,
+                    record.seq,
+                )
+            });
         }
         !guard.is_revoked_by_iat(claims)
     }
@@ -764,6 +780,46 @@ mod tests {
             ..Claims::default()
         };
         assert!(rev.is_access_token_valid(&c2));
+    }
+
+    #[test]
+    fn access_revocation_removes_only_the_matching_issuance_record() {
+        let revocation = Revocation::new();
+        let now = 1_700_000_000;
+        let expires_at = now + 3600;
+        let issue = || Claims {
+            sub: "u1".to_owned(),
+            aud: "app".to_owned(),
+            iat: now,
+            exp: expires_at,
+            jti: revocation.register_access_token(
+                "app",
+                "u1",
+                "alice",
+                "fingerprint",
+                Vec::new(),
+                now,
+                expires_at,
+            ),
+            ..Claims::default()
+        };
+
+        let first = issue();
+        let second = issue();
+        let mut mismatched = first.clone();
+        mismatched.sub = "u2".to_owned();
+        revocation.revoke_access_token(&mismatched);
+        assert!(revocation.is_access_token_valid(&first));
+
+        revocation.revoke_access_token(&first);
+        revocation.revoke_access_token(&first);
+        assert!(!revocation.is_access_token_valid(&first));
+        assert!(
+            revocation
+                .access_token_record(first.jti.as_deref().unwrap())
+                .is_none()
+        );
+        assert!(revocation.is_access_token_valid(&second));
     }
 
     #[test]

@@ -60,6 +60,36 @@ fn service_cli_documents_registration_json() -> anyhow::Result<()> {
 }
 
 #[test]
+fn service_cli_loaded_registration_rejects_custom_descriptors_and_unsupported_hosts()
+-> anyhow::Result<()> {
+    let executable = env!("CARGO_BIN_EXE_fgate");
+    let dir = tempfile::tempdir()?;
+    let registration = dir.path().join("no-reads");
+    let result = Command::new(executable)
+        .args([
+            "service",
+            "check-registration",
+            "--loaded",
+            "--registration",
+        ])
+        .arg(&registration)
+        .output()?;
+    assert_eq!(result.status.code(), Some(2), "{result:?}");
+    assert!(result.stdout.is_empty());
+    assert!(!registration.exists());
+
+    if fg_service::unit::Platform::detect() != fg_service::unit::Platform::Linux {
+        let result = Command::new(executable)
+            .args(["service", "check-registration", "--loaded", "--json"])
+            .output()?;
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8(result.stderr)?.contains("--loaded requires Linux systemd"));
+    }
+    Ok(())
+}
+
+#[test]
 fn service_cli_json_status_is_available_on_supported_service_managers() -> anyhow::Result<()> {
     let executable = env!("CARGO_BIN_EXE_fgate");
     let help = Command::new(executable)

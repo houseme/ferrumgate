@@ -48,6 +48,37 @@ struct Certificate {
     needs_renewal: bool,
     acme_renewal: Option<AcmeRenewal>,
     acme: Option<AcmeIdentifiers>,
+    local_deployment: Option<LocalDeployment>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+enum LocalDeployment {
+    Unavailable,
+    ConfigurationChanged,
+    Pending,
+    Checked {
+        targets: usize,
+        verified: usize,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+impl LocalDeployment {
+    fn label(&self) -> Option<String> {
+        Some(match self {
+            Self::Unavailable => "本机部署不可用".into(),
+            Self::ConfigurationChanged => "本机部署配置待生效".into(),
+            Self::Pending => "本机部署待核对".into(),
+            Self::Checked { targets, verified }
+                if (1..=16).contains(targets) && verified <= targets =>
+            {
+                format!("本机部署最近核对通过 {verified}/{targets} 项")
+            }
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -761,6 +792,7 @@ fn certificate_table(
                     <div class="help">{issuer}</div>
                 }
             });
+            let deployment = cert.local_deployment.as_ref().and_then(LocalDeployment::label);
             let enabled = cert.enable;
             let rotate = selection
                 .zip(rotation::eligible(certificates, index))
@@ -800,6 +832,7 @@ fn certificate_table(
                         {if enabled { "已启用" } else { "已停用" }}
                     </span>
                         {automation}
+                        {deployment.map(|label| view! { <div class="help">{label}</div> })}
                     </td>
                     {selection.map(|_| view! { <td>{rotate}</td> })}
                 </tr>
@@ -902,6 +935,28 @@ fn status(message: &'static str) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_deployment_label_distinguishes_checks_from_configuration_changes() {
+        let label = |json| {
+            serde_json::from_str::<LocalDeployment>(json)
+                .expect("deployment view")
+                .label()
+        };
+        assert_eq!(
+            label(r#"{"state":"checked","targets":2,"verified":1,"checkedAtUnix":42}"#).as_deref(),
+            Some("本机部署最近核对通过 1/2 项")
+        );
+        assert_eq!(
+            label(r#"{"state":"configurationChanged","targets":2}"#).as_deref(),
+            Some("本机部署配置待生效")
+        );
+        assert_eq!(
+            label(r#"{"state":"checked","targets":1,"verified":2}"#),
+            None
+        );
+        assert_eq!(label(r#"{"state":"future"}"#), None);
+    }
 
     #[test]
     fn issued_identifier_details_page_only_the_validated_tail_of_the_san_report() {

@@ -216,6 +216,7 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
             | (&Method::POST, "/api/cloudflared/restart")
             | (&Method::POST, "/api/easytier/instance/restart")
             | (&Method::POST, "/api/netbird/instance/restart")
+            | (&Method::POST, "/api/tailscale/instance/restart")
             | (&Method::POST, "/api/system/public-ip" | "/api/fileusers")
     ) {
         return Access::SessionOnly;

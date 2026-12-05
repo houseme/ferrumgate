@@ -67,6 +67,16 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         ("/api/ssl/certs/{key}/rotation", "get", "ssl:read"),
         ("/api/ssl/certs/{key}/rotation", "put", "ssl:write"),
         ("/api/ssl/certs-delete", "post", "ssl:write"),
+        (
+            "/api/webservice/listeners/{listener}/sites/{site}/upstream-read-idle",
+            "get",
+            "webservice:read",
+        ),
+        (
+            "/api/webservice/listeners/{listener}/sites/{site}/upstream-read-idle",
+            "put",
+            "webservice:write",
+        ),
         ("/api/status", "get", "status:read"),
         ("/api/system/info", "get", "status:read"),
         ("/api/logs", "get", "logs:read"),
@@ -165,6 +175,12 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         spec["paths"]["/api/webservice/listeners/{listener}/sites/{site}/upstream-ca"]["put"]["x-upload-max-bytes"],
         1024
     );
+    let read_idle = &spec["paths"]["/api/webservice/listeners/{listener}/sites/{site}/upstream-read-idle"]
+        ["put"];
+    assert_eq!(read_idle["x-upload-max-bytes"], 1024);
+    let policy = &read_idle["requestBody"]["content"]["application/json"]["schema"]["properties"];
+    assert_eq!(policy["seconds"]["maximum"], 3600);
+    assert!(read_idle["responses"]["409"].is_object());
     assert_eq!(
         spec["paths"]["/api/ssl/certs/{key}/rotation"]["put"]["x-upload-max-bytes"],
         4 * 1024 * 1024
@@ -939,12 +955,7 @@ fn api_docs_exports_selected_mesh_inventories() -> Result<()> {
                 .filter(|route| route.starts_with(&prefix))
                 .collect();
             if selected.contains(&provider) {
-                assert_eq!(
-                    routes.len(),
-                    expected_routes.len()
-                        + 1
-                        + usize::from(matches!(provider, "netbird" | "easytier"))
-                );
+                assert_eq!(routes.len(), expected_routes.len() + 2);
                 for route in &expected_routes {
                     assert!(markdown.contains(route.as_str()));
                     assert_eq!(
@@ -960,14 +971,12 @@ fn api_docs_exports_selected_mesh_inventories() -> Result<()> {
                     format!("{provider}:write")
                 );
                 assert_eq!(paths[&route]["put"]["x-token-allowed"], true);
-                if matches!(provider, "netbird" | "easytier") {
-                    let restart = &paths[&format!("{prefix}instance/restart")]["post"];
-                    assert_eq!(restart["x-required-scope"], "!denied");
-                    assert_eq!(restart["x-token-allowed"], false);
-                    assert_eq!(restart["x-upload-max-bytes"], 1024);
-                    for status in ["409", "503"] {
-                        assert!(restart["responses"][status].is_object(), "{status}");
-                    }
+                let restart = &paths[&format!("{prefix}instance/restart")]["post"];
+                assert_eq!(restart["x-required-scope"], "!denied");
+                assert_eq!(restart["x-token-allowed"], false);
+                assert_eq!(restart["x-upload-max-bytes"], 1024);
+                for status in ["409", "503"] {
+                    assert!(restart["responses"][status].is_object(), "{status}");
                 }
             } else {
                 assert!(routes.is_empty(), "unexpected routes for {provider}");
@@ -1205,6 +1214,18 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             ("notify", "/api/notify/pending", "delete", "notify:write"),
             (
                 "notify",
+                "/api/notify/pending/channels/{key}",
+                "get",
+                "notify:read",
+            ),
+            (
+                "notify",
+                "/api/notify/pending/channels/{key}/discard",
+                "post",
+                "notify:write",
+            ),
+            (
+                "notify",
                 "/api/notify/rules/{key}/preview",
                 "post",
                 "notify:write",
@@ -1231,6 +1252,13 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
         let upload_recheck = &spec["paths"]["/api/system/restore/preflight/recheck"]["post"];
         let recheck = &spec["paths"]["/api/backup/local/{name}/preflight/recheck"]["post"];
         let candidate_path = "/api/system/restore/candidate";
+        if modules.contains(&"notify") {
+            let operation = &spec["paths"]["/api/notify/pending/channels/{key}/discard"]["post"];
+            assert_eq!(operation["x-upload-max-bytes"], 1024);
+            for status in ["409", "412", "503"] {
+                assert!(operation["responses"][status].is_object(), "{status}");
+            }
+        }
         let local_candidate_path = "/api/system/restore/candidate/local/{name}";
         let candidate_recheck_path = "/api/system/restore/candidate/recheck";
         let apply_retention_path = "/api/system/restore/candidate/apply-backup-retention";
@@ -1243,6 +1271,20 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             "/api/system/restore/candidate/preview-backup-retention",
             "/api/system/restore/candidate/preview-backup-schedule",
         ];
+        for path in [
+            "/api/system/restore/candidate/preview-backup-local-policy",
+            "/api/system/restore/candidate/apply-backup-local-policy",
+        ] {
+            let operation = &spec["paths"][path]["post"];
+            let present = cfg!(unix) && modules.contains(&"backup");
+            assert_eq!(markdown.contains(path), present, "{path}");
+            if present {
+                assert_eq!(operation["x-token-allowed"], false, "{path}");
+                assert_eq!(operation["x-required-scope"], "!denied", "{path}");
+            } else {
+                assert!(operation.is_null(), "unexpected {path}");
+            }
+        }
         let candidate = &spec["paths"][candidate_path];
         let local_candidate = &spec["paths"][local_candidate_path]["post"];
         let candidate_recheck = &spec["paths"][candidate_recheck_path]["post"];

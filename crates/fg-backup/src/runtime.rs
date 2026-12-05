@@ -44,7 +44,10 @@ use crate::{
 #[cfg(unix)]
 use crate::{
     candidate::{CandidateSlot, RestoreCandidate},
-    model::{LocalBackupPolicy, LocalBackupPolicyPreview},
+    model::{
+        LocalAutomaticBackupPolicy, LocalAutomaticBackupPolicyPreview, LocalBackupPolicy,
+        LocalBackupPolicyPreview,
+    },
 };
 
 /// Injectable UTC clock for deterministic tests.
@@ -193,6 +196,7 @@ pub enum LocalBackupFields {
     Retention,
     Schedule,
     ScheduleAndRetention,
+    AutomaticPolicy,
 }
 
 impl Drop for RunningGuard {
@@ -1251,7 +1255,52 @@ impl BackupManager {
             true,
         )
         .await
+        .map(|(_, preview)| LocalBackupPolicyPreview {
+            current: preview.current.policy,
+            archived: preview.archived.policy,
+        })
+    }
+
+    /// Previews enablement, schedule and retention for a local automatic backup.
+    #[cfg(unix)]
+    pub async fn preview_candidate_automatic_policy(
+        self: &Arc<Self>,
+        candidate_id: String,
+        password: Option<String>,
+        archive_sha256: &str,
+        configuration_revision: &str,
+    ) -> Result<LocalAutomaticBackupPolicyPreview, ManagerError> {
+        self.restore_candidate_local_policy(
+            candidate_id,
+            password,
+            archive_sha256,
+            configuration_revision,
+            LocalBackupFields::AutomaticPolicy,
+            true,
+        )
+        .await
         .map(|(_, preview)| preview)
+    }
+
+    /// Saves the candidate's local automatic backup policy for the next startup.
+    #[cfg(unix)]
+    pub async fn restore_candidate_automatic_policy(
+        self: &Arc<Self>,
+        candidate_id: String,
+        password: Option<String>,
+        archive_sha256: &str,
+        configuration_revision: &str,
+    ) -> Result<bool, ManagerError> {
+        self.restore_candidate_local_policy(
+            candidate_id,
+            password,
+            archive_sha256,
+            configuration_revision,
+            LocalBackupFields::AutomaticPolicy,
+            false,
+        )
+        .await
+        .map(|(changed, _)| changed)
     }
 
     #[cfg(unix)]
@@ -1263,7 +1312,7 @@ impl BackupManager {
         configuration_revision: &str,
         fields: LocalBackupFields,
         preview_only: bool,
-    ) -> Result<(bool, LocalBackupPolicyPreview), ManagerError> {
+    ) -> Result<(bool, LocalAutomaticBackupPolicyPreview), ManagerError> {
         if let Some(password) = &password {
             check_preflight_password(password)?;
         }
@@ -1291,6 +1340,7 @@ impl BackupManager {
             let (_permit, _lock) = (permit, lock);
             let restore_schedule = !matches!(fields, LocalBackupFields::Retention);
             let restore_retention = !matches!(fields, LocalBackupFields::Schedule);
+            let restore_enable = matches!(fields, LocalBackupFields::AutomaticPolicy);
             let digest = crate::download::preflight_archive_digest(&bytes, &cancel)?;
             let zip = restore::preflight_zip(bytes, password.as_deref())?;
             let store = &manager.store;
@@ -1337,6 +1387,11 @@ impl BackupManager {
                                     "combined backup restore requires explicit archived keepCount and keepDays".into(),
                                 ));
                             }
+                            if restore_enable && !settings["enable"].is_boolean() {
+                                return Err(ManagerError::BadRequest(
+                                    "automatic backup restore requires explicit archived enablement".into(),
+                                ));
+                            }
                         }
                         archived = Some(local_restore_settings(&entry.data)?);
                     }
@@ -1351,8 +1406,8 @@ impl BackupManager {
                 ManagerError::BadRequest("restore archive does not contain backup settings".into())
             })?;
             let current = local_restore_settings(&raw)?;
-            let preview = LocalBackupPolicyPreview { current, archived };
-            let LocalBackupPolicyPreview { current, archived } = &preview;
+            let preview = LocalAutomaticBackupPolicyPreview { current, archived };
+            let LocalAutomaticBackupPolicyPreview { current, archived } = &preview;
             if preview_only {
                 downloads.ensure_live_config_dir(store.dir())?;
                 check_local_policy_snapshot(store, &raw)?;
@@ -1362,9 +1417,11 @@ impl BackupManager {
                 return Ok((false, preview));
             }
             let retention_changed = restore_retention
-                && (current.keep_count, current.keep_days) != (archived.keep_count, archived.keep_days);
-            let schedule_changed = restore_schedule && current.schedule != archived.schedule;
-            let changed = retention_changed || schedule_changed;
+                && (current.policy.keep_count, current.policy.keep_days)
+                    != (archived.policy.keep_count, archived.policy.keep_days);
+            let schedule_changed = restore_schedule && current.policy.schedule != archived.policy.schedule;
+            let enable_changed = restore_enable && current.enable != archived.enable;
+            let changed = retention_changed || schedule_changed || enable_changed;
             let mut document: serde_json::Value = serde_json::from_slice(&raw)
                 .map_err(|_| ManagerError::BadRequest("invalid backup settings".into()))?;
             if changed {
@@ -1374,11 +1431,14 @@ impl BackupManager {
                     .entry("settings")
                     .or_insert_with(|| serde_json::json!({}));
                 if retention_changed {
-                    settings["keepCount"] = archived.keep_count.into();
-                    settings["keepDays"] = archived.keep_days.into();
+                    settings["keepCount"] = archived.policy.keep_count.into();
+                    settings["keepDays"] = archived.policy.keep_days.into();
                 }
                 if schedule_changed {
-                    settings["schedule"] = archived.schedule.clone().into();
+                    settings["schedule"] = archived.policy.schedule.clone().into();
+                }
+                if enable_changed {
+                    settings["enable"] = archived.enable.into();
                 }
             }
             downloads.ensure_live_config_dir(store.dir())?;
@@ -1894,7 +1954,7 @@ fn candidate_unavailable() -> ManagerError {
 }
 
 #[cfg(unix)]
-fn local_restore_settings(bytes: &[u8]) -> Result<LocalBackupPolicy, ManagerError> {
+fn local_restore_settings(bytes: &[u8]) -> Result<LocalAutomaticBackupPolicy, ManagerError> {
     let mut config: FileConfig = serde_json::from_slice(bytes)
         .map_err(|_| ManagerError::BadRequest("invalid backup settings".into()))?;
     validate::normalize_settings(&mut config.settings);
@@ -1905,10 +1965,13 @@ fn local_restore_settings(bytes: &[u8]) -> Result<LocalBackupPolicy, ManagerErro
             "restore requires valid local backup settings".into(),
         ));
     }
-    Ok(LocalBackupPolicy {
-        schedule: config.settings.schedule,
-        keep_count: config.settings.keep_count,
-        keep_days: config.settings.keep_days,
+    Ok(LocalAutomaticBackupPolicy {
+        enable: config.settings.enable,
+        policy: LocalBackupPolicy {
+            schedule: config.settings.schedule,
+            keep_count: config.settings.keep_count,
+            keep_days: config.settings.keep_days,
+        },
     })
 }
 

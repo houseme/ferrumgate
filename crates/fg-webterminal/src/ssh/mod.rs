@@ -24,7 +24,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use russh::keys::PublicKeyOrCertificate;
+use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, Disconnect};
 use russh_sftp::{
     client::{Config as SftpConfig, RawSftpSession, error::Error as SftpError},
@@ -319,20 +319,26 @@ const MAX_DIRECTORY_READS: usize = 16;
 const MAX_DIRECTORY_ENTRIES: usize = 128;
 const MAX_DIRECTORY_NAME_BYTES: usize = 255;
 
+pub(crate) enum SftpAuth {
+    Password(String),
+    PublicKey(PrivateKeyWithHashAlg),
+}
+
 /// Performs one configured operation over an authenticated SFTP v3 session.
 pub(crate) async fn configured_sftp(
     address: SocketAddr,
     host_key: &HostKey,
     username: &str,
-    password: &str,
+    auth: SftpAuth,
     directory: Option<&str>,
     operation: SftpOperation<'_>,
 ) -> Result<SftpOutcome, SftpCheckError> {
     let (mut handle, _shutdown) = connect_pinned(address, host_key).await?;
-    let auth = handle
-        .authenticate_password(username, password)
-        .await
-        .map_err(|_| SftpCheckError::AuthenticationFailed)?;
+    let auth = match auth {
+        SftpAuth::Password(password) => handle.authenticate_password(username, password).await,
+        SftpAuth::PublicKey(key) => handle.authenticate_publickey(username, key).await,
+    }
+    .map_err(|_| SftpCheckError::AuthenticationFailed)?;
     if !matches!(auth, russh::client::AuthResult::Success) {
         return Err(SftpCheckError::AuthenticationFailed);
     }

@@ -9,7 +9,7 @@
 //! - `/__gately_oidc/jwks` — Public RSA JWK Set (CORS enabled)
 //! - `/__gately_oidc/authorize` — Authorization Code + PKCE S256 endpoint
 //! - `/__gately_oidc/token` — Token & Refresh endpoint (CORS enabled, 64 KiB cap)
-//! - `/__gately_oidc/revoke` — Confidential client refresh-token revocation over HTTPS
+//! - `/__gately_oidc/revoke` — Confidential client refresh- and access-token revocation over HTTPS
 //! - `/__gately_oidc/userinfo` — Bearer RS256 UserInfo endpoint (CORS enabled)
 //! - `/__gately_oidc/logout` — RP-Initiated Logout endpoint
 //! - `/__gately_oidc/login` — Virtual-site login page for shared users (+ TOTP & SSO)
@@ -472,9 +472,13 @@ impl OidcProvider {
             TOKEN_PATH => {
                 token::handle_token(req, &guard, key_pair, &issuer.canonical, &self.revocation)
             }
-            REVOKE_PATH if issuer.is_https() => {
-                token::handle_revoke(req, &guard.settings.clients, &self.revocation)
-            }
+            REVOKE_PATH if issuer.is_https() => token::handle_revoke(
+                req,
+                &guard.settings.clients,
+                key_pair,
+                &issuer.canonical,
+                &self.revocation,
+            ),
             USERINFO_PATH => userinfo::handle_userinfo(
                 req,
                 &guard,

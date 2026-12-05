@@ -1,9 +1,9 @@
-use std::sync::Arc;
+use std::{num::NonZeroU32, sync::Arc, time::SystemTime};
 
 use anyhow::Result;
 use fg_config::ConfigStore;
 use fg_core::settings::Settings;
-use fg_proc::{ManagedProcess, PinnedExecutable, ProcessStatus};
+use fg_proc::{ManagedProcess, ObservedRestartError, PinnedExecutable, ProcessStatus};
 use tokio::sync::watch;
 
 use crate::FileConfig;
@@ -139,6 +139,35 @@ impl ManagedInstance {
         self.process.status()
     }
 
+    /// Returns process metadata and its matching start time from one supervisor snapshot.
+    pub fn observed_status(&self) -> (ProcessStatus, Option<SystemTime>) {
+        self.process.observed_status()
+    }
+
+    /// Restarts the observed daemon from its verified program and loaded settings.
+    ///
+    /// # Errors
+    /// Returns an error for a stale observation, an unpinned program, blocked outbound,
+    /// a paused or draining supervisor, or a failed restart.
+    pub async fn restart_observed(
+        &self,
+        pid: NonZeroU32,
+        since: SystemTime,
+        mut outbound: watch::Receiver<Arc<Settings>>,
+    ) -> Result<(), ObservedRestartError> {
+        if self.program_snapshot.is_none() {
+            return Err(ObservedRestartError::Stale);
+        }
+        let mut paused = self.paused.subscribe();
+        // The effective supervisor policy may still be catching up to these channels.
+        tokio::select! {
+            biased;
+            _ = outbound.wait_for(|settings| settings.restrict_outbound) => Err(ObservedRestartError::Unavailable),
+            _ = paused.wait_for(|paused| *paused) => Err(ObservedRestartError::Unavailable),
+            result = self.process.restart_observed(pid, since) => result,
+        }
+    }
+
     /// Whether this process retains a verified copy for the startup program pin.
     pub fn program_pin_configured(&self) -> bool {
         self.program_snapshot.is_some()
@@ -216,8 +245,8 @@ mod tests {
     use super::*;
     use crate::{CONFIG_NAME, TailscaleInventory, args::STATE_FILE};
 
-    #[test]
-    fn managed_program_pin_rejects_mismatch_before_creating_state() -> Result<()> {
+    #[tokio::test]
+    async fn managed_program_pin_rejects_mismatch_before_creating_state() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = ConfigStore::open(directory.path())?;
         let program = store.dir().join("tailscaled");
@@ -238,6 +267,13 @@ mod tests {
         config.settings.program_sha256 = None;
         let unpinned = ManagedInstance::prepare(&store, config)?;
         assert!(!unpinned.program_pin_configured());
+        let (_outbound, subscription) = watch::channel(Arc::new(Settings::default()));
+        assert_eq!(
+            unpinned
+                .restart_observed(NonZeroU32::MIN, SystemTime::UNIX_EPOCH, subscription)
+                .await,
+            Err(ObservedRestartError::Stale)
+        );
         Ok(())
     }
 

@@ -34,6 +34,7 @@ mod listener_port;
 mod panel_admin;
 mod shared_auth;
 mod upstream_ca;
+mod upstream_read_idle;
 
 const PREVIEW_DOMAIN: &[u8] = b"ferrumgate:web-listeners-enable:v1\0";
 const CONFIG: &str = "webservice";
@@ -137,6 +138,7 @@ pub(super) fn mount(
     let router = shared_auth::mount(router, state.clone());
     let router = listener_port::mount(router, state.clone());
     let router = upstream_ca::mount(router, state.clone());
+    let router = upstream_read_idle::mount(router, state.clone());
     router
         .upload_route(
             Method::POST,

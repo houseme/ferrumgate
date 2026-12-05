@@ -240,12 +240,14 @@ pub(crate) async fn serve_udp(
     index: usize,
 ) {
     let allowed = move |generation: &Generation, ip| {
-        permits(
-            generation,
-            generation.tcp_targets.len() + index,
-            ip,
-            bans.as_deref(),
-        )
+        // A removed worker can observe the new generation before it receives its stop signal.
+        generation.udp_targets.get(index).is_some()
+            && permits(
+                generation,
+                generation.tcp_targets.len() + index,
+                ip,
+                bans.as_deref(),
+            )
     };
     rule.serve(
         socket,

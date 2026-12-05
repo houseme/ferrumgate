@@ -66,6 +66,8 @@
 | PUT | `/api/webservice/listeners/{key}/secondary-port` | Stage a guarded restart on a new port for a saved secondary loopback Web listener | !denied |
 | GET | `/api/webservice/listeners/{listener}/sites/{site}/upstream-ca` | Read the saved CA filename and revision of an enabled HTTPS proxy site | webservice:read |
 | PUT | `/api/webservice/listeners/{listener}/sites/{site}/upstream-ca` | Conditionally save only the CA filename of an enabled HTTPS proxy site | webservice:write |
+| GET | `/api/webservice/listeners/{listener}/sites/{site}/upstream-read-idle` | Read the saved upstream response body idle timeout and site revision | webservice:read |
+| PUT | `/api/webservice/listeners/{listener}/sites/{site}/upstream-read-idle` | Conditionally save the upstream response body idle timeout of a proxy site | webservice:write |
 | POST | `/api/webservice/loginpage/preview` | Preview site login appearance without saving | webservice:write |
 | GET | `/api/webservice/listeners` | List configured Web listeners | webservice:read |
 | POST | `/api/webservice/listeners` | Create a Web listener | webservice:write |

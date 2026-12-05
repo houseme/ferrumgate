@@ -49,6 +49,8 @@
 //! | GET | `/api/notify/pending` | — | `{"channels":[{key,count,waitSeconds,nextAttempt,messages}],"total":N}` (read identities may view) |
 //! | GET | `/api/notify/pending?summary=true` | — | `{"channels":[{key,name,count,nextAttempt,retryDelaySeconds?}],"total":N,"unconfiguredCount":M}` with the configured total and a count for unconfigured channels |
 //! | DELETE | `/api/notify/pending` | — | `{"ok":true,"cleared":N}` |
+//! | GET | `/api/notify/pending/channels/{key}` (managed API) | — | metadata-only count and opaque revision for the channel |
+//! | POST | `/api/notify/pending/channels/{key}/discard` (managed API) | `{"revision":string}` | conditionally discard the observed backlog and checkpoint the change |
 //! | GET | `/api/notify/settings` | — | normalized `Settings` (custom proxy masked) |
 //! | PUT | `/api/notify/settings` | `Settings` (masked custom proxy keeps the stored URL) | normalized `Settings` (custom proxy masked) |
 //!
@@ -77,7 +79,7 @@ use axum::{
     routing::{get, post, put},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use fg_admin::{ApiError, ApiJson, ApiRouter};
+use fg_admin::{ApiError, ApiJson, ApiRouter, RouteModels};
 use hmac::{KeyInit, Mac, SimpleHmac};
 use serde::Deserialize;
 use serde_json::json;
@@ -85,6 +87,7 @@ use tokio::sync::{RwLock, Semaphore};
 
 use crate::{
     Dispatcher,
+    deliver::{ChannelBacklog, SaveError},
     model::{
         Channel, ChannelConfig, ChannelKind, FileConfig, Rule, Settings, SettingsProxy, limits,
     },
@@ -296,6 +299,7 @@ pub(crate) fn mount_admin(
     let (timeout_get, timeout_put) = (state.clone(), state.clone());
     let (history, pending) = (state.clone(), state.clone());
     let clear = state.clone();
+    let (pending_review, pending_discard) = (state.clone(), state.clone());
     let (settings_get, settings_put) = (state.clone(), state.clone());
     router
         .route(
@@ -570,6 +574,28 @@ pub(crate) fn mount_admin(
             "/api/notify/pending",
             "Clear pending notification deliveries",
             move || pending_clear_view(clear),
+        )
+        .route(
+            Method::GET,
+            "/api/notify/pending/channels/{key}",
+            "Inspect a channel backlog without message content",
+            move |path: Result<Path<String>, PathRejection>| {
+                pending_channel_review(pending_review, path, endpoint_revision_key)
+            },
+        )
+        .modeled_upload_route(
+            Method::POST,
+            "/api/notify/pending/channels/{key}/discard",
+            "Conditionally discard an observed notification channel backlog",
+            1024,
+            RouteModels::default()
+                .error_response(StatusCode::CONFLICT, "A notification backfill attempt is in flight")
+                .error_response(StatusCode::PRECONDITION_FAILED, "Observed notification backlog changed")
+                .error_response(StatusCode::SERVICE_UNAVAILABLE, "Notification queue is busy or its checkpoint could not be saved"),
+            move |path: Result<Path<String>, PathRejection>,
+                  ApiJson(input): ApiJson<PendingDiscard>| {
+                discard_pending_channel(pending_discard, path, endpoint_revision_key, input)
+            },
         )
         .route(
             Method::GET,
@@ -1989,6 +2015,180 @@ async fn pending_clear_view(state: Arc<RoutesState>) -> Response {
     Json(json!({ "ok": true, "cleared": cleared })).into_response()
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingDiscard {
+    revision: String,
+}
+
+fn pending_channel_mac(
+    key: &[u8; 32],
+    channel: &Channel,
+    backlog: &ChannelBacklog,
+) -> Result<SimpleHmac<sha2::Sha256>, ApiError> {
+    let mut mac = SimpleHmac::<sha2::Sha256>::new_from_slice(key).expect("HMAC accepts any key");
+    mac.update(b"ferrumgate/notify/pending-channel/v1\0");
+    let bytes = serde_json::to_vec(&(channel, backlog)).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "notification queue inspection failed",
+        )
+    })?;
+    mac.update(&bytes);
+    Ok(mac)
+}
+
+fn configured_pending_channel<'a>(
+    config: &'a FileConfig,
+    key: &str,
+) -> Result<&'a Channel, ApiError> {
+    config
+        .channels
+        .iter()
+        .find(|channel| channel.key == key)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "notification channel not found"))
+}
+
+async fn pending_channel_review(
+    state: Arc<RoutesState>,
+    path: Result<Path<String>, PathRejection>,
+    revision_key: [u8; 32],
+) -> Result<impl IntoResponse, ApiError> {
+    let key =
+        item_key(path).map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"))?;
+    let config = state.config.read().await;
+    let channel = configured_pending_channel(&config, &key)?;
+    let dispatch = state.dispatcher.lock();
+    let view = match dispatch
+        .pending
+        .channels
+        .get(&key)
+        .filter(|backlog| !backlog.messages.is_empty())
+    {
+        Some(backlog) => {
+            let revision = URL_SAFE_NO_PAD.encode(
+                pending_channel_mac(&revision_key, channel, backlog)?
+                    .finalize()
+                    .into_bytes(),
+            );
+            json!({"count": backlog.messages.len(), "revision": revision})
+        }
+        None => json!({"count": 0, "revision": null}),
+    };
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(view)))
+}
+
+async fn discard_pending_channel(
+    state: Arc<RoutesState>,
+    path: Result<Path<String>, PathRejection>,
+    revision_key: [u8; 32],
+    input: PendingDiscard,
+) -> Result<impl IntoResponse, ApiError> {
+    let key =
+        item_key(path).map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"))?;
+    let revision = URL_SAFE_NO_PAD
+        .decode(input.revision)
+        .ok()
+        .filter(|tag| tag.len() == 32)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid pending notification revision",
+            )
+        })?;
+    let busy = || {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "notification queue is busy",
+        )
+    };
+    let permit = state
+        .writer
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| busy())?;
+    let count = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let dispatcher = &state.dispatcher;
+        let _attempt = dispatcher.backfill_attempt.try_lock().map_err(|_| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "a notification backfill attempt is in flight",
+            )
+        })?;
+        let config = state.config.blocking_read();
+        let channel = configured_pending_channel(&config, &key)?;
+        let mut dispatch = dispatcher.lock();
+        if dispatch.pending_dirty {
+            return Err(busy());
+        }
+        let stale = || {
+            ApiError::new(
+                StatusCode::PRECONDITION_FAILED,
+                "notification backlog changed since inspection",
+            )
+        };
+        let backlog = dispatch
+            .pending
+            .channels
+            .get_mut(&key)
+            .filter(|backlog| !backlog.messages.is_empty())
+            .ok_or_else(stale)?;
+        pending_channel_mac(&revision_key, channel, backlog)?
+            .verify_slice(&revision)
+            .map_err(|_| stale())?;
+        let replacement = ChannelBacklog {
+            provider_not_before: backlog.provider_not_before,
+            ..Default::default()
+        };
+        let discarded = std::mem::replace(backlog, replacement);
+        if discarded.provider_not_before.is_none() {
+            dispatch.pending.channels.remove(&key);
+        }
+        let count = discarded.messages.len();
+        let saved = dispatch.pending.save(&dispatcher.pending_path);
+        if let Err(error) = &saved {
+            tracing::warn!(%error, "persisting notification backlog discard failed");
+            if !matches!(error, SaveError::DirectorySync(_)) {
+                dispatch.pending.channels.insert(key, discarded);
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "notification backlog discard could not be saved",
+                ));
+            }
+            dispatch.pending_dirty = true;
+            dispatcher.kick.notify_one();
+        }
+        for message in discarded.messages {
+            dispatcher.record(
+                &mut dispatch,
+                &key,
+                &message.event,
+                crate::Outcome::Dropped(0),
+                0,
+                Some("手动放弃渠道待补推".to_owned()),
+            );
+        }
+        saved.map(|()| count).map_err(|_| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "notification backlog discard could not be synced",
+            )
+        })
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "notification backlog discard failed",
+        )
+    })??;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"ok": true, "cleared": count})),
+    ))
+}
+
 async fn settings_view(state: Arc<RoutesState>) -> Response {
     Json(mask_settings(state.config.read().await.settings.clone())).into_response()
 }
@@ -2124,6 +2324,150 @@ mod tests {
     use tokio::sync::RwLock;
 
     use super::*;
+
+    #[tokio::test]
+    async fn managed_pending_discard_rechecks_and_checkpoints_one_channel() -> anyhow::Result<()> {
+        use fg_admin::Principal;
+        use std::time::{Duration, SystemTime};
+
+        const REVIEW: &str = "/api/notify/pending/channels/ops";
+        const DISCARD: &str = "/api/notify/pending/channels/ops/discard";
+        let directory = tempfile::tempdir()?;
+        let store = fg_config::ConfigStore::open(directory.path())?;
+        store.save("notify", &json!({"channels": [
+            {"key":"ops","name":"Operations","kind":"webhook","config":{"url":"http://127.0.0.1:1/ops"}},
+            {"key":"audit","name":"Audit","kind":"webhook","config":{"url":"http://127.0.0.1:1/audit"}},
+        ]}))?;
+        let path = directory.path().join("notify/pending.json");
+        let mut queue = crate::PendingQueue::default();
+        let message = crate::PendingMessage {
+            title: "private-title".into(),
+            body: "private-body".into(),
+            event: "upstream.down".into(),
+            enqueued_at: SystemTime::now(),
+        };
+        queue.push("ops", message.clone());
+        queue.push("ops", message.clone());
+        queue.push("audit", message);
+        let deadline = SystemTime::now() + Duration::from_secs(120);
+        queue.channels.get_mut("ops").unwrap().provider_not_before = Some(deadline);
+        queue.save(&path)?;
+        let module = crate::Module::configured(store, Default::default(), Default::default())?
+            .expect("notification fixture configured");
+        let router = module
+            .mount_admin(ApiRouter::new(|headers| {
+                let scope = match headers.get("x-notify-test-id")?.to_str().ok()? {
+                    "reader" => "notify:read",
+                    "writer" => "notify:write",
+                    _ => return None,
+                };
+                Some(Principal::Token {
+                    scopes: vec![scope.into()],
+                })
+            }))
+            .finish()
+            .router;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let inspect = || send_request(addr, "GET", REVIEW, "reader", None);
+        let discard = |identity, revision: serde_json::Value| {
+            send_request(
+                addr,
+                "POST",
+                DISCARD,
+                identity,
+                Some(json!({"revision": revision})),
+            )
+        };
+
+        let (status, first) = inspect().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["count"], 2);
+        assert_eq!(first.as_object().unwrap().len(), 2);
+        assert_eq!(first["revision"].as_str().unwrap().len(), 43);
+        assert_eq!(
+            discard("reader", first["revision"].clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            discard("writer", json!("invalid")).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let (_, audit) = send_request(
+            addr,
+            "GET",
+            "/api/notify/pending/channels/audit",
+            "reader",
+            None,
+        )
+        .await;
+        assert_eq!(
+            discard("writer", audit["revision"].clone()).await.0,
+            StatusCode::PRECONDITION_FAILED
+        );
+
+        {
+            let mut dispatch = module.dispatcher.lock();
+            dispatch
+                .pending
+                .channels
+                .get_mut("ops")
+                .unwrap()
+                .messages
+                .front_mut()
+                .unwrap()
+                .body = "replacement-private-body".into();
+            dispatch.pending.save(&path)?;
+        }
+        assert_eq!(
+            discard("writer", first["revision"].clone()).await.0,
+            StatusCode::PRECONDITION_FAILED
+        );
+        let (_, second) = inspect().await;
+        assert_eq!(second["count"], 2);
+        let revision = second["revision"].clone();
+        assert_ne!(revision, first["revision"]);
+        {
+            let _attempt = module.dispatcher.backfill_attempt.lock().await;
+            assert_eq!(
+                discard("writer", revision.clone()).await.0,
+                StatusCode::CONFLICT
+            );
+        }
+
+        let saved = path.with_extension("fixture");
+        std::fs::rename(&path, &saved)?;
+        std::fs::create_dir(&path)?;
+        assert_eq!(
+            discard("writer", revision.clone()).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(inspect().await.1, second);
+        assert!(module.dispatcher.history_matching(10, |_| true).is_empty());
+        std::fs::remove_dir(&path)?;
+        std::fs::rename(&saved, &path)?;
+
+        assert_eq!(
+            discard("writer", revision.clone()).await,
+            (StatusCode::OK, json!({"ok":true,"cleared":2}))
+        );
+        assert_eq!(
+            discard("writer", revision).await.0,
+            StatusCode::PRECONDITION_FAILED
+        );
+        assert_eq!(inspect().await.1, json!({"count":0,"revision":null}));
+        let persisted = crate::PendingQueue::load(&path)?;
+        assert_eq!(persisted.total(), 1);
+        assert_eq!(persisted.backlog("audit"), 1);
+        assert_eq!(
+            persisted.channels["ops"].provider_not_before,
+            Some(deadline)
+        );
+        assert_eq!(module.dispatcher.history_matching(10, |_| true).len(), 2);
+        server.abort();
+        Ok(())
+    }
 
     #[tokio::test]
     async fn channel_activation_preserves_configuration_and_drops_only_affected_backlog()

@@ -8,14 +8,15 @@ use anyhow::{Result, anyhow, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use fg_config::ConfigStore;
 use fg_core::settings::Settings as GlobalSettings;
+use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, watch};
 
 use crate::{
     CONFIG_NAME,
-    model::{AuthKind, ConnKind, Connection, FileConfig, HostKey, Preset, Settings, limits},
-    ssh::{configured_sftp, verify_host_key},
+    model::{Auth, AuthKind, ConnKind, Connection, FileConfig, HostKey, Preset, Settings, limits},
+    ssh::{SftpAuth, configured_sftp, verify_host_key},
     validate::{
         is_secret_placeholder, normalize_settings, valid_fingerprint, valid_sftp_directory,
     },
@@ -25,6 +26,7 @@ const MAX_INVENTORY_CONFIG_BYTES: usize = 1024 * 1024;
 const MAX_INVENTORY_ENTRIES: usize = 500;
 const MAX_HOST_KEY_CHECKS: usize = 4;
 const HOST_KEY_CHECK_DEADLINE: Duration = Duration::from_secs(5);
+const MAX_INLINE_SFTP_KEY_BYTES: usize = 4 * 1024;
 
 /// Static Web Terminal configuration projections and pinned SSH probe targets.
 /// Credentials for explicit SFTP checks are loaded on demand.
@@ -238,7 +240,7 @@ impl WebTerminalInventory {
         }
     }
 
-    /// Authenticates a configured password target and initializes SFTP once.
+    /// Authenticates a configured password or inline Ed25519 target and initializes SFTP once.
     /// The check shares the handshake limit and cannot retain a remote session.
     pub async fn check_sftp(&self, key: &str) -> Result<(), SftpCheckError> {
         self.run_sftp(key, SftpOperation::Initialize)
@@ -297,18 +299,17 @@ impl WebTerminalInventory {
         let check = async move {
             // Keep the permit in the worker until any blocking config read
             // finishes, even if the request times out or is cancelled.
-            let (_permit, (username, password, directory)) =
-                tokio::task::spawn_blocking(move || {
-                    let config = sftp_config(&store, &digest, &key, requires_directory)?;
-                    Ok::<_, SftpCheckError>((permit, config))
-                })
-                .await
-                .map_err(|_| SftpCheckError::ConfigurationChanged)??;
+            let (_permit, (username, auth, directory)) = tokio::task::spawn_blocking(move || {
+                let config = sftp_config(&store, &digest, &key, requires_directory)?;
+                Ok::<_, SftpCheckError>((permit, config))
+            })
+            .await
+            .map_err(|_| SftpCheckError::ConfigurationChanged)??;
             configured_sftp(
                 target.address,
                 &target.host_key,
                 &username,
-                &password,
+                auth,
                 directory.as_deref(),
                 operation,
             )
@@ -349,7 +350,7 @@ fn sftp_config(
     digest: &[u8; 32],
     key: &str,
     directory_check: bool,
-) -> Result<(String, String, Option<String>), SftpCheckError> {
+) -> Result<(String, SftpAuth, Option<String>), SftpCheckError> {
     let bytes = store
         .load_raw(CONFIG_NAME)
         .map_err(|_| SftpCheckError::ConfigurationChanged)?
@@ -368,9 +369,19 @@ fn sftp_config(
         .into_iter()
         .find(|connection| connection.key == key)
         .ok_or(HostKeyCheckError::NotConfigured)?;
-    let username = password_sftp_username(&connection)
+    let username = sftp_username(&connection)
         .ok_or(HostKeyCheckError::NotConfigured)?
         .to_owned();
+    let auth = match connection.auth.kind {
+        AuthKind::Password if !is_secret_placeholder(connection.auth.password.trim()) => {
+            SftpAuth::Password(connection.auth.password)
+        }
+        AuthKind::Key => SftpAuth::PublicKey(PrivateKeyWithHashAlg::new(
+            Arc::new(inline_sftp_key(&connection.auth).ok_or(HostKeyCheckError::NotConfigured)?),
+            None,
+        )),
+        _ => return Err(HostKeyCheckError::NotConfigured.into()),
+    };
     let directory = if directory_check {
         Some(
             connection
@@ -381,21 +392,29 @@ fn sftp_config(
     } else {
         None
     };
-    Ok((username, connection.auth.password, directory))
+    Ok((username, auth, directory))
 }
 
-fn password_sftp_username(connection: &Connection) -> Option<&str> {
+fn sftp_username(connection: &Connection) -> Option<&str> {
     let username = connection.username.trim();
-    (connection.auth.kind == AuthKind::Password
-        && !username.is_empty()
+    (!username.is_empty()
         && username
             .chars()
             .take(limits::USERNAME_MAX_CHARS + 1)
             .count()
             <= limits::USERNAME_MAX_CHARS
-        && !username.chars().any(char::is_control)
-        && !is_secret_placeholder(connection.auth.password.trim()))
+        && !username.chars().any(char::is_control))
     .then_some(username)
+}
+
+fn inline_sftp_key(auth: &Auth) -> Option<PrivateKey> {
+    if auth.pasted.len() > MAX_INLINE_SFTP_KEY_BYTES || !auth.passphrase.is_empty() {
+        return None;
+    }
+    // This path only parses locally supplied PEM and never reads a key file
+    // or runs password-based decryption on the management request path.
+    let key = PrivateKey::from_openssh(auth.pasted.trim()).ok()?;
+    (!key.is_encrypted() && key.algorithm() == Algorithm::Ed25519).then_some(key)
 }
 
 impl ConnectionEntry {
@@ -413,11 +432,16 @@ impl ConnectionEntry {
             .flatten();
         let sftp_directory_configured = !two_fa_enabled
             && host_key_target.is_some()
-            && password_sftp_username(connection).is_some()
+            && sftp_username(connection).is_some()
             && connection
                 .sftp_directory
                 .as_deref()
-                .is_some_and(valid_sftp_directory);
+                .is_some_and(valid_sftp_directory)
+            && match connection.auth.kind {
+                AuthKind::Password => !is_secret_placeholder(connection.auth.password.trim()),
+                AuthKind::Key => inline_sftp_key(&connection.auth).is_some(),
+                AuthKind::Preset => false,
+            };
         Self {
             key,
             name: label(&connection.name, limits::NAME_MAX_CHARS),

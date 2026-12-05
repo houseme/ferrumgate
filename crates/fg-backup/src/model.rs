@@ -150,6 +150,23 @@ pub struct LocalBackupPolicyPreview {
     pub archived: LocalBackupPolicy,
 }
 
+/// Local automatic backup policy, including whether scheduling is enabled.
+#[cfg(unix)]
+#[derive(schemars::JsonSchema, Serialize)]
+pub struct LocalAutomaticBackupPolicy {
+    pub enable: bool,
+    #[serde(flatten)]
+    pub policy: LocalBackupPolicy,
+}
+
+/// Saved and archived automatic backup policy for the selected candidate.
+#[cfg(unix)]
+#[derive(schemars::JsonSchema, Serialize)]
+pub struct LocalAutomaticBackupPolicyPreview {
+    pub current: LocalAutomaticBackupPolicy,
+    pub archived: LocalAutomaticBackupPolicy,
+}
+
 /// Fields accepted by the local backup settings endpoint. The remaining
 /// fields are accepted only for a round trip of the masked settings view.
 #[derive(Deserialize)]

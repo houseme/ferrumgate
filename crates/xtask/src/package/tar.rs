@@ -1,8 +1,8 @@
 //! Staged `.tar.gz` release archive builder (WP-92 §3.3).
 //!
-//! Bundles `<fgate|fgate.exe>` (mode `0755`), `LICENSE` (`0644`), and
-//! `README.md` (`0644`) in fixed order by invoking the system `tar` binary
-//! with an explicit argument array (never through a shell).
+//! Bundles `<fgate|fgate.exe>` (mode `0755`), `LICENSE` (`0644`),
+//! `README.md` (`0644`), and optional UI assets in fixed order with
+//! normalized ownership and timestamps.
 
 use std::{
     fs::File,
@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use fg_release_sig::{artifact_name_key, sha256_reader};
-use flate2::bufread::GzDecoder;
+use flate2::{Compression, GzBuilder, bufread::GzDecoder};
 
 #[cfg(unix)]
 use crate::package::admin_ui::stage_admin_ui;
@@ -111,17 +111,6 @@ pub fn build_tar_gz(
     std::fs::copy(readme, &readme_dest)
         .with_context(|| format!("failed to stage {}", readme.display()))?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&exe_dest, std::fs::Permissions::from_mode(0o755))
-            .with_context(|| format!("failed to chmod 0755 {}", exe_dest.display()))?;
-        std::fs::set_permissions(&license_dest, std::fs::Permissions::from_mode(0o644))
-            .with_context(|| format!("failed to chmod 0644 {}", license_dest.display()))?;
-        std::fs::set_permissions(&readme_dest, std::fs::Permissions::from_mode(0o644))
-            .with_context(|| format!("failed to chmod 0644 {}", readme_dest.display()))?;
-    }
-
     let members: Vec<_> = archive_member_order(target)
         .map(PathBuf::from)
         .into_iter()
@@ -132,26 +121,40 @@ pub fn build_tar_gz(
         )
         .collect();
     let staged_archive = stage_dir.path().join(".archive.tar.gz");
-    let status = Command::new("tar")
-        .env("COPYFILE_DISABLE", "1")
-        .arg("-czf")
-        .arg(&staged_archive)
-        .arg("-C")
-        .arg(stage_dir.path())
-        .args(&members)
-        .status()
-        .context("failed to spawn `tar` for archive creation")?;
-    if !status.success() {
-        bail!(
-            "`tar -czf {}` failed with {status}",
-            staged_archive.display()
-        );
-    }
+    write_staged_archive(&staged_archive, stage_dir.path(), &members)
+        .with_context(|| format!("write staged release archive {asset_name}"))?;
     verify_staged_archive(&staged_archive, stage_dir.path(), &members)
         .with_context(|| format!("verify staged release archive {asset_name}"))?;
     std::fs::rename(&staged_archive, &archive_path)
         .with_context(|| format!("failed to publish archive {}", archive_path.display()))?;
     Ok(archive_path)
+}
+
+fn member_mode(index: usize) -> u32 {
+    if index == 0 { 0o755 } else { 0o644 }
+}
+
+fn write_staged_archive(archive: &Path, stage: &Path, members: &[PathBuf]) -> Result<()> {
+    let compressed = GzBuilder::new()
+        .mtime(0)
+        .operating_system(255) // Unknown, independent of the packaging host.
+        .write(File::create(archive)?, Compression::default());
+    let mut archive = tar::Builder::new(compressed);
+    for (index, member) in members.iter().enumerate() {
+        let source = File::open(stage.join(member))?;
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(member_mode(index));
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        header.set_size(source.metadata()?.len());
+        archive
+            .append_data(&mut header, member, source)
+            .with_context(|| format!("append archive member {}", member.display()))?;
+    }
+    archive.into_inner()?.finish()?;
+    Ok(())
 }
 
 fn verify_staged_archive(archive: &Path, stage: &Path, members: &[PathBuf]) -> Result<()> {
@@ -167,14 +170,11 @@ fn verify_staged_archive(archive: &Path, stage: &Path, members: &[PathBuf]) -> R
             "expected regular archive member {}",
             member.display()
         );
-        if cfg!(unix) {
-            let expected_mode = if index == 0 { 0o755 } else { 0o644 };
-            ensure!(
-                entry.header().mode()? == expected_mode,
-                "incorrect mode for archive member {}",
-                member.display()
-            );
-        }
+        ensure!(
+            entry.header().mode()? == member_mode(index),
+            "incorrect mode for archive member {}",
+            member.display()
+        );
         let staged = File::open(stage.join(member))?;
         ensure!(
             entry.size() == staged.metadata()?.len()
@@ -313,16 +313,13 @@ mod tests {
                 error
             );
         }
-        #[cfg(unix)]
-        {
-            pack(&[("fgate", 0o644, b"program"), license], b"")?;
-            assert_eq!(
-                verify_staged_archive(&archive, stage.path(), &members)
-                    .expect_err("root executable must retain its mode")
-                    .to_string(),
-                "incorrect mode for archive member fgate"
-            );
-        }
+        pack(&[("fgate", 0o644, b"program"), license], b"")?;
+        assert_eq!(
+            verify_staged_archive(&archive, stage.path(), &members)
+                .expect_err("root executable must retain its mode")
+                .to_string(),
+            "incorrect mode for archive member fgate"
+        );
         Ok(())
     }
 }

@@ -11,6 +11,7 @@ mod secondary_port;
 mod site_stats;
 mod topology;
 mod upstream_ca;
+mod upstream_read_idle;
 mod waf_policy;
 
 const LISTENERS_PATH: &str = "api/webservice/listeners";
@@ -285,6 +286,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
     let selected = RwSignal::new(None::<(String, String, bool)>);
     let statistics_site = RwSignal::new(None::<(String, String)>);
     let ca_site = RwSignal::new(None::<(String, String)>);
+    let idle_site = RwSignal::new(None::<(String, String)>);
     let port_selection = RwSignal::new(None::<secondary_port::Selection>);
     let listener_query = RwSignal::new(String::new());
     let site_query = RwSignal::new(String::new());
@@ -326,6 +328,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
             if next != previous {
                 statistics_site.set(None);
                 ca_site.set(None);
+                idle_site.set(None);
                 if next.is_none() {
                     sites.set(Load::Pending);
                     site_query.set(String::new());
@@ -358,6 +361,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                         if !busy.get_untracked() {
                             statistics_site.set(None);
                             ca_site.set(None);
+                            idle_site.set(None);
                             port_selection.set(None);
                             load(listeners, busy, LISTENERS_PATH.to_owned());
                         }
@@ -424,6 +428,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                                                     batch(|| {
                                                         statistics_site.set(None);
                                                         ca_site.set(None);
+                                                        idle_site.set(None);
                                                         if !selected.with_untracked(|current| {
                                                             current.as_ref().is_some_and(|(current_key, _, _)| current_key == &key)
                                                         }) {
@@ -472,6 +477,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                     let name = name.clone();
                     let listener = key.clone();
                     let ca_listener = listener.clone();
+                    let idle_listener = listener.clone();
                     let enabled = *enabled;
                     view! {
                         <div class="configuration-toolbar">
@@ -481,6 +487,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                                     if !busy.get_untracked() && let Some(path) = &path {
                                         statistics_site.set(None);
                                         ca_site.set(None);
+                                        idle_site.set(None);
                                         load(sites, busy, path.clone());
                                     }
                                 }>"刷新站点"</button>
@@ -495,13 +502,16 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                                 }/>
                         </div>
                         {move || sites.with(|result| {
-                            sites_table(result, &site_query.get(), site_page, enabled, statistics_site, ca_site)
+                            sites_table(result, &site_query.get(), site_page, enabled, statistics_site, ca_site, idle_site)
                         })}
                         {move || statistics_site.get().map(|(site, name)| {
                             view! { <site_stats::SiteStats listener=listener.clone() site name/> }
                         })}
                         {move || ca_site.get().map(|(site, name)| {
                             view! { <upstream_ca::UpstreamCa listener=ca_listener.clone() site name administrator/> }
+                        })}
+                        {move || idle_site.get().map(|(site, name)| {
+                            view! { <upstream_read_idle::UpstreamReadIdle listener=idle_listener.clone() site name administrator/> }
                         })}
                     }.into_any()
                 })}
@@ -1676,6 +1686,7 @@ fn sites_table(
     listener_enabled: bool,
     statistics_site: RwSignal<Option<(String, String)>>,
     ca_site: RwSignal<Option<(String, String)>>,
+    idle_site: RwSignal<Option<(String, String)>>,
 ) -> AnyView {
     let rows = match result {
         Load::Pending => return status("正在读取站点…").into_any(),
@@ -1714,11 +1725,11 @@ fn sites_table(
                             }>"查看统计"</button>
                     }
                 });
-            let trust = (listener_enabled
+            let proxy_settings = listener_enabled
                 && site.enable
                 && kind.trim() == "proxy"
-                && site_stats::valid_key(&site.key))
-            .then(|| {
+                && site_stats::valid_key(&site.key);
+            let trust = proxy_settings.then(|| {
                 let key = site.key.clone();
                 let site_name = name.clone();
                 let pressed_key = key.clone();
@@ -1734,13 +1745,29 @@ fn sites_table(
                         }>"上游 CA"</button>
                 }
             });
+            let read_idle = proxy_settings.then(|| {
+                let key = site.key.clone();
+                let site_name = name.clone();
+                let pressed_key = key.clone();
+                view! {
+                    <button class="quiet" type="button"
+                        aria-pressed=move || idle_site.with(|current| current.as_ref()
+                            .is_some_and(|(key, _)| key == &pressed_key)).to_string()
+                        on:click=move |_| {
+                            if !idle_site.with_untracked(|current| current.as_ref()
+                                .is_some_and(|(selected_key, _)| selected_key == &key)) {
+                                idle_site.set(Some((key.clone(), site_name.clone())));
+                            }
+                        }>"上游读空闲超时"</button>
+                }
+            });
             view! {
                 <tr>
                     <th scope="row">{name}</th>
                     <td class="site-domains">{domains}</td>
                     <td>{kind}</td>
                     <td>{enabled_badge(site.enable)}</td>
-                    <td>{statistics}{trust}</td>
+                    <td>{statistics}{trust}{read_idle}</td>
                 </tr>
             }
         })

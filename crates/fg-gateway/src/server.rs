@@ -79,6 +79,7 @@ struct PreparedReload {
     generation: Generation,
     web: Vec<(usize, TcpListener, Option<TcpListener>)>,
     udp_append: Option<(UdpForward, UdpSocket)>,
+    udp_remove: bool,
 }
 
 impl Generation {
@@ -654,7 +655,7 @@ async fn serve_gateway(
             Ok(runtime) => certificates = Some(runtime),
             Err(error) => tracing::warn!(%error, "directory ACME issuer could not start"),
         }
-        managed.register_directory(acme, certificates.is_some() && acme.can_order());
+        managed.register_directory(acme, certificates.is_some());
         state.load().certs.refresh_acme();
     }
     let ready_addr = if let Some(addr) = http_addr {
@@ -828,6 +829,9 @@ async fn serve_gateway(
     let mut udp_rules = udp_rules;
     #[cfg(unix)]
     let startup_udp_count = udp_rules.len();
+    // Only the hot-added socket has its own stop channel. Keep it through
+    // retirement so another append cannot reuse its slot while it still owns sessions.
+    let mut hot_udp_worker = None::<watch::Sender<bool>>;
     // A second topology change can wait for the previous retirement wave.
     // At most one generation of retired workers shares the live budget.
     let mut retired = Vec::<watch::Sender<bool>>::new();
@@ -903,13 +907,21 @@ async fn serve_gateway(
                             && next.acme == acme_config,
                         "server, forwarding, ACME, and module settings require restart"
                     );
-                    let udp_append = match next.udp_forward.len().checked_sub(udp_rules.len()) {
-                        Some(0) => None,
+                    let (udp_append, udp_remove) = match next
+                        .udp_forward
+                        .len()
+                        .checked_sub(udp_rules.len())
+                    {
+                        Some(0) => (None, false),
                         Some(1)
                             if directory_config
                                 && portforward_enabled
                                 && udp_rules.len() == startup_udp_count =>
                         {
+                            anyhow::ensure!(
+                                hot_udp_worker.as_ref().is_none_or(watch::Sender::is_closed),
+                                "previous UDP listener is still draining"
+                            );
                             let mut rule = next.udp_forward[udp_rules.len()].clone();
                             anyhow::ensure!(
                                 rule.listen.ip().is_loopback() && rule.listen.port() != 0,
@@ -923,7 +935,14 @@ async fn serve_gateway(
                             let socket = UdpSocket::bind(rule.listen).await.with_context(|| {
                                 format!("bind candidate UDP listener {}", rule.listen)
                             })?;
-                            Some((rule, socket))
+                            (Some((rule, socket)), false)
+                        }
+                        None if directory_config
+                            && portforward_enabled
+                            && udp_rules.len() == startup_udp_count + 1
+                            && next.udp_forward.len() == startup_udp_count =>
+                        {
+                            (None, true)
                         }
                         _ => anyhow::bail!("changing the UDP listener topology requires restart"),
                     };
@@ -954,6 +973,7 @@ async fn serve_gateway(
                         generation: next,
                         web: bindings,
                         udp_append,
+                        udp_remove,
                     })
                 };
                 match candidate.await {
@@ -968,6 +988,7 @@ async fn serve_gateway(
             generation,
             web: bindings,
             udp_append,
+            udp_remove,
         } = {
             tokio::pin!(reload);
             loop {
@@ -1004,15 +1025,25 @@ async fn serve_gateway(
             web_workers[slot] =
                 start_web(slot, next.web[index].lease, listener, extra, &mut modules);
         }
+        if udp_remove {
+            #[cfg(unix)]
+            udp_rules.pop();
+            hot_udp_worker
+                .as_ref()
+                .expect("hot-added UDP listener has a worker")
+                .send_replace(true);
+        }
         if let Some((rule, socket)) = udp_append {
             let index = next.udp_targets.len() - 1;
             #[cfg(unix)]
             udp_rules.push(rule.clone());
             tracing::info!(listen = %rule.listen, "UDP forward ready");
+            let (stop, stopped) = watch::channel(false);
+            hot_udp_worker = Some(stop);
             modules.spawn(crate::l4::serve_udp(
                 rule,
                 socket,
-                drain_rx.clone(),
+                stopped,
                 None,
                 state.clone(),
                 portforward_bans.clone(),
@@ -1023,6 +1054,9 @@ async fn serve_gateway(
     };
 
     drain.send_replace(true);
+    if let Some(worker) = hot_udp_worker {
+        worker.send_replace(true);
+    }
     for worker in web_workers.into_iter().flatten() {
         worker.send_replace(true);
     }

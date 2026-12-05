@@ -18,6 +18,9 @@ const UNIT: &str = "ferrumgate.service";
 const STATUS_MAX_BYTES: usize = 64 * 1024;
 const STATUS_DEADLINE: Duration = Duration::from_secs(5);
 const STATUS_PROPERTIES: &str = "--property=LoadState,ActiveState,SubState,Result,NRestarts";
+#[cfg(any(target_os = "linux", all(test, unix)))]
+const REGISTRATION_PROPERTIES: &str =
+    "--property=LoadState,FragmentPath,DropInPaths,NeedDaemonReload";
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +42,104 @@ fn systemctl(runner: &impl CommandRunner) -> Result<&'static str> {
         .context(
             "systemctl is unavailable; use your system's service manager or see deploy/systemd/ferrumgate.service",
         )
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub(crate) fn check_loaded_registration(
+    runner: &impl CommandRunner,
+    unit: &Path,
+    expected: &[u8],
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let before = super::registration_status(unit, expected)?;
+    let output = runner.run_bounded(
+        systemctl(runner)?,
+        &[
+            "show",
+            "--no-pager",
+            "--no-ask-password",
+            "--all",
+            REGISTRATION_PROPERTIES,
+            UNIT,
+        ],
+        STATUS_MAX_BYTES,
+        STATUS_DEADLINE,
+    )?;
+    ensure!(
+        output.success(),
+        "systemd registration query failed (exit status {})",
+        output.status_code
+    );
+
+    const INVALID: &str = "invalid systemd registration response";
+    let mut properties = [None; 4];
+    for line in output.stdout.lines() {
+        let (name, value) = line.split_once('=').context(INVALID)?;
+        let slot = match name {
+            "LoadState" => &mut properties[0],
+            "FragmentPath" => &mut properties[1],
+            "DropInPaths" => &mut properties[2],
+            "NeedDaemonReload" => &mut properties[3],
+            _ => bail!("{INVALID}"),
+        };
+        ensure!(slot.replace(value).is_none(), "{INVALID}");
+    }
+    let [
+        Some(load_state),
+        Some(fragment),
+        Some(drop_ins),
+        Some(reload),
+    ] = properties
+    else {
+        bail!("{INVALID}");
+    };
+    ensure!(
+        (1..=64).contains(&load_state.len())
+            && load_state
+                .bytes()
+                .all(|byte| { byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' })
+            && matches!(reload, "yes" | "no"),
+        "{INVALID}"
+    );
+
+    // Check again after the manager read so an observed descriptor change
+    // cannot late-match the expected install plan.
+    let after = super::registration_status(unit, expected)?;
+    if before == "missing"
+        && after == "missing"
+        && load_state == "not-found"
+        && fragment.is_empty()
+        && drop_ins.is_empty()
+        && reload == "no"
+    {
+        return super::write_registration_check(out, "missing", &[], json);
+    }
+
+    let mut drift = Vec::with_capacity(5);
+    if before != "current" || after != "current" {
+        drift.push("descriptor");
+    }
+    if load_state != "loaded" {
+        drift.push("loadState");
+    }
+    if (load_state == "loaded" || !fragment.is_empty())
+        && std::ffi::OsStr::new(fragment) != unit.as_os_str()
+    {
+        drift.push("fragmentPath");
+    }
+    if !drop_ins.is_empty() {
+        drift.push("dropInPaths");
+    }
+    if reload == "yes" {
+        drift.push("needDaemonReload");
+    }
+    let state = if drift.is_empty() {
+        "current"
+    } else {
+        "drifted"
+    };
+    super::write_registration_check(out, state, &drift, json)
 }
 
 pub(crate) fn status_json(runner: &impl CommandRunner, out: &mut dyn Write) -> Result<()> {
