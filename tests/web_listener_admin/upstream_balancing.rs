@@ -6,6 +6,11 @@ use std::{
     },
 };
 
+use futures_util::{StreamExt, stream};
+use http_body_util::StreamBody;
+use hyper::{Response, body::Frame};
+use tokio::sync::Notify;
+
 use super::*;
 
 const SITE: &str = "/api/webservice/listeners/edge/sites/primary/upstream-balancing";
@@ -72,6 +77,92 @@ async fn upstream_backup_serves_first_dial_failure() -> Result<()> {
     let body = timeout(DEADLINE, response.into_body().collect()).await??;
     assert_eq!(body.to_bytes(), upload);
     assert_eq!(backup_hits.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn least_conn_counts_streams_until_completion_or_disconnect() -> Result<()> {
+    const HOST: &str = "least-conn.test";
+    let release = Arc::new(Notify::new());
+    let primary = common::Origin::spawn({
+        let release = Arc::clone(&release);
+        move |stream| {
+            let release = Arc::clone(&release);
+            common::serve_http(stream, move |request| {
+                let release = Arc::clone(&release);
+                async move {
+                    if request.uri().path() != "/held" {
+                        return common::response("primary");
+                    }
+                    let frames = stream::once(async { Ok(Frame::data(Bytes::from_static(b"a"))) })
+                        .chain(stream::once(async move {
+                            release.notified().await;
+                            Ok(Frame::data(Bytes::from_static(b"b")))
+                        }));
+                    Response::builder()
+                        .header("content-length", "2")
+                        .body(StreamBody::new(frames).boxed_unsync())
+                        .expect("fixture streaming response")
+                }
+            })
+        }
+    })
+    .await?;
+    let secondary = common::Origin::http("secondary").await?;
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let port = free_tcp_ports(1)?[0];
+    let address = ([127, 0, 0, 1], port).into();
+    store.save(
+        "webservice",
+        &json!({"settings":{"enable":true},"listeners":[{
+            "key":"edge","enable":true,"listenIp":"127.0.0.1","port":port,"sites":[{
+                "key":"least-conn","domains":[HOST],"siteType":"proxy","lbPolicy":"least_conn",
+                "targets":[primary.addr.to_string(),secondary.addr.to_string()]
+            }]
+        }]}),
+    )?;
+    let (_child, _logs, _) = start(directory.path()).await?;
+    let mut probe = http_client(connect(address).await?).await?;
+
+    for complete in [true, false] {
+        let mut held = http_client(connect(address).await?).await?;
+        let response = send(&mut held, request(Method::GET, "/held", HOST, full(""))).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let first = timeout(DEADLINE, body.frame())
+            .await?
+            .context("the primary response should still be streaming")??;
+        assert_eq!(first.into_data().expect("first data frame"), "a");
+        assert_eq!(
+            get(&mut probe, HOST, "/").await?,
+            (200, Bytes::from_static(b"secondary")),
+            "the first backend stays occupied after sending response headers"
+        );
+
+        if complete {
+            release.notify_one();
+            let end = timeout(DEADLINE, body.collect()).await??;
+            assert_eq!(end.to_bytes(), "b");
+            assert_eq!(
+                get(&mut probe, HOST, "/").await?,
+                (200, Bytes::from_static(b"primary"))
+            );
+        } else {
+            drop(body);
+            drop(held);
+            timeout(DEADLINE, async {
+                loop {
+                    if get(&mut probe, HOST, "/").await? == (200, Bytes::from_static(b"primary")) {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .context("the disconnected stream should release its backend")??;
+        }
+    }
     Ok(())
 }
 

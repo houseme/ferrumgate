@@ -2,7 +2,10 @@ use std::{
     collections::{HashSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     net::IpAddr,
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Relaxed},
+    },
     time::Instant,
 };
 
@@ -56,17 +59,17 @@ pub(crate) struct Backend {
     health: AtomicU64,
     active_down: AtomicBool,
     /// In-flight request count for `least_conn` (WP-23).
-    pub(crate) conns: AtomicI32,
+    conns: Arc<AtomicI32>,
 }
 
-pub(crate) struct BackendAttempt<'a>(&'a Backend);
+/// Keeps the in-flight count alive even after its route generation is retired.
+pub(crate) struct BackendAttempt(Arc<AtomicI32>);
 
-impl Drop for BackendAttempt<'_> {
+impl Drop for BackendAttempt {
     fn drop(&mut self) {
-        // Match the lifetime of the awaited attempt, including cancellation.
+        // Match the owning request or stream, including cancellation.
         let _ = self
             .0
-            .conns
             .try_update(Relaxed, Relaxed, |conns| (conns > 0).then(|| conns - 1));
     }
 }
@@ -161,7 +164,7 @@ impl BackendPool {
                 weight: raw.weight,
                 health: AtomicU64::new(0),
                 active_down: AtomicBool::new(false),
-                conns: AtomicI32::new(0),
+                conns: Arc::new(AtomicI32::new(0)),
             };
             if raw.backup {
                 backup.push(backend);
@@ -376,9 +379,9 @@ fn random_u64() -> u64 {
 
 impl Backend {
     /// Counts one in-flight attempt for least-connections and status.
-    pub(crate) fn enter(&self) -> BackendAttempt<'_> {
+    pub(crate) fn enter(&self) -> BackendAttempt {
         self.conns.fetch_add(1, Relaxed);
-        BackendAttempt(self)
+        BackendAttempt(Arc::clone(&self.conns))
     }
 
     pub fn mark_active(&self, healthy: bool) -> bool {

@@ -35,6 +35,7 @@ use tokio::{
 };
 
 use crate::{
+    backend::BackendAttempt,
     config::{self, RouteAction, Routes, Settings, milliseconds},
     static_files::LocalBody,
     tls::ConnectionIdentity,
@@ -107,7 +108,19 @@ const DISCONNECT_STATUS: StatusCode = match StatusCode::from_u16(444) {
 pub(crate) struct ResponseBody {
     inner: ProxyBody,
     observation: Option<ResponseBytes>,
-    permit: Option<Permit>,
+    guards: ResponseGuards,
+}
+
+#[derive(Default)]
+struct ResponseGuards {
+    rate_limit: Option<Permit>,
+    backend: Option<BackendAttempt>,
+}
+
+impl ResponseGuards {
+    fn is_empty(&self) -> bool {
+        self.rate_limit.is_none() && self.backend.is_none()
+    }
 }
 
 struct ActiveSite(Arc<SiteObs>);
@@ -167,11 +180,11 @@ impl Body for ResponseBody {
         {
             observation.bytes = observation.bytes.saturating_add(data.len() as u64);
         }
-        if (self.observation.is_some() || self.permit.is_some())
+        if (self.observation.is_some() || !self.guards.is_empty())
             && (frame.as_ref().is_none_or(Result::is_err) || self.inner.is_end_stream())
         {
             drop(self.observation.take());
-            drop(self.permit.take());
+            drop(std::mem::take(&mut self.guards));
         }
         Poll::Ready(frame)
     }
@@ -418,7 +431,7 @@ impl Proxy {
         let observe = self.routes.observations.is_some() || self.routes.access_logs;
         let is_head = request.method() == Method::HEAD;
         let mut observed = None;
-        let mut permit = None;
+        let mut guards = ResponseGuards::default();
         let response = self
             .forward_request(
                 request,
@@ -426,19 +439,19 @@ impl Proxy {
                 tls_identity,
                 tunnel,
                 observe.then_some(&mut observed),
-                &mut permit,
+                &mut guards,
             )
             .await;
         let status = response.status();
         let disconnect =
             status == DISCONNECT_STATUS && response.extensions().get::<Disconnect>().is_some();
-        let streaming = (observed.is_some() || permit.is_some())
+        let streaming = (observed.is_some() || !guards.is_empty())
             && !disconnect
             && !is_head
             && !response.body().is_end_stream()
             && !matches!(status.as_u16(), 100..=199 | 204 | 304);
         if !streaming {
-            drop(permit.take());
+            drop(std::mem::take(&mut guards));
         }
         let observation = observed.and_then(
             |ObservedRequest {
@@ -467,7 +480,7 @@ impl Proxy {
         Ok(response.map(|inner| ResponseBody {
             inner,
             observation,
-            permit,
+            guards,
         }))
     }
 
@@ -478,7 +491,7 @@ impl Proxy {
         tls_identity: Option<&ConnectionIdentity>,
         tunnel: Option<&OnceLock<UpgradedTunnel>>,
         observed: Option<&mut Option<ObservedRequest<'a>>>,
-        permit: &mut Option<Permit>,
+        guards: &mut ResponseGuards,
     ) -> Reply {
         let downstream_version = request.version();
         let downstream_h2 = downstream_version == Version::HTTP_2;
@@ -627,7 +640,7 @@ impl Proxy {
                     );
                     return response;
                 };
-                *permit = acquired.into_active();
+                guards.rate_limit = acquired.into_active();
             }
             let error_page = route.error_page.as_deref();
             let options: &config::SiteProxyOptions = match &route.action {
@@ -1243,11 +1256,10 @@ impl Proxy {
             } else {
                 pending.await
             };
-            drop(attempt);
             match result {
                 Ok(Ok(response)) => {
                     pool.connected(backend, active);
-                    outcome = Some(AttemptOutcome::Served(response));
+                    outcome = Some(AttemptOutcome::Served(response, attempt));
                     break;
                 }
                 // Only a dial failure switches backends: nothing was sent,
@@ -1293,7 +1305,7 @@ impl Proxy {
         };
 
         match outcome {
-            AttemptOutcome::Served(mut response)
+            AttemptOutcome::Served(mut response, _)
                 if response.status() == StatusCode::SWITCHING_PROTOCOLS =>
             {
                 let (Some(handshake), Some(tunnel)) = (handshake, tunnel) else {
@@ -1302,7 +1314,7 @@ impl Proxy {
                 let Ok(upgraded) = handshake.complete(&mut response) else {
                     return reply(StatusCode::BAD_GATEWAY);
                 };
-                if tunnel.set((upgraded, permit.take())).is_err() {
+                if tunnel.set((upgraded, guards.rate_limit.take())).is_err() {
                     return reply(StatusCode::BAD_GATEWAY);
                 }
                 if let Some(origin) = cors_origin.as_deref()
@@ -1315,7 +1327,9 @@ impl Proxy {
                 }
                 response.map(|_| Either::Right(Either::Left(Full::default())))
             }
-            AttemptOutcome::Served(mut response) if !response.status().is_informational() => {
+            AttemptOutcome::Served(mut response, attempt)
+                if !response.status().is_informational() =>
+            {
                 let trailers = downstream_h2 && response.version() == Version::HTTP_2;
                 let gzip_length = if gzip_enabled
                     && matches!(template.method, Method::GET | Method::HEAD)
@@ -1381,6 +1395,11 @@ impl Proxy {
                         other => other,
                     });
                 }
+                if matches!(reply.body(), Either::Left(_)) {
+                    // The reply still owns an upstream body. Local error pages and
+                    // fully buffered gzip responses have already left the backend.
+                    guards.backend = Some(attempt);
+                }
                 if let Some(origin) = cors_origin.as_deref()
                     && let Some(cors) = route.options.cors.as_ref()
                 {
@@ -1392,7 +1411,7 @@ impl Proxy {
                 *reply.version_mut() = downstream_version;
                 reply
             }
-            AttemptOutcome::Served(_) => gateway_error(StatusCode::BAD_GATEWAY),
+            AttemptOutcome::Served(_, _) => gateway_error(StatusCode::BAD_GATEWAY),
             AttemptOutcome::Failed(error) => {
                 tracing::debug!(
                     connect_error = error.is_connect(),
@@ -1998,10 +2017,9 @@ fn is_grpc(headers: &HeaderMap) -> bool {
 }
 
 /// How the attempt loop concluded (WP-23 3b). `Served` carries the first
-/// response the pool produced; the failure variants mirror the two error
-/// branches of the legacy single-attempt send.
+/// response the pool produced and its in-flight guard.
 enum AttemptOutcome {
-    Served(Response<Incoming>),
+    Served(Response<Incoming>, BackendAttempt),
     Failed(SendError),
     TimedOut,
 }

@@ -381,18 +381,19 @@ async fn perf_samples_opt_in_site_counters_and_reloads_site_identity() -> Result
         .await?;
     timeout(DEADLINE, fixture.entered.notified()).await?;
     assert_eq!(active_gauge(&mut admin, &token).await?, 1);
-    // The existing backend gauge tracks attempts through response headers.
-    timeout(Duration::from_secs(8), async {
+    // The backend gauge includes the attempt while the origin holds its headers.
+    let before_headers = timeout(Duration::from_secs(8), async {
         loop {
             let (status, rows) = sites(&mut admin, Some(&token)).await?;
             assert_eq!(status, StatusCode::OK);
             if rows[0]["backends"][0]["conns"] == 1 {
                 assert_eq!(rows[0]["backends"][1]["conns"], 0);
-                break;
+                return rows[0]["windowRequests"]
+                    .as_u64()
+                    .context("sampled request count");
             }
             sleep(Duration::from_millis(50)).await;
         }
-        Ok::<_, anyhow::Error>(())
     })
     .await
     .context("sampled active backend attempt")??;
@@ -421,7 +422,11 @@ async fn perf_samples_opt_in_site_counters_and_reloads_site_identity() -> Result
         loop {
             let (status, rows) = sites(&mut admin, Some(&token)).await?;
             assert_eq!(status, StatusCode::OK);
-            if rows[0]["active"] == 1 && rows[0]["backends"][0]["conns"] == 0 {
+            // The site's request count advances when the response headers are sent.
+            if rows[0]["windowRequests"] == before_headers + 1
+                && rows[0]["active"] == 1
+                && rows[0]["backends"][0]["conns"] == 1
+            {
                 return Ok::<_, anyhow::Error>(());
             }
             sleep(Duration::from_millis(50)).await;
@@ -430,12 +435,15 @@ async fn perf_samples_opt_in_site_counters_and_reloads_site_identity() -> Result
     .await
     .context("held body still counts as active")??;
     drop(held);
-    timeout(DEADLINE, async {
+    timeout(Duration::from_secs(8), async {
         loop {
-            if active_gauge(&mut admin, &token).await? == 0 {
+            let (status, rows) = sites(&mut admin, Some(&token)).await?;
+            assert_eq!(status, StatusCode::OK);
+            if rows[0]["active"] == 0 && rows[0]["backends"][0]["conns"] == 0 {
+                assert_eq!(active_gauge(&mut admin, &token).await?, 0);
                 return Ok::<_, anyhow::Error>(());
             }
-            sleep(Duration::from_millis(20)).await;
+            sleep(Duration::from_millis(50)).await;
         }
     })
     .await
