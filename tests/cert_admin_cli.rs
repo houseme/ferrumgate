@@ -172,6 +172,7 @@ async fn certificate_list_observes_acme_local_deployment_at_the_exact_saved_conf
             "directoryUrl":"https://127.0.0.1:9/directory","httpPort":18080},
         "deploys":[
             {"key":"primary","enable":true,"type":"local","dir":deployed.path()},
+            {"key":"disabled","enable":false,"type":"local","dir":"/fixture-disabled-target"},
             {"key":"blocked","enable":true,"type":"local","dir":blocked.path()}
         ]
     }]});
@@ -200,6 +201,7 @@ async fn certificate_list_observes_acme_local_deployment_at_the_exact_saved_conf
         assert_eq!(status, StatusCode::OK);
         let text = std::str::from_utf8(&response)?;
         assert!(!text.contains("-----BEGIN"));
+        assert!(!text.contains("fixture-disabled-target"));
         assert!(!text.contains(deployed.path().to_str().context("deployment path")?));
         assert!(!text.contains(blocked.path().to_str().context("blocked path")?));
         Ok(serde_json::from_slice::<Value>(&response)?["certs"][0]["localDeployment"].clone())
@@ -216,6 +218,10 @@ async fn certificate_list_observes_acme_local_deployment_at_the_exact_saved_conf
     .await??;
     assert_eq!(checked["targets"], 2);
     assert_eq!(checked["verified"], 1);
+    assert_eq!(
+        checked["targetResults"],
+        json!(["verified", "retryPending"])
+    );
     assert_eq!(checked["fingerprint"], fingerprint);
     assert!(
         checked["checkedAtUnix"]
@@ -311,6 +317,52 @@ async fn certificate_list_observes_acme_local_deployment_at_the_exact_saved_conf
         std::fs::read(blocked.path().join("current"))?,
         b"existing external file"
     );
+
+    std::fs::remove_file(blocked.path().join("current"))?;
+    assert_eq!(
+        request(admin, Method::POST, deploy, direct.clone(), expected())
+            .await?
+            .0,
+        StatusCode::ACCEPTED
+    );
+    let all_verified = timeout(DEADLINE, async {
+        loop {
+            let view = observation().await?;
+            if view["targetResults"] == json!(["verified", "verified"]) {
+                return Ok::<_, anyhow::Error>(view);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    assert_eq!(all_verified["verified"], 2);
+    assert_eq!(all_verified["fingerprint"], fingerprint);
+
+    let saved_identity = state.join("fixture-saved-identity.pem");
+    std::fs::rename(&identity, &saved_identity)?;
+    assert_eq!(
+        request(admin, Method::POST, deploy, direct.clone(), expected())
+            .await?
+            .0,
+        StatusCode::ACCEPTED
+    );
+    let unavailable = timeout(DEADLINE, async {
+        loop {
+            let view = observation().await?;
+            if view["targetResults"] == json!(["unavailable", "unavailable"]) {
+                return Ok::<_, anyhow::Error>(view);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    assert_eq!(unavailable["verified"], 0);
+    assert_eq!(unavailable["fingerprint"], fingerprint);
+    assert_eq!(
+        std::fs::read_link(deployed.path().join("current"))?,
+        repaired
+    );
+    std::fs::rename(&saved_identity, &identity)?;
 
     config["certs"][0]["deploys"][0]["certName"] = "renamed.crt".into();
     config["certs"][0]["deploys"][0]["keyName"] = "renamed.key".into();

@@ -335,7 +335,18 @@ struct DirectoryRegistration {
 struct LocalDeploymentObservation {
     identity: std::sync::Weak<ManagedCertificate>,
     verified: usize,
+    #[cfg(unix)]
+    target_results: Vec<LocalTargetResult>,
     checked_at_unix: i64,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum LocalTargetResult {
+    Verified,
+    RetryPending,
+    Unavailable,
 }
 
 #[derive(Serialize)]
@@ -357,6 +368,9 @@ pub(crate) enum LocalDeploymentStatus {
     Checked {
         targets: usize,
         verified: usize,
+        /// Results in the saved order of enabled local targets.
+        #[cfg(unix)]
+        target_results: Vec<LocalTargetResult>,
         checked_at_unix: i64,
         fingerprint: String,
     },
@@ -485,6 +499,8 @@ impl Managed {
             return LocalDeploymentStatus::Checked {
                 targets,
                 verified: observation.verified,
+                #[cfg(unix)]
+                target_results: observation.target_results.clone(),
                 checked_at_unix: observation.checked_at_unix,
                 fingerprint: certificate.info.fingerprint.clone(),
             };
@@ -1135,12 +1151,22 @@ impl AcmeConfig {
             return Ok(());
         }
         let result = self.deploy_identity(&installed, lock).await;
-        if self.directory_entry.is_some() && !matches!(result, Ok(None)) {
+        if self.directory_entry.is_some() {
+            let target_results = match &result {
+                Ok(Some(results)) => results.clone(),
+                Ok(None) => return Ok(()),
+                Err(_) => vec![LocalTargetResult::Unavailable; self.deploy.len()],
+            };
+            let verified = target_results
+                .iter()
+                .filter(|result| matches!(result, LocalTargetResult::Verified))
+                .count();
             managed
                 .local_deployment
                 .store(Some(Arc::new(LocalDeploymentObservation {
                     identity: Arc::downgrade(&installed),
-                    verified: result.as_ref().ok().and_then(|count| *count).unwrap_or(0),
+                    verified,
+                    target_results,
                     checked_at_unix: unix_now(),
                 })));
         }
@@ -1152,7 +1178,7 @@ impl AcmeConfig {
         &self,
         installed: &ManagedCertificate,
         lock: &Arc<std::fs::File>,
-    ) -> Result<Option<usize>> {
+    ) -> Result<Option<Vec<LocalTargetResult>>> {
         let bundle = read_saved(&self.state_dir.join(IDENTITY_FILE))
             .await?
             .context("missing installed ACME identity")?;
@@ -1167,19 +1193,23 @@ impl AcmeConfig {
         let lock = lock.clone();
         tokio::task::spawn_blocking(move || {
             let _lock = lock;
-            let mut verified = 0;
+            let mut results = Vec::with_capacity(targets.len());
             for (index, target) in targets.iter().enumerate() {
-                match target.deploy(&material, &state_dir) {
+                let result = match target.deploy(&material, &state_dir) {
                     Ok(changed) => {
-                        verified += 1;
                         if changed {
                             tracing::info!(target = index, "ACME certificate deployed");
                         }
+                        LocalTargetResult::Verified
                     }
-                    Err(error) => tracing::warn!(target = index, %error, "ACME certificate deployment will retry"),
-                }
+                    Err(error) => {
+                        tracing::warn!(target = index, %error, "ACME certificate deployment will retry");
+                        LocalTargetResult::RetryPending
+                    }
+                };
+                results.push(result);
             }
-            Some(verified)
+            Some(results)
         }).await.context("ACME deployment worker")
     }
 
