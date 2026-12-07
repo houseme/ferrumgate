@@ -174,6 +174,155 @@ async fn directory_proxy_upload_idle_times_out_streams_and_replay_buffers() -> R
 }
 
 #[tokio::test]
+async fn directory_proxy_starts_header_timeout_after_streamed_http1_upload() -> Result<()> {
+    let origin = Origin::spawn(|socket| {
+        serve_http(socket, |request| async move {
+            let path = request.uri().path().to_owned();
+            if path == "/early" {
+                return Response::builder().status(413).body(full("")).unwrap();
+            }
+            let body = request.into_body().collect().await;
+            if path == "/slow-headers" {
+                sleep(Duration::from_millis(1_300)).await;
+            }
+            match body {
+                Ok(body) => Response::new(full(body.to_bytes())),
+                Err(_) => Response::builder().status(400).body(full("")).unwrap(),
+            }
+        })
+    })
+    .await?;
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&json!({
+            "settings":{"enable":true,"responseHeaderTimeoutMs":3200},
+            "listeners":[{"enable":true, "listenIp":"127.0.0.1", "port":0, "sites":[
+                {"domains":["slow-upload.test"], "siteType":"proxy",
+                 "targets":[format!("http://{}", origin.addr)], "timeoutsResponseSecs":1}
+            ]}]
+        }))?,
+    )?;
+    let gateway = Gateway::spawn_directory(directory).await?;
+
+    let addr = gateway.addr;
+    let upload = |path: &'static str, extra_frame: bool| async move {
+        let mut client = BufReader::new(connect(addr).await?);
+        client
+            .write_all(
+                format!(
+                    "POST {path} HTTP/1.1\r\nHost: slow-upload.test\r\n\
+             Connection: close\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+        if extra_frame {
+            let mut prefix = String::new();
+            let early = timeout(Duration::from_millis(1_250), client.read_line(&mut prefix)).await;
+            assert!(
+                early.is_err(),
+                "response arrived during upload: {prefix:?} {early:?}"
+            );
+            client.write_all(b"1\r\nb\r\n0\r\n\r\n").await?;
+        }
+        let mut wire = String::new();
+        timeout(DEADLINE, client.read_line(&mut wire)).await??;
+        if wire.starts_with("HTTP/1.1 200 ") {
+            timeout(DEADLINE, client.read_to_string(&mut wire)).await??;
+        }
+        Ok::<_, anyhow::Error>(wire)
+    };
+    let success = upload("/echo", true).await?;
+    assert!(success.starts_with("HTTP/1.1 200 "), "{success:?}");
+    assert!(success.ends_with("\r\n\r\nab"), "{success:?}");
+    let delayed = upload("/slow-headers", true).await?;
+    assert!(delayed.starts_with("HTTP/1.1 504 "), "{delayed:?}");
+    let early = upload("/early", false).await?;
+    assert!(early.starts_with("HTTP/1.1 413 "), "{early:?}");
+    let stalled = upload("/echo", false).await?;
+    assert!(stalled.starts_with("HTTP/1.1 504 "), "{stalled:?}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn directory_proxy_starts_header_timeout_after_streamed_http2_upload() -> Result<()> {
+    let origin = Origin::spawn(|socket| async move {
+        let mut connection = h2::server::handshake(socket).await?;
+        let mut replies = tokio::task::JoinSet::new();
+        while let Some(stream) = connection.accept().await {
+            let (request, mut respond) = stream?;
+            replies.spawn(async move {
+                let path = request.uri().path().to_owned();
+                if path == "/early" {
+                    return respond
+                        .send_response(Response::builder().status(413).body(()).unwrap(), true)
+                        .map(drop);
+                }
+                let mut upload = request.into_body();
+                while let Some(data) = upload.data().await {
+                    let data = data?;
+                    upload.flow_control().release_capacity(data.len())?;
+                }
+                if path == "/slow-headers" {
+                    sleep(Duration::from_millis(1_300)).await;
+                }
+                respond.send_response(Response::new(()), true).map(drop)
+            });
+        }
+        Ok(())
+    })
+    .await?;
+    let directory = tempfile::tempdir()?;
+    let ca = Ca::new()?;
+    let identity = ca.identity("slow-h2.test")?;
+    std::fs::write(
+        directory.path().join("ssl.json"),
+        serde_json::to_vec(&json!({"certs":[{
+            "key":"fixture", "enable":true, "source":"upload", "remark":"h2-upload",
+            "certPem":identity.cert.pem(), "keyPem":identity.key.serialize_pem()
+        }]}))?,
+    )?;
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&json!({
+            "settings":{"enable":true,"responseHeaderTimeoutMs":4000},
+            "listeners":[{"enable":true, "listenIp":"127.0.0.1", "port":0, "tls":true,
+                "sites":[{"domains":["slow-h2.test"], "siteType":"proxy", "upstreamH2c":true,
+                          "targets":[format!("http://{}", origin.addr)], "timeoutsResponseSecs":1}]}],
+        }))?,
+    )?;
+    let gateway = Gateway::spawn_directory(directory).await?;
+    let socket = ca.connect(gateway.addr, "slow-h2.test", b"h2").await?;
+    let (sender, connection) = timeout(DEADLINE, h2::client::handshake(socket)).await??;
+    tokio::spawn(connection);
+    for (path, finish_upload, status) in [
+        ("/ok", true, 200),
+        ("/slow-headers", true, 504),
+        ("/early", false, 413),
+    ] {
+        let request = hyper::Request::builder()
+            .method("POST")
+            .uri(format!("https://slow-h2.test{path}"))
+            .header("content-length", "2")
+            .body(())?;
+        let (mut response, mut body) = timeout(DEADLINE, sender.clone().ready())
+            .await??
+            .send_request(request, false)?;
+        body.send_data(Bytes::from_static(b"a"), false)?;
+        if finish_upload {
+            let early = timeout(Duration::from_millis(1_250), &mut response).await;
+            assert!(early.is_err(), "response arrived during upload: {early:?}");
+            body.send_data(Bytes::from_static(b"b"), true)?;
+        }
+        let response = timeout(DEADLINE, response).await??;
+        assert_eq!(response.status(), status, "{path}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn directory_proxy_upstream_body_idle_applies_to_only_the_configured_site() -> Result<()> {
     let origin = Origin::spawn(|socket| {
         serve_http(socket, |request| async move {

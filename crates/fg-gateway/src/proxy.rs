@@ -62,7 +62,7 @@ type BodyError = Box<dyn std::error::Error + Send + Sync>;
 /// replayed after a dial failure; only buffered and empty bodies can be reused.
 pub(crate) enum RequestBody {
     Data(DataBody),
-    IdleUpload(Box<IdleUploadBody>),
+    Upload(Box<UploadBody>),
     Replay(ReplayBody),
     Empty(Empty<Bytes>),
 }
@@ -1171,6 +1171,13 @@ impl Proxy {
         // Streaming bodies cannot be resent, so they cap the plan at one
         // attempt; bodyless requests need no replay and small exact-sized
         // bodies are buffered for it.
+        let header_timeout = route
+            .options
+            .response_header_timeout
+            .unwrap_or(self.response_header_timeout);
+        // Use the existing longer budget as a hard ceiling before the
+        // upload completes, even when an origin never polls for body data.
+        let upload_timeout = self.response_header_timeout.max(header_timeout);
         #[cfg(feature = "waf")]
         if inspected.is_some() {
             attempts.truncate(1);
@@ -1183,12 +1190,17 @@ impl Proxy {
                 .exact()
                 .is_some_and(|length| length <= MAX_REPLAY_BYTES as u64)
             {
-                match collect_replay_upload(body, route.options.client_read_idle).await {
-                    Ok(collected) => BodyPlan::Replay(collected),
-                    Err(StatusCode::REQUEST_TIMEOUT) => {
+                match timeout(
+                    upload_timeout,
+                    collect_replay_upload(body, route.options.client_read_idle),
+                )
+                .await
+                {
+                    Ok(Ok(collected)) => BodyPlan::Replay(collected),
+                    Ok(Err(StatusCode::REQUEST_TIMEOUT)) | Err(_) => {
                         return upload_timeout_reply(downstream_h2);
                     }
-                    Err(status) => return reply(status),
+                    Ok(Err(status)) => return reply(status),
                 }
             } else {
                 attempts.truncate(1);
@@ -1201,10 +1213,6 @@ impl Proxy {
         if let BodyPlan::Stream(Some(body)) = &mut body_plan {
             body.inspected = inspected;
         }
-        let deadline = route
-            .options
-            .response_header_timeout
-            .unwrap_or(self.response_header_timeout);
         let active = route.health.is_some();
         let clients = route
             .options
@@ -1237,7 +1245,7 @@ impl Proxy {
                 .path_and_query(upstream_path)
                 .build()
                 .expect("validated authority and origin-form target");
-            let (body, idle_alarm) = body_plan.take_body(route.options.client_read_idle);
+            let (body, upload_event) = body_plan.take_body(route.options.client_read_idle);
             let request = Request::from_parts(parts, body);
             let pending = if handshake.is_some() {
                 clients.upgrade_client.request(request)
@@ -1246,15 +1254,24 @@ impl Proxy {
             } else {
                 clients.client.request(request)
             };
-            let pending = timeout(deadline, pending);
-            let result = if let Some(alarm) = idle_alarm {
+            let result = if let Some(upload_event) = upload_event {
+                let upload_deadline = time::Instant::now() + upload_timeout;
+                tokio::pin!(pending);
                 tokio::select! {
                     biased;
-                    Ok(()) = alarm => return upload_timeout_reply(downstream_h2),
-                    result = pending => result,
+                    event = upload_event => match event {
+                        Ok(UploadEvent::Complete(at)) if at <= upload_deadline => {
+                            time::timeout_at(at + header_timeout, pending).await
+                        }
+                        Ok(UploadEvent::Idle) => return upload_timeout_reply(downstream_h2),
+                        // A dropped body is not a completed upload. Keep the
+                        // original cap while the backend response or error arrives.
+                        _ => time::timeout_at(upload_deadline, pending).await,
+                    },
+                    result = time::timeout_at(upload_deadline, &mut pending) => result,
                 }
             } else {
-                pending.await
+                timeout(header_timeout, pending).await
             };
             match result {
                 Ok(Ok(response)) => {
@@ -2042,16 +2059,16 @@ impl BodyPlan {
     fn take_body(
         &mut self,
         read_idle: Option<Duration>,
-    ) -> (RequestBody, Option<oneshot::Receiver<()>>) {
+    ) -> (RequestBody, Option<oneshot::Receiver<UploadEvent>>) {
         let body = match self {
             Self::Stream(slot) => {
                 let body = slot.take().expect("streaming bodies are single-shot");
-                if let Some(idle) = read_idle.filter(|_| !body.is_end_stream()) {
+                if !body.is_end_stream() {
                     let (signal, alarm) = oneshot::channel();
                     return (
-                        RequestBody::IdleUpload(Box::new(IdleUploadBody {
+                        RequestBody::Upload(Box::new(UploadBody {
                             body,
-                            idle,
+                            idle: read_idle,
                             signal: Some(signal),
                             timer: None,
                             waiting: false,
@@ -2279,15 +2296,20 @@ impl Body for IdleOriginBody {
     }
 }
 
-pub(crate) struct IdleUploadBody {
+enum UploadEvent {
+    Complete(time::Instant),
+    Idle,
+}
+
+pub(crate) struct UploadBody {
     body: DataBody,
-    idle: Duration,
-    signal: Option<oneshot::Sender<()>>,
+    idle: Option<Duration>,
+    signal: Option<oneshot::Sender<UploadEvent>>,
     timer: Option<Pin<Box<Sleep>>>,
     waiting: bool,
 }
 
-impl IdleUploadBody {
+impl UploadBody {
     fn poll_frame(
         &mut self,
         cx: &mut Context<'_>,
@@ -2296,15 +2318,26 @@ impl IdleUploadBody {
             return Poll::Ready(None);
         }
         let frame = Pin::new(&mut self.body).poll_frame(cx);
-        if frame.is_ready() {
+        if let Poll::Ready(frame) = frame {
             self.waiting = false;
-            return frame.map(|frame| frame.map(|result| result.map_err(Into::into)));
+            // Known-length bodies may not be polled again after the last
+            // frame. Unknown lengths and retained trailers use the EOF poll.
+            if (frame.is_none()
+                || (frame.as_ref().is_some_and(Result::is_ok) && self.body.is_end_stream()))
+                && let Some(signal) = self.signal.take()
+            {
+                let _ = signal.send(UploadEvent::Complete(time::Instant::now()));
+            }
+            return Poll::Ready(frame.map(|result| result.map_err(Into::into)));
         }
+        let Some(idle) = self.idle else {
+            return Poll::Pending;
+        };
         // Arm the timer only while Hyper wants a frame from the visitor.
         // Backend backpressure leaves the application timer unarmed.
         if !self.waiting {
             self.waiting = true;
-            let deadline = time::Instant::now() + self.idle;
+            let deadline = time::Instant::now() + idle;
             if let Some(timer) = &mut self.timer {
                 timer.as_mut().reset(deadline);
             } else {
@@ -2315,7 +2348,7 @@ impl IdleUploadBody {
         if timer.as_mut().poll(cx).is_ready()
             && let Some(signal) = self.signal.take()
         {
-            let _ = signal.send(());
+            let _ = signal.send(UploadEvent::Idle);
             // Never send a successful end-of-body for a truncated upload.
             return Poll::Ready(Some(Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -2339,7 +2372,7 @@ impl Body for RequestBody {
             Self::Data(inner) => Pin::new(inner)
                 .poll_frame(cx)
                 .map(|frame| frame.map(|result| result.map_err(Into::into))),
-            Self::IdleUpload(inner) => inner.poll_frame(cx),
+            Self::Upload(inner) => inner.poll_frame(cx),
             Self::Replay(inner) => Pin::new(inner)
                 .poll_frame(cx)
                 .map(|frame| frame.map(|result| result.map_err(Into::into))),
@@ -2353,7 +2386,7 @@ impl Body for RequestBody {
     fn is_end_stream(&self) -> bool {
         match self {
             Self::Data(inner) => inner.is_end_stream(),
-            Self::IdleUpload(inner) => inner.body.is_end_stream(),
+            Self::Upload(inner) => inner.body.is_end_stream(),
             Self::Replay(inner) => inner.sent,
             Self::Empty(inner) => inner.is_end_stream(),
         }
@@ -2362,7 +2395,7 @@ impl Body for RequestBody {
     fn size_hint(&self) -> SizeHint {
         match self {
             Self::Data(inner) => inner.size_hint(),
-            Self::IdleUpload(inner) => inner.body.size_hint(),
+            Self::Upload(inner) => inner.body.size_hint(),
             Self::Replay(inner) => inner.size_hint(),
             Self::Empty(inner) => inner.size_hint(),
         }
