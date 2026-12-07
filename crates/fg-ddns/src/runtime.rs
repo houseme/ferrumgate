@@ -31,6 +31,7 @@ use std::{
 
 use fg_core::events::{Event, EventBus, Kind};
 use fg_dns::{ProviderError, UpsertAction, http::OutboundHttp};
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use tokio::{
     sync::{Notify, RwLock as AsyncRwLock, watch},
@@ -153,6 +154,8 @@ pub struct RecordState {
     pub action: Option<&'static str>,
     pub error: Option<String>,
     pub skip_reason: Option<String>,
+    /// Binds the comparison value to the destination that actually accepted it.
+    synced_destination: Option<[u8; 32]>,
 }
 
 /// Read-only status of one record for the management API.
@@ -360,8 +363,17 @@ async fn perform_triggered_round(
         stun: &|rule, part| stun.and_then(|lookup| lookup(rule, part)),
     };
     let force_interval = time::Duration::seconds(i64::from(task.force_interval));
+    let provider_destination = provider_destination(task);
     let mut retry_not_before = None;
     for record in task.records.iter().filter(|record| record.enable) {
+        let destination = record_destination(&provider_destination, record);
+        let record_state = state.records.entry(record.key.clone()).or_default();
+        if record_state
+            .synced_destination
+            .is_some_and(|synced| synced != destination)
+        {
+            *record_state = RecordState::default();
+        }
         let template = if record.value.is_empty() {
             match record.typ {
                 crate::model::RecordType::A => Some("{ipv4Addr}"),
@@ -373,11 +385,7 @@ async fn perform_triggered_round(
         };
         let Some(template) = template.filter(|template| !template.is_empty()) else {
             push_skip(&mut outcome, record, "记录值为空");
-            state
-                .records
-                .entry(record.key.clone())
-                .or_default()
-                .skip_reason = Some("记录值为空".to_owned());
+            record_state.skip_reason = Some("记录值为空".to_owned());
             continue;
         };
         let value = match vars::expand_value(template, &value_ctx) {
@@ -385,16 +393,12 @@ async fn perform_triggered_round(
             Err(error) => {
                 let reason = error.to_string();
                 push_skip(&mut outcome, record, &reason);
-                state
-                    .records
-                    .entry(record.key.clone())
-                    .or_default()
-                    .skip_reason = Some(reason);
+                record_state.skip_reason = Some(reason);
                 continue;
             }
         };
-        let record_state = state.records.entry(record.key.clone()).or_default();
-        let unchanged = !record_state.value.is_empty()
+        let unchanged = record_state.synced_destination == Some(destination)
+            && !record_state.value.is_empty()
             && remote::same_value(record.typ, &record_state.value, &value);
         let forced = task.force_interval > 0
             && record_state
@@ -410,6 +414,7 @@ async fn perform_triggered_round(
             Ok(action) => {
                 record_state.value = value.clone();
                 record_state.synced_at = Some(now);
+                record_state.synced_destination = Some(destination);
                 record_state.action = Some(action.as_str());
                 record_state.error = None;
                 record_state.skip_reason = None;
@@ -476,6 +481,47 @@ async fn perform_triggered_round(
     )
     .await;
     outcome
+}
+
+fn provider_destination(task: &Task) -> Sha256 {
+    let mut digest = Sha256::new();
+    hash_destination_fields(
+        &mut digest,
+        [
+            &task.provider,
+            &task.credentials.id,
+            &task.credentials.secret,
+        ]
+        .map(String::as_str),
+    );
+    digest.update((task.credentials.extra.len() as u64).to_be_bytes());
+    for (name, value) in &task.credentials.extra {
+        hash_destination_fields(&mut digest, [name.as_str(), value.as_str()]);
+    }
+    digest
+}
+
+fn record_destination(provider: &Sha256, record: &crate::model::Record) -> [u8; 32] {
+    let mut digest = provider.clone();
+    let zone = record.zone.trim().to_ascii_lowercase();
+    let owner = remote::normalized_sub(&record.sub);
+    hash_destination_fields(
+        &mut digest,
+        [
+            zone.as_str(),
+            owner.as_str(),
+            record.typ.as_str(),
+            record.line.trim(),
+        ],
+    );
+    digest.finalize().into()
+}
+
+fn hash_destination_fields<'a>(digest: &mut Sha256, fields: impl IntoIterator<Item = &'a str>) {
+    for field in fields {
+        digest.update((field.len() as u64).to_be_bytes());
+        digest.update(field.as_bytes());
+    }
 }
 
 fn family_addr(state: &TaskState, family: Family) -> Option<IpAddr> {
@@ -750,6 +796,24 @@ impl Scheduler {
             .expect("states lock")
             .iter()
             .map(|(key, state)| (key.clone(), status_view(state)))
+            .collect()
+    }
+
+    /// Returns prior values eligible for deletion under this exact provider and destination.
+    pub(crate) fn synced_values(&self, task: &Task) -> BTreeMap<String, String> {
+        let states = self.states.read().expect("states lock");
+        let Some(state) = states.get(&task.key) else {
+            return BTreeMap::new();
+        };
+        let provider = provider_destination(task);
+        task.records
+            .iter()
+            .filter_map(|record| {
+                let synced = state.records.get(&record.key)?;
+                (synced.synced_destination == Some(record_destination(&provider, record))
+                    && !synced.value.is_empty())
+                .then(|| (record.key.clone(), synced.value.clone()))
+            })
             .collect()
     }
 

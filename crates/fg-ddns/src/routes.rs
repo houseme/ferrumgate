@@ -34,7 +34,7 @@
 //! | PUT | `/api/ddns/tasks-group` | `{"keys":[…],"group":"…","expected"?:{"name":string,"remark":string,"group":string}}` | `{"ok":true}`; a conditional request must select one key |
 //! | POST | `/api/ddns/tasks-delete` | `{"keys":[…]}` | `{"removed":N}` |
 //! | DELETE | `/api/ddns/tasks/{key}/records/{rec}` | — | `{"removed":1}` — managed staging only supports disabled records |
-//! | POST | `/api/ddns/tasks/{key}/remote-delete` | `{"records":[recKey…]}` | `{"deleted":N}` — provider records first, all-or-nothing; local config untouched |
+//! | POST | `/api/ddns/tasks/{key}/remote-delete` | `{"records":[recKey…]}` | `{"deleted":N}` — validates all destinations before provider calls; local config untouched |
 //! | PUT | `/api/ddns/tasks/{key}/records-layout` | `{"keys":[…]}` full record order, optional `{"groups":{recKey:group}}` | `{"ok":true}` |
 //! | GET | `/api/ddns/tasks/{key}/records` | — | redacted record inventory from the managed runtime snapshot |
 //! | POST | `/api/ddns/tasks/{key}/records` | record draft | `{"key":"…"}` — managed staging of a disabled record for the next restart |
@@ -2755,9 +2755,8 @@ fn find_record_indices<'a>(
     slots.is_empty().then_some(indices)
 }
 
-/// Deletes the provider records for the requested record keys (all-or-
-/// nothing): the local configuration is never touched here — the UI only
-/// removes the records/tasks after this succeeded.
+/// Validates the full batch against synced destinations before deleting
+/// provider records. This operation leaves the local configuration untouched.
 async fn remote_delete(
     state: Arc<RoutesState>,
     path: Result<Path<String>, PathRejection>,
@@ -2771,6 +2770,9 @@ async fn remote_delete(
     };
     if records.is_empty() {
         return Failure::Api(StatusCode::BAD_REQUEST, "records 不能为空".into()).into();
+    }
+    if records.len() > limits::RECORDS_MAX {
+        return Failure::Api(StatusCode::BAD_REQUEST, "删除的解析记录过多".into()).into();
     }
     let Some(hook) = state.delete_remote.clone() else {
         return Failure::Api(
@@ -2789,17 +2791,7 @@ async fn remote_delete(
         else {
             return missing_item().into();
         };
-        let statuses = state.scheduler.statuses();
-        let status = statuses.get(&task_key);
-        let values: BTreeMap<String, String> = status
-            .map(|status| {
-                status
-                    .records
-                    .iter()
-                    .map(|(key, record)| (key.clone(), record.value.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let values = state.scheduler.synced_values(&task);
         (task, values)
     };
     let meta = remote::meta_for(&task.provider);
@@ -2810,15 +2802,12 @@ async fn remote_delete(
         )
         .into();
     };
-    let mut deleted = 0;
+    let mut targets = Vec::with_capacity(records.len());
     for rec_key in &records {
         let Some(record) = task.records.iter().find(|record| &record.key == rec_key) else {
             return missing_item().into();
         };
-        let Some(value) = deleted_values
-            .get(rec_key)
-            .filter(|value| !value.is_empty())
-        else {
+        let Some(value) = deleted_values.get(rec_key) else {
             return Failure::Api(
                 StatusCode::BAD_REQUEST,
                 format!(
@@ -2829,8 +2818,10 @@ async fn remote_delete(
             )
             .into();
         };
-        let dns_record = remote::build_record(Some(meta), &task, record, value);
-        let hook = Arc::clone(&hook);
+        targets.push(remote::build_record(Some(meta), &task, record, value));
+    }
+    let mut deleted = 0;
+    for dns_record in targets {
         match hook(
             task.provider.clone(),
             to_dns_creds(&task.credentials),
@@ -4660,6 +4651,88 @@ mod tests {
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body["error"].as_str().unwrap().contains("不支持删除"));
+    }
+
+    #[tokio::test]
+    async fn remote_delete_requires_a_sync_of_the_current_destination() {
+        const TASK_PATH: &str = "/api/ddns/tasks/task1";
+        const SYNC_PATH: &str = "/api/ddns/tasks/task1/sync";
+        const DELETE_PATH: &str = "/api/ddns/tasks/task1/remote-delete";
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let hook: DeleteRemoteFn = {
+            let deleted = Arc::clone(&deleted);
+            Arc::new(move |_provider, _creds, record| {
+                let deleted = Arc::clone(&deleted);
+                Box::pin(async move {
+                    deleted.lock().expect("delete log").push(record.fqdn());
+                    Ok(1)
+                })
+            })
+        };
+        let (provider_new, calls) = fake_provider_new();
+        let app = harness_with(
+            crate::runtime::Deps {
+                provider_new,
+                ..Default::default()
+            },
+            Some(hook),
+            Arc::clone(&calls),
+        )
+        .await;
+        let mut draft = base_task("task1");
+        draft["forceInterval"] = json!(0);
+        draft["records"].as_array_mut().unwrap().push(json!({
+            "key": "rec000000002", "enable": true,
+            "zone": "example.com", "sub": "second", "typ": "A"
+        }));
+        app.create(draft.clone()).await;
+        assert_eq!(app.send("POST", SYNC_PATH, None).await.0, StatusCode::OK);
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        let oversized = vec!["rec000000001"; limits::RECORDS_MAX + 1];
+        let (status, body) = app
+            .send("POST", DELETE_PATH, Some(json!({"records": oversized})))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(deleted.lock().unwrap().is_empty());
+
+        // Preserve the record key and IP while editing its destination.
+        draft["records"][1]["sub"] = "renamed".into();
+        assert_eq!(
+            app.send("PUT", TASK_PATH, Some(draft.clone())).await.0,
+            StatusCode::OK
+        );
+        let both = json!({"records": ["rec000000001", "rec000000002"]});
+        let (status, body) = app.send("POST", DELETE_PATH, Some(both.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(deleted.lock().unwrap().is_empty(), "reject the full batch");
+
+        assert_eq!(app.send("POST", SYNC_PATH, None).await.0, StatusCode::OK);
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            ["home A 1.2.3.4", "second A 1.2.3.4", "renamed A 1.2.3.4"]
+        );
+
+        // Changing provider credentials also requires a sync under the new
+        // configuration, even though both record values are unchanged.
+        draft["credentials"]["secret"] = "new-fixture-token".into();
+        assert_eq!(
+            app.send("PUT", TASK_PATH, Some(draft)).await.0,
+            StatusCode::OK
+        );
+        let (status, body) = app.send("POST", DELETE_PATH, Some(both.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(deleted.lock().unwrap().is_empty());
+        assert_eq!(app.send("POST", SYNC_PATH, None).await.0, StatusCode::OK);
+        assert_eq!(calls.lock().unwrap().len(), 5);
+
+        assert_eq!(
+            app.send("POST", DELETE_PATH, Some(both)).await,
+            (StatusCode::OK, json!({"deleted": 2}))
+        );
+        assert_eq!(
+            deleted.lock().unwrap().as_slice(),
+            ["home.example.com", "renamed.example.com"]
+        );
     }
 
     #[tokio::test]
