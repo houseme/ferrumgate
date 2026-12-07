@@ -79,6 +79,7 @@ impl LocalDownloads {
     pub(crate) async fn open_archive(
         &self,
         name: &str,
+        expected_revision: Option<String>,
     ) -> Result<(impl AsyncRead + Send + Unpin + use<>, u64), ManagerError> {
         if parse_backup_timestamp(name).is_none() {
             return Err(ManagerError::BadRequest("invalid backup filename".into()));
@@ -88,6 +89,10 @@ impl LocalDownloads {
         let name = name.to_owned();
         let (file, before, permit) = tokio::task::spawn_blocking(move || {
             let (file, before) = open_download_archive(&config_dir, &name, None)?;
+            if expected_revision.is_some_and(|revision| before.archive_revision(&name) != revision)
+            {
+                return Err(ManagerError::ArchiveRevisionChanged);
+            }
             Ok::<_, ManagerError>((file, before, permit))
         })
         .await
@@ -849,11 +854,11 @@ mod tests {
         write_private(&path, b"first archive")?;
         let downloads = LocalDownloads::open(config.path())?;
 
-        let (mut held, length) = downloads.open_archive(NAME).await?;
+        let (mut held, length) = downloads.open_archive(NAME, None).await?;
         assert_eq!(length, 13);
-        let (second, _) = downloads.open_archive(NAME).await?;
+        let (second, _) = downloads.open_archive(NAME, None).await?;
         assert!(matches!(
-            downloads.open_archive(NAME).await,
+            downloads.open_archive(NAME, None).await,
             Err(ManagerError::Conflict(_))
         ));
         assert!(matches!(
@@ -865,7 +870,7 @@ mod tests {
         drop(second);
         fs::remove_file(&path)?;
         write_private(&path, b"replacement")?;
-        let (mut current, _) = downloads.open_archive(NAME).await?;
+        let (mut current, _) = downloads.open_archive(NAME, None).await?;
         let mut original = Vec::new();
         held.read_to_end(&mut original).await?;
         let mut replaced = Vec::new();
@@ -885,7 +890,7 @@ mod tests {
         write_private(&path, b"first archive")?;
         let downloads = LocalDownloads::open(config.path())?;
 
-        let (mut reader, size) = downloads.open_archive(NAME).await?;
+        let (mut reader, size) = downloads.open_archive(NAME, None).await?;
         let mut prefix = vec![0; size as usize - 1];
         reader.read_exact(&mut prefix).await?;
         assert_eq!(prefix, b"first archiv");
@@ -900,7 +905,7 @@ mod tests {
         assert_eq!(last, [0]);
         drop(reader);
 
-        let (mut reader, size) = downloads.open_archive(NAME).await?;
+        let (mut reader, size) = downloads.open_archive(NAME, None).await?;
         writer.set_len(3)?;
         let mut bytes = Vec::new();
         assert_eq!(
@@ -1026,19 +1031,19 @@ mod tests {
 
         symlink(&target, &path)?;
         assert!(matches!(
-            downloads.open_archive(NAME).await,
+            downloads.open_archive(NAME, None).await,
             Err(ManagerError::NotFound(_))
         ));
         fs::remove_file(&path)?;
         fs::hard_link(&target, &path)?;
         assert!(matches!(
-            downloads.open_archive(NAME).await,
+            downloads.open_archive(NAME, None).await,
             Err(ManagerError::NotFound(_))
         ));
         fs::remove_dir_all(&directory)?;
         symlink(outside.path(), &directory)?;
         assert!(matches!(
-            downloads.open_archive(NAME).await,
+            downloads.open_archive(NAME, None).await,
             Err(ManagerError::NotFound(_))
         ));
         Ok(())

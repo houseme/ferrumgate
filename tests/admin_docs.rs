@@ -1369,6 +1369,8 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
         }
 
         let download = &spec["paths"]["/api/system/backup"]["get"];
+        let local_download_path = "/api/backup/local/{name}";
+        let local_download = &spec["paths"][local_download_path]["get"];
         if modules.contains(&"backup") {
             let admission = &spec["paths"]["/api/backup/run-async"]["post"];
             assert!(admission["requestBody"].is_null());
@@ -1425,6 +1427,18 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
         if cfg!(unix) && modules.contains(&"backup") {
             assert_eq!(download["x-token-allowed"], false);
             assert_eq!(download["x-stream"], true);
+            assert!(markdown.contains(local_download_path));
+            assert_eq!(local_download["x-stream"], true);
+            assert!(local_download["responses"]["409"].is_object());
+            let revision = local_download["parameters"]
+                .as_array()
+                .and_then(|parameters| {
+                    parameters.iter().find(|parameter| {
+                        parameter["in"] == "query" && parameter["name"] == "expectedRevision"
+                    })
+                })
+                .context("missing local archive download revision parameter")?;
+            assert_eq!(revision["required"], false);
             assert_eq!(preflight["x-token-allowed"], false);
             assert_eq!(
                 preflight["x-upload-max-bytes"],
@@ -1493,6 +1507,7 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             }
         } else {
             assert!(download.is_null());
+            assert!(local_download.is_null());
             assert!(preflight.is_null());
             assert!(upload_recheck.is_null());
             assert!(recheck.is_null());

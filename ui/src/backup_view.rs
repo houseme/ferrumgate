@@ -317,7 +317,15 @@ struct BackupEntry {
 impl BackupEntry {
     fn local_download_href(&self, base: Option<&str>) -> Option<String> {
         let base = base.filter(|_| self.target == Some(BackupTarget::Local))?;
-        local_download_href(base, &self.name)
+        let mut href = local_download_href(base, &self.name)?;
+        if let Some(revision) = &self.archive_revision {
+            if !valid_archive_revision(revision) {
+                return None;
+            }
+            href.push_str("?expectedRevision=");
+            href.push_str(revision);
+        }
+        Some(href)
     }
 }
 
@@ -2701,7 +2709,7 @@ mod tests {
 
     #[test]
     fn archive_download_requires_local_list_entries_and_available_route() {
-        let list: BackupList = serde_json::from_str(
+        let mut list: BackupList = serde_json::from_str(
             r#"{
                 "localDownloadAvailable":true,
                 "backups":[
@@ -2724,6 +2732,17 @@ mod tests {
         assert!(list.backups[0].local_download_href(None).is_none());
         assert!(list.backups[1].local_download_href(Some(base)).is_none());
         assert!(list.backups[2].local_download_href(Some(base)).is_none());
+
+        let revision = "ab".repeat(32);
+        list.backups[0].archive_revision = Some(revision.clone());
+        assert_eq!(
+            list.backups[0].local_download_href(Some(base)),
+            Some(format!(
+                "{base}ferrumgate-backup-20261201-000000.zip?expectedRevision={revision}"
+            ))
+        );
+        list.backups[0].archive_revision = Some("has&query=delimiter".to_owned());
+        assert!(list.backups[0].local_download_href(Some(base)).is_none());
     }
 
     #[test]

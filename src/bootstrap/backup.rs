@@ -159,6 +159,15 @@ struct ArchiveVerification {
 
 #[cfg(unix)]
 #[derive(schemars::JsonSchema, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalDownloadQuery {
+    /// Archive revision from the local listing, checked before streaming.
+    #[schemars(length(min = 64, max = 64), regex(pattern = "^[0-9a-f]{64}$"))]
+    expected_revision: Option<String>,
+}
+
+#[cfg(unix)]
+#[derive(schemars::JsonSchema, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UploadPreflightQuery {
     /// Compare the validated archive with the current configuration.
@@ -530,13 +539,44 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                     recheck_status(matches)
                 },
             );
-        mount_restore_candidates(router, &manager).stream_route(
+        mount_restore_candidates(router, &manager).modeled_route(
             Method::GET,
             "/api/backup/local/{name}",
             "Download a local configuration archive",
-            fg_admin::StreamPolicy::WritersOnly,
-            move |axum::extract::Path(name): axum::extract::Path<String>| async move {
-                fg_backup::routes::local_download(&manager, &name)
+            RouteModels::default()
+                .query::<LocalDownloadQuery>()
+                .stream(
+                    fg_admin::StreamPolicy::WritersOnly,
+                    &["application/zip", "application/octet-stream"],
+                )
+                .response_header("cache-control", "Backup downloads are not stored")
+                .error_response(
+                    StatusCode::CONFLICT,
+                    "The archive changed or downloads are busy",
+                ),
+            move |axum::extract::Path(name): axum::extract::Path<String>,
+                  query: Result<Query<LocalDownloadQuery>, QueryRejection>| async move {
+                let no_store = [(axum::http::header::CACHE_CONTROL, "no-store")];
+                let expected_revision = match query {
+                    Ok(Query(query))
+                        if query
+                            .expected_revision
+                            .as_deref()
+                            .is_none_or(valid_archive_revision) =>
+                    {
+                        query.expected_revision
+                    }
+                    _ => {
+                        return (
+                            no_store,
+                            Err(ApiError::new(
+                                StatusCode::BAD_REQUEST,
+                                "expectedRevision must contain 64 lowercase hexadecimal digits",
+                            )),
+                        );
+                    }
+                };
+                let result = fg_backup::routes::local_download(&manager, &name, expected_revision)
                     .await
                     .map_err(|error| match error {
                         ManagerError::BadRequest(_) => {
@@ -548,8 +588,12 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                         ManagerError::Forbidden(_) => {
                             ApiError::new(StatusCode::FORBIDDEN, "backup not accessible")
                         }
+                        ManagerError::ArchiveRevisionChanged => {
+                            ApiError::new(StatusCode::CONFLICT, "backup archive revision changed")
+                        }
                         other => api_error(other),
-                    })
+                    });
+                (no_store, result)
             },
         )
     };

@@ -33,10 +33,17 @@ use crate::{
     runtime::{BackupManager, ManagerError},
 };
 
-/// Opens a named local archive for the host's administrator-session route.
+/// Opens a named local archive, optionally requiring its observed revision.
 #[cfg(unix)]
-pub async fn local_download(manager: &BackupManager, name: &str) -> Result<Response, ManagerError> {
-    let (reader, size) = manager.downloads.open_archive(name).await?;
+pub async fn local_download(
+    manager: &BackupManager,
+    name: &str,
+    expected_revision: Option<String>,
+) -> Result<Response, ManagerError> {
+    let (reader, size) = manager
+        .downloads
+        .open_archive(name, expected_revision)
+        .await?;
     let content_type = if name.ends_with(".enc") {
         "application/octet-stream"
     } else {
@@ -520,8 +527,8 @@ mod tests {
             .await?
             .entry
             .expect("manual run publishes a local archive");
-        let _first_download = local_download(&manager, &entry.name).await?;
-        let _second_download = local_download(&manager, &entry.name).await?;
+        let _first_download = local_download(&manager, &entry.name, None).await?;
+        let _second_download = local_download(&manager, &entry.name, None).await?;
         assert!(matches!(
             download_current(&manager).await,
             Err(ManagerError::Conflict(_))

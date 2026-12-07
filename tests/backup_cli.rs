@@ -663,6 +663,46 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             .await?;
             assert_eq!(response.status, expected);
         }
+
+        let selected_download = |query: &str| -> Result<_> {
+            let mut req = request(Method::GET, &format!("{archive_path}?{query}"), None)?;
+            req.headers_mut().insert(header::COOKIE, admin_cookie.parse()?);
+            Ok(req)
+        };
+        let expected_revision = format!("expectedRevision={revision}");
+        let (response, body) = send_once(address, selected_download(&expected_revision)?).await?;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(body.as_ref(), bytes);
+
+        // Replacing the inode can leave the name, length, contents and mtime unchanged.
+        let replacement = archive.with_file_name(".replacement-download.tmp");
+        let mtime = std::fs::metadata(&archive)?.modified()?;
+        std::fs::copy(&archive, &replacement)?;
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)?
+            .set_modified(mtime)?;
+        std::fs::rename(replacement, &archive)?;
+        assert_eq!(std::fs::metadata(&archive)?.modified()?, mtime);
+        let (response, body) = send_once(address, selected_download(&expected_revision)?).await?;
+        assert_eq!(response.status, StatusCode::CONFLICT);
+        assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
+        assert!(response.headers.get(header::CONTENT_DISPOSITION).is_none());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"error": "backup archive revision changed"})
+        );
+        for invalid in [
+            "expectedRevision=".to_owned(),
+            format!("expectedRevision={}", "A".repeat(64)),
+            format!("{expected_revision}&{expected_revision}"),
+        ] {
+            let (response, _) = send_once(address, selected_download(&invalid)?).await?;
+            assert_eq!(response.status, StatusCode::BAD_REQUEST);
+            assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
+        }
+
         let mut preflight = request(Method::GET, &preflight_path, None)?;
         preflight
             .headers_mut()
@@ -1106,6 +1146,16 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             assert_eq!(operation["x-token-allowed"], false);
             assert_eq!(operation["x-stream"], true);
         }
+        let download = &doc["paths"]["/api/backup/local/{name}"]["get"];
+        assert!(download["responses"]["409"].is_object());
+        assert!(download["parameters"].as_array().is_some_and(|parameters| {
+            parameters.iter().any(|parameter| {
+                parameter["name"] == "expectedRevision"
+                    && parameter["in"] == "query"
+                    && parameter["required"] == false
+                    && parameter["schema"]["pattern"] == "^[0-9a-f]{64}$"
+            })
+        }));
         let local_preflight = &doc["paths"]["/api/backup/local/{name}/preflight"];
         assert_eq!(local_preflight["post"]["x-token-allowed"], false);
         assert_eq!(
