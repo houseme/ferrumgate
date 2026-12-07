@@ -371,6 +371,39 @@ async fn grouped_listener_preflight_checks_each_candidate_without_writing() -> R
         );
         assert_eq!(store.load_raw("portforward")?, saved_bytes);
     }
+
+    // The added primary replaces no listener. An HTTP companion saved on
+    // another listener reserves the same address even before it starts.
+    saved_web["listeners"][0]["tls"] = json!(true);
+    saved_web["listeners"][0]["httpPort"] = json!(port.to_string());
+    saved_web["listeners"][2]["listenIp"] = json!("127.0.0.1");
+    saved_web["listeners"][2]["network"] = json!("tcp4");
+    store.save("webservice", &saved_web)?;
+    let saved_bytes = store.load_raw("webservice")?;
+    let disabled_forward = json!({"module":"portforward","keys":["candidate"],"enable":false});
+    for request in [
+        json!({"candidates":[web("shared")]}),
+        combined(web("shared"), disabled_forward.clone()),
+    ] {
+        let (status, result) = preflight(address, Some(&session), request).await?;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let candidate = &result["results"][0];
+        assert_eq!(candidate["status"], "findings", "{result}");
+        assert_eq!(candidate["risks"][0]["addr"], format!("127.0.0.1:{port}"));
+        assert!(candidate.get("receipt").is_none());
+    }
+    assert_eq!(store.load_raw("webservice")?, saved_bytes);
+
+    saved_web["listeners"][0]["httpPort"] = json!("");
+    store.save("webservice", &saved_web)?;
+    let (status, result) = preflight(
+        address,
+        Some(&session),
+        combined(web("shared"), disabled_forward),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["results"][0]["status"], "checked", "{result}");
     child.kill().await?;
     child.wait().await?;
     Ok(())

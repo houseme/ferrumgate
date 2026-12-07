@@ -90,7 +90,17 @@ fn check_batch_listeners_with(
         batch.enable,
         &batch.keys,
     );
-    let findings = batch_listener_bindings(raw.as_deref(), batch).map(probe);
+    let findings = batch_listener_delta(raw.as_deref(), batch).map(|delta| {
+        let mut delta = delta.unwrap_or_default();
+        let mut findings = super::listener_preflight::exclude_saved_tcp_conflicts(
+            CONFIG,
+            &["listenIp", "port"],
+            &mut delta.added,
+            delta.retained.iter().map(|binding| (CONFIG, binding)),
+        );
+        findings.extend(probe(delta.added));
+        findings
+    });
     if !store
         .raw_matches(CONFIG, raw.as_deref())
         .map_err(|_| internal())?
@@ -106,11 +116,12 @@ fn check_batch_listeners_with(
     })
 }
 
-pub(super) fn batch_listener_bindings(
+pub(super) fn batch_listener_delta(
     raw: Option<&[u8]>,
     batch: BatchEnable,
-) -> Result<Vec<fg_gateway::web::model::ListenerBind>, ApiError> {
-    routes::batch_enable_listeners(parse_listener_config(raw)?, batch).map_err(listener_plan_error)
+) -> Result<Option<routes::ListenerBindingDelta>, ApiError> {
+    routes::batch_enable_listener_delta(parse_listener_config(raw)?, batch)
+        .map_err(listener_plan_error)
 }
 
 pub(super) fn batch_enabled_tcp_bindings(

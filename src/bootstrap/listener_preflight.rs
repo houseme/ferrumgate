@@ -177,6 +177,43 @@ fn shares_fixed_address(
     }
 }
 
+fn supports_dual_stack(kind: Type, protocol: Protocol) -> bool {
+    Socket::new(Domain::IPV6, kind, Some(protocol))
+        .and_then(|socket| socket.only_v6())
+        .is_ok_and(|ipv6_only| !ipv6_only)
+}
+
+/// Socket-only probes cannot see listeners reserved by saved rules this
+/// process has not loaded yet. Filter those conflicts before the bind probe.
+pub(super) fn exclude_saved_tcp_conflicts<'a>(
+    module: &str,
+    fields: &[&str],
+    added: &mut Vec<ListenerBind>,
+    retained: impl Iterator<Item = (&'a str, &'a ListenerBind)> + Clone,
+) -> Vec<PathRisk> {
+    let dual_stack = LazyCell::new(|| supports_dual_stack(Type::STREAM, Protocol::TCP));
+    let mut findings = Vec::new();
+    added.retain(|&binding| {
+        let Some((saved_module, saved)) = retained
+            .clone()
+            .find(|(_, saved)| shares_fixed_address(binding, **saved, || *dual_stack))
+        else {
+            return true;
+        };
+        findings.push(listen_risk(
+            module,
+            fields,
+            binding.address,
+            format!(
+                "TCP: conflicts with saved {saved_module} listener {}",
+                saved.address
+            ),
+        ));
+        false
+    });
+    findings
+}
+
 pub(super) fn check_combined(
     store: &fg_config::ConfigStore,
     candidates: &[ListenerPreflightCandidate; 2],
@@ -225,15 +262,21 @@ fn check_combined_with(
             keys,
             enable,
         } = candidate;
-        let (added, mut retained): (Bindings, Bindings) = match module {
+        let (added, retained): (Bindings, Bindings) = match module {
             Webservice => {
                 let batch = || fg_gateway::web::routes::BatchEnable {
                     keys: keys.clone(),
                     enable: *enable,
                 };
-                let added_tcp = super::web_admin::batch_listener_bindings(raw, batch())?;
-                let desired = super::web_admin::batch_enabled_tcp_bindings(raw, batch())?;
-                ((added_tcp, Vec::new()), (desired, Vec::new()))
+                let (added, retained) = match super::web_admin::batch_listener_delta(raw, batch())?
+                {
+                    Some(delta) => (delta.added, delta.retained),
+                    None => (
+                        Vec::new(),
+                        super::web_admin::batch_enabled_tcp_bindings(raw, batch())?,
+                    ),
+                };
+                ((added, Vec::new()), (retained, Vec::new()))
             }
             Portforward => {
                 let batch = || fg_gateway::l4::portforward::routes::BatchEnable {
@@ -242,19 +285,19 @@ fn check_combined_with(
                 };
                 let (added_tcp, udp) =
                     super::portforward_admin::batch_listener_bindings(raw, batch())?;
-                let (desired_tcp, desired_udp) =
+                let (mut retained_tcp, mut retained_udp) =
                     super::portforward_admin::batch_enabled_addresses(raw, batch())?;
+                retained_tcp.retain(|address| !added_tcp.contains(address));
+                retained_udp.retain(|address| !udp.contains(address));
                 (
                     (added_tcp.into_iter().map(default_family).collect(), udp),
                     (
-                        desired_tcp.into_iter().map(default_family).collect(),
-                        desired_udp,
+                        retained_tcp.into_iter().map(default_family).collect(),
+                        retained_udp,
                     ),
                 )
             }
         };
-        retained.0.retain(|binding| !added.0.contains(binding));
-        retained.1.retain(|address| !added.1.contains(address));
         Ok::<_, ApiError>(CandidateBindings { added, retained })
     };
     let mut compiled = [
@@ -268,12 +311,6 @@ fn check_combined_with(
             .unwrap_or_default()
     });
     // Wildcard listeners without an explicit family use the kernel's default.
-    let supports_dual_stack = |kind, protocol| {
-        Socket::new(Domain::IPV6, kind, Some(protocol))
-            .and_then(|socket| socket.only_v6())
-            .is_ok_and(|ipv6_only| !ipv6_only)
-    };
-    let dual_stack_tcp = LazyCell::new(|| supports_dual_stack(Type::STREAM, Protocol::TCP));
     let dual_stack_udp = LazyCell::new(|| supports_dual_stack(Type::DGRAM, Protocol::UDP));
     let mut check = |index: usize,
                      candidate: Result<_, ApiError>,
@@ -282,30 +319,15 @@ fn check_combined_with(
         let CandidateBindings { mut added, .. } = candidate?;
         let (name, fields) = details(candidates[index].module);
         let (other_name, _) = details(candidates[1 - index].module);
-        let mut findings = Vec::new();
-        // Socket-only probes cannot see addresses reserved by saved rules that
-        // this process has not loaded yet.
-        added.0.retain(|&binding| {
-            if let Some((saved_module, saved)) = other_retained_tcp
+        let mut findings = exclude_saved_tcp_conflicts(
+            name,
+            fields,
+            &mut added.0,
+            other_retained_tcp
                 .iter()
                 .map(|binding| (other_name, binding))
-                .chain(retained.0.iter().map(|binding| (name, binding)))
-                .find(|(_, saved)| shares_fixed_address(binding, **saved, || *dual_stack_tcp))
-            {
-                findings.push(listen_risk(
-                    name,
-                    fields,
-                    binding.address,
-                    format!(
-                        "TCP: conflicts with saved {saved_module} listener {}",
-                        saved.address
-                    ),
-                ));
-                false
-            } else {
-                true
-            }
-        });
+                .chain(retained.0.iter().map(|binding| (name, binding))),
+        );
         added.1.retain(|&address| {
             if let Some(saved) = retained.1.iter().find(|&&saved| {
                 shares_fixed_address(default_family(address), default_family(saved), || {

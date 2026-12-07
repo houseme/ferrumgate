@@ -705,36 +705,52 @@ pub fn batch_enable(
 /// Projects the newly enabled TCP addresses. This validates listener
 /// configuration and topology without building a new Web routing generation.
 pub fn batch_enable_listeners(
+    config: FileConfig,
+    batch: BatchEnable,
+) -> Result<Vec<super::model::ListenerBind>, Failure> {
+    Ok(batch_enable_listener_delta(config, batch)?.map_or_else(Vec::new, |delta| delta.added))
+}
+
+/// TCP bindings grouped by whether their owning listener was already enabled.
+#[derive(Debug, Default)]
+pub struct ListenerBindingDelta {
+    pub added: Vec<super::model::ListenerBind>,
+    pub retained: Vec<super::model::ListenerBind>,
+}
+
+/// Projects both sides of a listener edit, retaining duplicate addresses
+/// when different listeners claim them. An unchanged batch returns `None`.
+pub fn batch_enable_listener_delta(
     mut config: FileConfig,
     BatchEnable { keys, enable }: BatchEnable,
-) -> Result<Vec<super::model::ListenerBind>, Failure> {
+) -> Result<Option<ListenerBindingDelta>, Failure> {
     use super::validate::active_listeners;
 
-    let previous: HashSet<_> = if enable && config.settings.enable {
-        config
-            .listeners
-            .iter()
-            .filter(|listener| listener.enable)
-            .flat_map(tcp_bindings)
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    let previous: HashSet<_> = config
+        .listeners
+        .iter()
+        .filter(|listener| listener.enable)
+        .map(|listener| listener.key.clone())
+        .collect();
     let (_, changed) = batch_enable(&mut config, keys, enable)?;
     if !changed {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     validate_candidate(&config)?;
     let active = active_listeners(config.settings.enable, &config.listeners)
         .map_err(|_| Failure::Api(StatusCode::BAD_REQUEST, "invalid enabled Web configuration"))?;
-    if !enable || !config.settings.enable {
-        return Ok(Vec::new());
+    let mut delta = ListenerBindingDelta::default();
+    if config.settings.enable {
+        for listener in active {
+            let bindings = if previous.contains(&listener.key) {
+                &mut delta.retained
+            } else {
+                &mut delta.added
+            };
+            bindings.extend(tcp_bindings(listener));
+        }
     }
-    Ok(active
-        .into_iter()
-        .flat_map(tcp_bindings)
-        .filter(|binding| !previous.contains(binding))
-        .collect())
+    Ok(Some(delta))
 }
 
 /// Projects the TCP bindings that the saved batch would leave enabled.
