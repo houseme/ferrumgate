@@ -566,10 +566,29 @@ impl AccountManager {
     }
 
     pub fn revoke_all(&self) -> Result<()> {
+        self.advance_session_epoch(None).map(|_| ())
+    }
+
+    /// Revokes all sessions when `token` still identifies the administrator
+    /// at the time of the write. Returns false if the session is no longer valid.
+    pub fn revoke_all_for_session(&self, token: &str) -> Result<bool> {
+        self.advance_session_epoch(Some(token))
+    }
+
+    fn advance_session_epoch(&self, token: Option<&str>) -> Result<bool> {
         let _writer = self.writer.lock().expect("account writer poisoned");
-        let mut next = self.snapshot.load().account.clone();
+        let snapshot = self.snapshot.load();
+        if let Some(token) = token {
+            let now =
+                unix_seconds(SystemTime::now()).context("system clock predates Unix epoch")?;
+            if snapshot.verify_admin(token, now).is_none() {
+                return Ok(false);
+            }
+        }
+        let mut next = snapshot.account.clone();
         next.invalidate_sessions()?;
-        self.save(next)
+        self.save(next)?;
+        Ok(true)
     }
 
     /// Rotates the signing key in a restored account before the recovery copy is published.

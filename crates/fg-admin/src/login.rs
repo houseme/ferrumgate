@@ -252,11 +252,19 @@ impl Sessions {
         Ok(self.cookies.clear())
     }
 
-    async fn revoke(self: Arc<Self>) -> Result<Response, ApiError> {
+    async fn revoke(self: Arc<Self>, headers: HeaderMap) -> Result<Response, ApiError> {
+        let token = admin_token(&headers)?;
         let accounts = self.accounts.clone();
-        self.work(move || accounts.revoke_all())
+        let revoked = self
+            .work(move || accounts.revoke_all_for_session(&token))
             .await?
             .map_err(|_| ApiError::internal())?;
+        if !revoked {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "administrator session required",
+            ));
+        }
         Ok(self.cookies.clear())
     }
 
@@ -400,7 +408,7 @@ pub(super) fn mount(
                 "/api/account/sessions/revoke",
                 "Sign out of every session",
                 RouteModels::default().response::<OkResponse>(),
-                move || revoke.revoke(),
+                move |headers| revoke.revoke(headers),
             )
             .modeled_route(
                 Method::PUT,
@@ -600,4 +608,63 @@ struct PasswordFeedback {
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<&'static str>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Context;
+    use fg_config::ConfigStore;
+
+    #[tokio::test]
+    async fn revoke_all_rechecks_the_admitted_session_before_writing() -> Result<()> {
+        const PASSWORD: &str = "zPw9xK!m7Zr3";
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let (accounts, _) = AccountManager::open(store.clone(), Some(PASSWORD))?;
+        let accounts = Arc::new(accounts);
+        let admitted = accounts.login("admin", PASSWORD)?.context("old session")?;
+        assert!(accounts.identify(&admitted.token).is_some());
+
+        // An earlier revocation and fresh sign-in complete before this
+        // already-authorized request reaches its blocking worker.
+        accounts.revoke_all()?;
+        let fresh = accounts
+            .login("admin", PASSWORD)?
+            .context("fresh session")?;
+        let saved = store.load_raw("account")?;
+        let sessions = Arc::new(Sessions {
+            accounts: accounts.clone(),
+            cookies: SessionCookies::new("", false)?,
+            audit: None,
+            workers: Arc::new(Semaphore::new(1)),
+        });
+        let headers = |token: &str| -> Result<HeaderMap> {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, format!("{COOKIE_NAME}={token}").parse()?);
+            Ok(headers)
+        };
+        let denied = sessions
+            .clone()
+            .revoke(headers(&admitted.token)?)
+            .await
+            .into_response();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        assert!(!denied.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(store.load_raw("account")?, saved);
+        assert!(accounts.identify(&fresh.token).is_some());
+
+        let accepted = sessions
+            .revoke(headers(&fresh.token)?)
+            .await
+            .into_response();
+        assert_eq!(accepted.status(), StatusCode::OK);
+        assert!(
+            accepted.headers()[header::SET_COOKIE]
+                .to_str()?
+                .contains("Max-Age=0")
+        );
+        assert!(accounts.identify(&fresh.token).is_none());
+        Ok(())
+    }
 }
