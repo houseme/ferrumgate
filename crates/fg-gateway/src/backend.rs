@@ -242,12 +242,10 @@ impl BackendPool {
     }
 
     /// The retry plan for one request (WP-23): at most [`MAX_ATTEMPTS`]
-    /// backends, led by the policy pick. Candidates are the available
-    /// primaries (`!active_down` and the passive failure counter is below
-    /// the threshold or its cooldown has expired), falling back to the
-    /// available backups, and finally to every primary — better to try
-    /// than to fail outright. The remaining candidates keep their config
-    /// order behind the lead so a dial failure moves on deterministically.
+    /// backends, led by the policy pick among the available primaries.
+    /// After those primaries, use the available backups to fill the
+    /// remaining budget. If only backups are available, apply the policy
+    /// to them. If none are available, try the primaries again.
     pub fn attempts(&self, active: bool, client: IpAddr) -> Vec<&Backend> {
         let now = if active { 0 } else { self.now_ms() };
         let mut candidates: Vec<&Backend> = self
@@ -255,26 +253,30 @@ impl BackendPool {
             .iter()
             .filter(|backend| self.available(backend, now))
             .collect();
-        if candidates.is_empty() {
+        let has_primary = !candidates.is_empty();
+        if !has_primary {
             candidates = self
                 .backup
                 .iter()
                 .filter(|backend| self.available(backend, now))
                 .collect();
-        }
-        if candidates.is_empty() {
-            candidates = self.primary.iter().collect();
-        }
-        let lead = self.pick(&candidates, client);
-        let mut order = Vec::with_capacity(MAX_ATTEMPTS);
-        order.push(lead);
-        for candidate in candidates {
-            if !order.iter().any(|chosen| std::ptr::eq(*chosen, candidate)) {
-                order.push(candidate);
+            if candidates.is_empty() {
+                candidates = self.primary.iter().collect();
             }
         }
-        order.truncate(MAX_ATTEMPTS);
-        order
+        let lead = self.pick(&candidates, client);
+        let remaining = candidates
+            .into_iter()
+            .filter(|&candidate| !std::ptr::eq(lead, candidate));
+        let backups = self
+            .backup
+            .iter()
+            .filter(|backend| has_primary && self.available(backend, now));
+        std::iter::once(lead)
+            .chain(remaining)
+            .chain(backups)
+            .take(MAX_ATTEMPTS)
+            .collect()
     }
 
     /// Is `backend` in rotation? Mirrors the `select_group` eligibility.
@@ -460,6 +462,7 @@ mod tests {
     fn attempts_never_exceed_three_and_deduplicate() {
         let pool = pool(
             vec![
+                raw(8004, 1, true),
                 raw(8001, 1, false),
                 raw(8002, 1, false),
                 raw(8003, 1, false),
@@ -499,13 +502,13 @@ mod tests {
             vec![raw(8001, 1, false), raw(8002, 1, true)],
             Policy::default(),
         );
-        // A healthy pool only ever plans primaries.
+        // While the primary is available it leads, followed by standby.
         let healthy: Vec<u16> = pool
             .attempts(false, "192.0.2.7".parse().unwrap())
             .iter()
             .map(|backend| port(backend))
             .collect();
-        assert_eq!(healthy, [8001]);
+        assert_eq!(healthy, [8001, 8002]);
 
         // After the passive threshold the backup takes over.
         for _ in 0..FAILURE_THRESHOLD {

@@ -15,7 +15,7 @@
 //! - `least_conn` sends concurrent requests to the less occupied backend;
 //! - `ip_hash` pins one client to one backend;
 //! - `weight=N` and `backup` target lines drive the distribution and the
-//!   backup takes over once every primary is out of rotation.
+//!   backup takes over after the last available primary fails to dial.
 
 use std::{
     convert::Infallible,
@@ -304,7 +304,7 @@ async fn retry_only_on_connect_failure() -> Result<()> {
         "close.test",
         vec![
             format!("127.0.0.1:{}", closing.addr.port()),
-            format!("127.0.0.1:{}", healthy.port),
+            format!("http://127.0.0.1:{} backup", healthy.port),
         ],
         |_| {},
     )])
@@ -420,8 +420,8 @@ async fn weight_and_backup_from_target_lines() -> Result<()> {
             ],
             |_| {},
         ),
-        // The weighted primary is a closed port: three dial failures trip
-        // the passive check before the `backup` line takes over.
+        // The weighted primary is a closed port. The standby serves the
+        // first failed request and keeps serving once the primary cools down.
         site(
             "backup.test",
             vec![
@@ -445,15 +445,11 @@ async fn weight_and_backup_from_target_lines() -> Result<()> {
     }
     assert_eq!(heavy_hits, 6, "weight 3:1 over eight requests");
 
-    for attempt in 1..=3 {
+    for attempt in 1..=4 {
         let (status, body) = get_json(gateway, "backup.test", "/").await?;
-        assert_eq!(status, StatusCode::BAD_GATEWAY, "attempt {attempt}");
-        assert_eq!(body, Value::Null);
+        assert_eq!(status, StatusCode::OK, "request {attempt}");
+        assert_eq!(port(&body), standby.port);
     }
-    assert_eq!(standby.hits.load(Ordering::SeqCst), 0, "backup waits");
-    let (status, body) = get_json(gateway, "backup.test", "/").await?;
-    assert_eq!(status, StatusCode::OK, "the backup serves after the pause");
-    assert_eq!(port(&body), standby.port);
-    assert_eq!(standby.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(standby.hits.load(Ordering::SeqCst), 4);
     Ok(())
 }

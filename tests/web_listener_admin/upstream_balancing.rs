@@ -1,9 +1,79 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use super::*;
 
 const SITE: &str = "/api/webservice/listeners/edge/sites/primary/upstream-balancing";
 const SIBLING: &str = "/api/webservice/listeners/edge/sites/sibling/upstream-balancing";
+
+#[tokio::test]
+async fn upstream_backup_serves_first_dial_failure() -> Result<()> {
+    let primary = common::Origin::http("primary").await?;
+    let backup_hits = Arc::new(AtomicUsize::new(0));
+    let backup = common::Origin::spawn({
+        let backup_hits = Arc::clone(&backup_hits);
+        move |stream| {
+            let backup_hits = Arc::clone(&backup_hits);
+            common::serve_http(stream, move |request| {
+                backup_hits.fetch_add(1, Ordering::Relaxed);
+                async {
+                    assert_eq!(request.method(), Method::POST);
+                    let body = request.into_body().collect().await.expect("backup upload");
+                    hyper::Response::new(full(body.to_bytes()))
+                }
+            })
+        }
+    })
+    .await?;
+    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let closed = closed_port.local_addr()?;
+    let port = free_tcp_ports(1)?[0];
+    let web_address = ([127, 0, 0, 1], port).into();
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save(
+        "webservice",
+        &json!({"settings":{"enable":true},"listeners":[{
+            "key":"edge","enable":true,"listenIp":"127.0.0.1","port":port,"sites":[
+                {"key":"failover","domains":["failover.test"],"siteType":"proxy","targets":[
+                    closed.to_string(), format!("http://{} backup", backup.addr)
+                ]},
+                {"key":"primary","domains":["primary.test"],"siteType":"proxy","targets":[
+                    closed.to_string(), format!("http://{} backup", backup.addr), primary.addr.to_string()
+                ]}
+            ]
+        }]}),
+    )?;
+    let (_child, _logs, _) = start(directory.path()).await.context("start gateway")?;
+    let mut web = http_client(connect(web_address).await?).await?;
+    // Release the reserved port immediately before sending the failed dial.
+    drop(closed_port);
+
+    let (status, body) = get(&mut web, "primary.test", "/")
+        .await
+        .context("try the healthy primary before the standby")?;
+    assert_eq!(status, 200);
+    assert_eq!(body, "primary");
+    assert_eq!(backup_hits.load(Ordering::Relaxed), 0);
+
+    let upload = Bytes::from_static(b"bounded upload");
+    let response = send(
+        &mut web,
+        request(Method::POST, "/", "failover.test", full(upload.clone())),
+    )
+    .await
+    .context("send the bounded upload through standby")?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = timeout(DEADLINE, response.into_body().collect()).await??;
+    assert_eq!(body.to_bytes(), upload);
+    assert_eq!(backup_hits.load(Ordering::Relaxed), 1);
+    Ok(())
+}
 
 async fn distribution(address: SocketAddr) -> Result<BTreeMap<Bytes, usize>> {
     let mut web = http_client(connect(address).await?).await?;
