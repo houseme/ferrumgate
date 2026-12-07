@@ -10,7 +10,8 @@ use axum::{
     http::{HeaderValue, Method, StatusCode},
     response::IntoResponse,
 };
-use fg_admin::{ApiError, ApiJson, ApiRouter, SECRET_MASK};
+use fg_admin::{ApiError, ApiJson, ApiRouter, SECRET_MASK, SettingsState};
+use fg_auth::AccountManager;
 use fg_config::ConfigStore;
 use fg_gateway::certs::{
     index::{activation_preserves_tls, order_preserves_tls},
@@ -22,6 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
+mod local_deployment;
 mod rotation;
 
 const CONFIG: &str = "ssl";
@@ -108,6 +110,7 @@ pub(super) fn mount(
     router: ApiRouter,
     store: Arc<ConfigStore>,
     runtime: Option<fg_gateway::DirectoryCertificates>,
+    direct_admin: Option<(Arc<SettingsState>, Arc<AccountManager>)>,
 ) -> ApiRouter {
     let workers = Arc::new(Semaphore::new(MAX_CERT_CONFIG_WORKERS));
     let (list_store, list_workers) = (store.clone(), workers.clone());
@@ -120,6 +123,13 @@ pub(super) fn mount(
     let (order_store, order_workers) = (store.clone(), workers.clone());
     let (group_store, group_workers) = (store.clone(), workers.clone());
     let (settings_store, settings_workers) = (store.clone(), workers.clone());
+    let router = local_deployment::mount(
+        router,
+        store.clone(),
+        workers.clone(),
+        runtime.clone(),
+        direct_admin,
+    );
     rotation::mount(router, store.clone(), workers.clone())
         .route(Method::GET, CERTS, "List certificate entries", move || {
             with_config(list_store, list_workers, move |_, _, config| {
@@ -544,6 +554,17 @@ fn set_upload_enabled(
 }
 
 fn upload_entry_index(config: &FileConfig, key: &str) -> Result<usize, ApiError> {
+    let index = certificate_entry_index(config, key)?;
+    if config.certs[index].source != CertSource::Upload {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "only the uploaded certificate source is supported",
+        ));
+    }
+    Ok(index)
+}
+
+fn certificate_entry_index(config: &FileConfig, key: &str) -> Result<usize, ApiError> {
     let mut matches = config
         .certs
         .iter()
@@ -563,12 +584,6 @@ fn upload_entry_index(config: &FileConfig, key: &str) -> Result<usize, ApiError>
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "certificate entry not found",
-        ));
-    }
-    if cert.source != CertSource::Upload {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "only the uploaded certificate source is supported",
         ));
     }
     Ok(index)

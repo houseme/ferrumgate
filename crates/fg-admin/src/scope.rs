@@ -252,6 +252,15 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
     }
     let read = matches!(*method, Method::GET | Method::HEAD);
     if *method == Method::POST
+        && module == "ssl"
+        && tail
+            .strip_prefix("certs/")
+            .and_then(|item| item.split_once('/'))
+            .is_some_and(|(key, operation)| !key.is_empty() && operation == "deploy-local")
+    {
+        return Access::SessionOnly;
+    }
+    if *method == Method::POST
         && module == "frp"
         && tail
             .split_once('/')

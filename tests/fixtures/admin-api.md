@@ -100,6 +100,7 @@
 | PUT | `/api/portforward/rules-group` | Change port forwarding rule groups | portforward:write |
 | POST | `/api/portforward/rules-delete` | Delete port forwarding rules | portforward:write |
 | PUT | `/api/portforward/settings` | Replace port forwarding settings | portforward:write |
+| POST | `/api/ssl/certs/{key}/deploy-local` | Queue local ACME certificate deployment recheck from a direct administrator session | !denied |
 | GET | `/api/ssl/certs/{key}/rotation` | Read saved uploaded certificate metadata and its rotation revision | ssl:read |
 | POST | `/api/ssl/certs/{key}/rotation/preview` | Validate uploaded certificate rotation without saving | ssl:write |
 | PUT | `/api/ssl/certs/{key}/rotation` | Stage uploaded certificate PEM against an observed rotation revision | ssl:write |

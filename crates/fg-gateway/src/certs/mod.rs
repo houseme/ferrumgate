@@ -163,6 +163,19 @@ pub struct SslState {
     managed: Option<Arc<crate::acme::Managed>>,
 }
 
+/// Why a certificate deployment recheck could not be scheduled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalDeploymentRequestError {
+    /// No local deployment is active for the selected entry.
+    Unavailable,
+    /// The saved entry no longer matches the running deployment.
+    ConfigurationChanged,
+    /// The current certificate has not been observed by the deployment worker.
+    PendingObservation,
+    /// The request refers to a previous certificate identity.
+    StaleFingerprint,
+}
+
 /// Loads `config_dir/ssl.json` and builds the initial certificate
 /// state. A present-but-broken `ssl.json` fails module initialization;
 /// a failing single entry only excludes itself from the index.
@@ -193,6 +206,17 @@ pub(crate) async fn load_config(
 }
 
 impl SslState {
+    pub(crate) fn request_local_deployment(
+        &self,
+        cert: &Cert,
+        fingerprint: &str,
+    ) -> Result<(), LocalDeploymentRequestError> {
+        self.managed
+            .as_ref()
+            .ok_or(LocalDeploymentRequestError::Unavailable)?
+            .request_local_deployment(cert, fingerprint)
+    }
+
     pub(crate) fn acme_status(
         &self,
         cert: &Cert,

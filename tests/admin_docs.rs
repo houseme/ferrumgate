@@ -123,6 +123,7 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         ("/api/system/upgrade/artifact/stage", "delete"),
         ("/api/system/upgrade/artifact/stage/inspect", "post"),
         ("/api/audit", "get"),
+        ("/api/ssl/certs/{key}/deploy-local", "post"),
         ("/api/webservice/panels/{key}/links", "get"),
         ("/api/webservice/listeners/{key}/port/preview", "post"),
         ("/api/webservice/listeners/{key}/port", "put"),
@@ -234,6 +235,11 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         spec["paths"]["/api/ssl/certs/{key}/rotation/preview"]["post"]["x-upload-max-bytes"],
         4 * 1024 * 1024
     );
+    let deploy = &spec["paths"]["/api/ssl/certs/{key}/deploy-local"]["post"];
+    assert_eq!(deploy["x-upload-max-bytes"], 1024);
+    for status in ["202", "409", "412"] {
+        assert!(deploy["responses"][status].is_object(), "{status}");
+    }
     assert_eq!(
         artifact["requestBody"]["content"]["application/octet-stream"]["schema"]["format"],
         "binary"

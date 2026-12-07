@@ -319,6 +319,10 @@ pub(crate) struct Managed {
     local_deployment: ArcSwapOption<LocalDeploymentObservation>,
     #[cfg(unix)]
     deployment_changed: tokio::sync::Notify,
+    #[cfg(unix)]
+    deployment_requested: tokio::sync::Notify,
+    #[cfg(unix)]
+    pending_deployment: std::sync::Mutex<Option<std::sync::Weak<ManagedCertificate>>>,
     challenges: RwLock<HashMap<String, (String, Bytes)>>,
 }
 
@@ -368,6 +372,65 @@ pub(crate) struct ManagedCertificate {
 }
 
 impl Managed {
+    pub(crate) fn request_local_deployment(
+        &self,
+        cert: &crate::certs::model::Cert,
+        fingerprint: &str,
+    ) -> Result<(), crate::certs::LocalDeploymentRequestError> {
+        use crate::certs::LocalDeploymentRequestError as Error;
+
+        #[cfg(not(unix))]
+        {
+            let _ = (cert, fingerprint);
+            Err(Error::Unavailable)
+        }
+        #[cfg(unix)]
+        {
+            let registration = self
+                .directory_registration
+                .get()
+                .filter(|registration| registration.entry.key == cert.key)
+                .ok_or(Error::Unavailable)?;
+            if !registration.entry.matches_deployments(cert) {
+                return Err(Error::ConfigurationChanged);
+            }
+            if registration.local_targets == 0 {
+                return Err(Error::Unavailable);
+            }
+            let mut pending = self
+                .pending_deployment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let installed = self
+                .certificate
+                .load_full()
+                .ok_or(Error::PendingObservation)?;
+            let Some(certificate) = &installed.directory else {
+                return Err(Error::PendingObservation);
+            };
+            if certificate.info.fingerprint != fingerprint {
+                return Err(Error::StaleFingerprint);
+            }
+            let identity = Arc::downgrade(&installed);
+            if !self
+                .local_deployment
+                .load()
+                .as_ref()
+                .is_some_and(|observation| observation.identity.ptr_eq(&identity))
+            {
+                return Err(Error::PendingObservation);
+            }
+            if !pending
+                .as_ref()
+                .is_some_and(|queued| queued.ptr_eq(&identity))
+            {
+                *pending = Some(identity);
+                self.deployment_requested.notify_one();
+            }
+            Ok(())
+        }
+    }
+
     pub fn register_directory(&self, config: &AcmeConfig, prepared: bool) {
         if let Some(entry) = &config.directory_entry {
             let _ = self.directory_registration.set(DirectoryRegistration {
@@ -1026,14 +1089,23 @@ impl AcmeConfig {
         if self.deploy.is_empty() {
             return;
         }
+        let mut requested = None;
         loop {
-            if let Err(error) = self.reconcile_deployments(&managed, &lock).await {
+            if let Err(error) = self
+                .reconcile_deployments(&managed, &lock, requested.as_ref())
+                .await
+            {
                 tracing::warn!(%error, "ACME certificate deployment will retry");
             }
-            tokio::select! {
-                _ = managed.deployment_changed.notified() => {},
-                _ = sleep(Duration::from_secs(3600)) => {},
-            }
+            requested = tokio::select! {
+                _ = managed.deployment_changed.notified() => None,
+                _ = sleep(Duration::from_secs(3600)) => None,
+                _ = managed.deployment_requested.notified() => managed
+                    .pending_deployment
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take(),
+            };
         }
     }
 
@@ -1042,6 +1114,7 @@ impl AcmeConfig {
         &self,
         managed: &Managed,
         lock: &Arc<std::fs::File>,
+        requested: Option<&std::sync::Weak<ManagedCertificate>>,
     ) -> Result<()> {
         if let Some(entry) = &self.directory_entry
             && !crate::certs::read_config(&entry.config_dir)
@@ -1058,6 +1131,9 @@ impl AcmeConfig {
         let Some(installed) = managed.certificate.load_full() else {
             return Ok(());
         };
+        if requested.is_some_and(|expected| !expected.ptr_eq(&Arc::downgrade(&installed))) {
+            return Ok(());
+        }
         let result = self.deploy_identity(&installed, lock).await;
         if self.directory_entry.is_some() && !matches!(result, Ok(None)) {
             managed

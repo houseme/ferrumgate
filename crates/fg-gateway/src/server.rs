@@ -256,6 +256,18 @@ impl DirectoryCertificates {
         crate::certs::routes::list_view_with_runtime(config, now, self.0.load().certs.as_ref())
     }
 
+    /// Queues a recheck of the currently observed ACME local deployment.
+    pub fn request_local_deployment(
+        &self,
+        cert: &crate::certs::model::Cert,
+        fingerprint: &str,
+    ) -> Result<(), crate::certs::LocalDeploymentRequestError> {
+        self.0
+            .load()
+            .certs
+            .request_local_deployment(cert, fingerprint)
+    }
+
     /// Reports whether the current generation can select a time-valid DNS certificate.
     pub fn has_valid_dns_certificate(&self) -> bool {
         let now = std::time::SystemTime::now();

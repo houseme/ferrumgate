@@ -60,6 +60,20 @@ async fn call_with_headers(
     token: Option<&str>,
     body: Bytes,
 ) -> Result<(StatusCode, header::HeaderMap, Bytes)> {
+    let mut headers = header::HeaderMap::new();
+    if let Some(token) = token {
+        headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
+    }
+    request(address, method, path, headers, body).await
+}
+
+async fn request(
+    address: SocketAddr,
+    method: Method,
+    path: &str,
+    headers: header::HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, header::HeaderMap, Bytes)> {
     timeout(DEADLINE, async {
         let stream = TcpStream::connect(address).await?;
         let (mut sender, connection) =
@@ -73,9 +87,10 @@ async fn call_with_headers(
         if !body.is_empty() {
             request = request.header(header::CONTENT_TYPE, "application/json");
         }
-        if let Some(token) = token {
-            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
-        }
+        request
+            .headers_mut()
+            .context("certificate request headers")?
+            .extend(headers);
         let response = sender.send_request(request.body(Full::new(body))?).await?;
         let (parts, body) = response.into_parts();
         Ok((
@@ -170,8 +185,8 @@ async fn certificate_list_observes_acme_local_deployment_at_the_exact_saved_conf
     let tokens = TokenManager::open(store.clone(), ["ssl".into()], Instant::now())?;
     let (_, read) = tokens.create(
         TokenInput {
-            name: "certificate deployment observer".into(),
-            scopes: vec!["ssl:read".into()],
+            name: "certificate deployment writer token".into(),
+            scopes: vec!["ssl:write".into()],
             disabled: false,
             expires_at: None,
             group: None,
@@ -220,6 +235,83 @@ async fn certificate_list_observes_acme_local_deployment_at_the_exact_saved_conf
         0o600
     );
 
+    let deploy = "/api/ssl/certs/issuer/deploy-local";
+    let expected = || Bytes::from(json!({"fingerprint":fingerprint}).to_string());
+    assert_eq!(
+        call_with_body(admin, Method::POST, deploy, Some(&read), expected())
+            .await?
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, headers, _) = call_with_headers(
+        admin,
+        Method::POST,
+        "/api/login",
+        None,
+        Bytes::from(json!({"username":"operator","password":"Fixture-ssl$123"}).to_string()),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let session = headers[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .context("certificate administrator cookie")?;
+    let mut direct = header::HeaderMap::new();
+    direct.insert(header::COOKIE, session.parse()?);
+    assert_eq!(
+        request(admin, Method::POST, deploy, direct.clone(), expected())
+            .await?
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    direct.insert(header::ORIGIN, format!("http://{admin}").parse()?);
+    assert_eq!(
+        request(
+            admin,
+            Method::POST,
+            deploy,
+            direct.clone(),
+            Bytes::from(json!({"fingerprint":"0".repeat(64)}).to_string()),
+        )
+        .await?
+        .0,
+        StatusCode::PRECONDITION_FAILED
+    );
+
+    let chain = deployed.path().join("current/fullchain.pem");
+    std::fs::remove_file(&chain)?;
+    let (status, _, queued) =
+        request(admin, Method::POST, deploy, direct.clone(), expected()).await?;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&queued)?,
+        json!({"queued":true})
+    );
+    let repaired = timeout(DEADLINE, async {
+        loop {
+            if let Ok(bytes) = std::fs::read(&chain) {
+                let info = fg_gateway::certs::info::CertInfo::parse(std::str::from_utf8(&bytes)?)?;
+                let view = observation().await?;
+                if info.fingerprint == fingerprint
+                    && view["fingerprint"] == fingerprint
+                    && view["verified"] == 1
+                {
+                    return Ok::<_, anyhow::Error>(std::fs::read_link(
+                        deployed.path().join("current"),
+                    )?);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    assert_ne!(repaired, active);
+    assert_eq!(
+        std::fs::read(blocked.path().join("current"))?,
+        b"existing external file"
+    );
+
     config["certs"][0]["deploys"][0]["certName"] = "renamed.crt".into();
     config["certs"][0]["deploys"][0]["keyName"] = "renamed.key".into();
     store.save("ssl", &config)?;
@@ -227,7 +319,16 @@ async fn certificate_list_observes_acme_local_deployment_at_the_exact_saved_conf
         observation().await?,
         json!({"state":"configurationChanged","targets":2})
     );
-    assert_eq!(std::fs::read_link(deployed.path().join("current"))?, active);
+    assert_eq!(
+        request(admin, Method::POST, deploy, direct, expected())
+            .await?
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        std::fs::read_link(deployed.path().join("current"))?,
+        repaired
+    );
     child.kill().await?;
     Ok(())
 }
