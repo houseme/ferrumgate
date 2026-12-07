@@ -28,6 +28,7 @@ const RETENTION_PREVIEW_PATH: &str = "api/backup/retention-preview?details=true"
 const MAX_RETENTION_CANDIDATES: usize = 4096;
 const MAX_RETENTION_COUNT: u32 = 365;
 const MAX_RETENTION_DAYS: u32 = 3650;
+const MAX_RECENT_RUNS: usize = 32;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +40,8 @@ struct BackupStatus {
     #[serde(default)]
     next_run_at: BackupDeadline,
     last_run: Option<BackupRun>,
+    #[serde(default)]
+    recent_runs: Vec<BackupRun>,
 }
 
 impl BackupStatus {
@@ -52,6 +55,13 @@ impl BackupStatus {
         } else {
             &BackupDeadline::Disabled
         }
+    }
+
+    fn recent_run_summaries(&self) -> impl Iterator<Item = String> + '_ {
+        self.recent_runs
+            .iter()
+            .take(MAX_RECENT_RUNS)
+            .map(BackupRun::summary)
     }
 }
 
@@ -1072,6 +1082,18 @@ fn status_details(status: &BackupStatus, manual_running: bool) -> impl IntoView 
         .last_run
         .as_ref()
         .map_or_else(|| "暂无记录".into(), BackupRun::summary);
+    let recent = (!status.recent_runs.is_empty()).then(|| {
+        let runs = status
+            .recent_run_summaries()
+            .map(|run| view! { <li>{run}</li> })
+            .collect_view();
+        view! {
+            <details>
+                <summary>"本次进程的备份运行记录"</summary>
+                <ol>{runs}</ol>
+            </details>
+        }
+    });
     view! {
         <dl class="metrics">
             <div><dt>"生效的备份计划"</dt><dd>{enabled}</dd></div>
@@ -1080,6 +1102,7 @@ fn status_details(status: &BackupStatus, manual_running: bool) -> impl IntoView 
             <div><dt>"下次计划运行（读取时，UTC）"</dt><dd>{next}</dd></div>
             <div><dt>"最近一次"</dt><dd>{last}</dd></div>
         </dl>
+        {recent}
     }
 }
 
@@ -2482,6 +2505,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status.schedule.as_deref(), Some("0 3 * * *"));
+        assert_eq!(status.recent_run_summaries().count(), 0);
         let mut run = status.last_run.unwrap();
         assert_eq!(
             run.summary(),
@@ -2490,6 +2514,32 @@ mod tests {
         run.ok = false;
         run.trigger = Some(BackupTrigger::Manual);
         assert_eq!(run.summary(), "手动 · 失败 · 2026-12-01T03:00:05Z");
+    }
+
+    #[test]
+    fn backup_status_displays_bounded_completion_order_without_private_details() {
+        let mut recent = vec![
+            serde_json::json!({
+                "ok": false, "trigger": "manual", "finishedAt": "2026-12-08T03:00:05Z",
+                "entry": null, "error": "private-path"
+            }),
+            serde_json::json!({
+                "ok": true, "trigger": "scheduled", "finishedAt": "2026-12-08T03:00:06Z",
+                "pruned": 1, "entry": {"name": "private-archive.zip"}
+            }),
+        ];
+        recent.resize(MAX_RECENT_RUNS + 1, recent[1].clone());
+        let status: BackupStatus = serde_json::from_value(serde_json::json!({
+            "enabled": true, "running": false, "recentRuns": recent
+        }))
+        .unwrap();
+        let summaries: Vec<_> = status.recent_run_summaries().collect();
+        assert_eq!(summaries.len(), MAX_RECENT_RUNS);
+        assert_eq!(summaries[0], "手动 · 失败 · 2026-12-08T03:00:05Z");
+        assert_eq!(
+            summaries[1],
+            "定时 · 成功 · 2026-12-08T03:00:06Z · 清理 1 份"
+        );
     }
 
     #[test]
