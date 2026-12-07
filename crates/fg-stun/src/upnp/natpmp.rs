@@ -93,6 +93,12 @@ impl std::fmt::Display for NatPmpError {
 
 impl std::error::Error for NatPmpError {}
 
+impl From<std::io::Error> for NatPmpError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.to_string())
+    }
+}
+
 /// Short text for the well-known result codes.
 pub fn result_text(code: u16) -> &'static str {
     match code {
@@ -199,7 +205,15 @@ pub async fn public_address(
     token: &CancellationToken,
 ) -> Result<PublicAddress, NatPmpError> {
     let request = encode_public_address_request();
-    let answer = request_from(local_bind_hint(gateway), gateway, &request, timeout, token).await?;
+    let answer = request_from(
+        local_bind_hint(gateway),
+        gateway,
+        &request,
+        timeout,
+        token,
+        OnCancel::Abort,
+    )
+    .await?;
     parse_public_address_response(&answer)
 }
 
@@ -220,7 +234,15 @@ pub async fn map_port(
         requested_external_port,
         lifetime_secs,
     );
-    let answer = request_from(local_bind_hint(gateway), gateway, &request, timeout, token).await?;
+    let answer = request_from(
+        local_bind_hint(gateway),
+        gateway,
+        &request,
+        timeout,
+        token,
+        OnCancel::Abort,
+    )
+    .await?;
     parse_map_response(&answer, protocol)
 }
 
@@ -259,6 +281,11 @@ fn local_bind_hint(gateway: SocketAddr) -> IpAddr {
     }
 }
 
+pub(super) enum OnCancel {
+    Abort,
+    AwaitGrant,
+}
+
 /// Uses the channel's source IP so the gateway maps the same local host.
 pub(super) async fn request_from(
     local: IpAddr,
@@ -266,32 +293,49 @@ pub(super) async fn request_from(
     request: &[u8],
     timeout: Duration,
     token: &CancellationToken,
+    on_cancel: OnCancel,
 ) -> Result<Vec<u8>, NatPmpError> {
     let exchange = async {
         let socket = UdpSocket::bind(SocketAddr::new(local, 0)).await?;
         socket.connect(gateway).await?;
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(NatPmpError::Cancelled),
+            sent = socket.send(request) => { sent?; }
+        }
         let mut wait = RETRANSMIT_INITIAL;
+        let mut retry_at = Instant::now() + wait;
+        let mut retries_allowed = true;
         let mut buf = [0_u8; 64];
         loop {
-            socket.send(request).await?;
-            let retry_at = Instant::now() + wait;
-            while let Ok(received) = tokio::time::timeout_at(retry_at, socket.recv(&mut buf)).await
-            {
-                let size = received?;
-                if size >= 2 && buf[0] == 0 && buf[1] == request[1] | 0x80 {
-                    return Ok::<_, std::io::Error>(buf[..size].to_vec());
+            tokio::select! {
+                biased;
+                _ = token.cancelled(), if retries_allowed => match on_cancel {
+                    OnCancel::Abort => return Err(NatPmpError::Cancelled),
+                    // An already sent add can succeed at the gateway. Keep its
+                    // receipt within the original deadline so the rule can tear it down.
+                    OnCancel::AwaitGrant => retries_allowed = false,
+                },
+                sent = async {
+                    tokio::time::sleep_until(retry_at).await;
+                    socket.send(request).await
+                }, if retries_allowed => {
+                    sent?;
+                    wait = wait.saturating_mul(2).min(RETRANSMIT_MAX);
+                    retry_at = Instant::now() + wait;
+                }
+                received = socket.recv(&mut buf) => {
+                    let size = received?;
+                    if size >= 2 && buf[0] == 0 && buf[1] == request[1] | 0x80 {
+                        return Ok(buf[..size].to_vec());
+                    }
                 }
             }
-            wait = wait.saturating_mul(2).min(RETRANSMIT_MAX);
         }
     };
-    tokio::select! {
-        biased;
-        _ = token.cancelled() => Err(NatPmpError::Cancelled),
-        result = tokio::time::timeout(timeout, exchange) => result
-            .map_err(|_| NatPmpError::Timeout)?
-            .map_err(|error| NatPmpError::Io(error.to_string())),
-    }
+    tokio::time::timeout(timeout, exchange)
+        .await
+        .map_err(|_| NatPmpError::Timeout)?
 }
 
 #[cfg(test)]

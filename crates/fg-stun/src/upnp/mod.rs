@@ -310,6 +310,7 @@ async fn setup_natpmp(
         &natpmp::encode_public_address_request(),
         timeout,
         token,
+        natpmp::OnCancel::Abort,
     )
     .await?;
     let wan = natpmp::parse_public_address_response(&wan)?;
@@ -326,8 +327,15 @@ async fn setup_natpmp(
         requested,
         natpmp::SUGGESTED_LIFETIME_SECS,
     );
-    let response =
-        natpmp::request_from(target.internal_ip, gateway, &request, timeout, token).await?;
+    let response = natpmp::request_from(
+        target.internal_ip,
+        gateway,
+        &request,
+        timeout,
+        token,
+        natpmp::OnCancel::AwaitGrant,
+    )
+    .await?;
     let answer = natpmp::parse_map_response(&response, target.protocol)?;
     if answer.internal_port != target.channel_port
         || answer.external_port == 0
@@ -370,8 +378,15 @@ async fn teardown_natpmp(
         applied.external_port,
         0,
     );
-    let response =
-        natpmp::request_from(target.internal_ip, gateway, &request, timeout, token).await?;
+    let response = natpmp::request_from(
+        target.internal_ip,
+        gateway,
+        &request,
+        timeout,
+        token,
+        natpmp::OnCancel::Abort,
+    )
+    .await?;
     let answer = natpmp::parse_map_response(&response, target.protocol)?;
     if answer.internal_port != target.channel_port || answer.lifetime_secs != 0 {
         return Err(natpmp::NatPmpError::Malformed("网关未确认释放租约").into());

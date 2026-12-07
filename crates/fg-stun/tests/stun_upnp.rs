@@ -383,6 +383,7 @@ struct NatPmpState {
     mappings: HashMap<u16, u16>,
     lease_limit: Option<u32>,
     reject_mapping: bool,
+    hold_next_grant: Option<(tokio::sync::oneshot::Sender<()>, CancellationToken)>,
 }
 
 impl FakeNatPmp {
@@ -465,6 +466,13 @@ impl FakeNatPmp {
                         out.extend_from_slice(&internal.to_be_bytes());
                         out.extend_from_slice(&external.to_be_bytes());
                         out.extend_from_slice(&lifetime.to_be_bytes());
+                        if lifetime > 0 {
+                            let hold = state_for_task.lock().expect("state").hold_next_grant.take();
+                            if let Some((applied, release)) = hold {
+                                let _ = applied.send(());
+                                release.cancelled().await;
+                            }
+                        }
                         out
                     }
                     _ => vec![0, opcode | 0x80, 0x00, 0x05, 0, 0, 0, 1],
@@ -1123,6 +1131,53 @@ async fn natpmp_mapping_lifecycle_maps_channel_port_and_cleans_up() {
     assert!(cleaned, "mapping was never deleted");
     stun.stop();
     natpmp_server.stop();
+}
+
+#[tokio::test]
+async fn natpmp_shutdown_releases_an_inflight_grant_without_retransmitting() -> anyhow::Result<()> {
+    // With a different gateway WAN address, the gateway chooses the port.
+    // The release must use that granted port from the delayed reply.
+    let gateway = FakeNatPmp::spawn([192, 0, 2, 5], 40_000).await;
+    let stun = FakeStun::udp().await;
+    let (applied, observed) = tokio::sync::oneshot::channel();
+    let release = CancellationToken::new();
+    gateway.state.lock().expect("gateway state").hold_next_grant = Some((applied, release.clone()));
+    let mut rule = channel_rule(false, true);
+    rule.stun_servers = vec![stun.udp_server()];
+    rule.natpmp_gateway = gateway.addr.to_string();
+    let (runtime, drain, mut task) = started(rule).await;
+    tokio::time::timeout(Duration::from_secs(5), observed).await??;
+    assert_eq!(gateway.mappings().len(), 1);
+    let (internal, external) = gateway.mappings()[0];
+    assert_eq!(external, 40_001);
+
+    drain.send(true)?;
+    // Hold the positive reply past the first retransmit interval.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut task)
+            .await
+            .is_err(),
+        "drain returned before the gateway provided the grant"
+    );
+    release.cancel();
+    tokio::time::timeout(Duration::from_secs(10), task).await???;
+
+    let requests = gateway.requests();
+    let port_writes: Vec<_> = requests
+        .iter()
+        .filter(|request| request.len() == 12)
+        .collect();
+    let expected = [
+        natpmp::encode_map_request(Proto::Udp, internal, 0, natpmp::SUGGESTED_LIFETIME_SECS)
+            .to_vec(),
+        natpmp::encode_map_request(Proto::Udp, internal, external, 0).to_vec(),
+    ];
+    assert_eq!(port_writes, expected.iter().collect::<Vec<_>>());
+    assert!(gateway.mappings().is_empty());
+    assert!(runtime.snapshot().entries.is_empty());
+    stun.stop();
+    gateway.stop();
+    Ok(())
 }
 
 #[tokio::test]
