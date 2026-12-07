@@ -213,6 +213,62 @@ async fn grouped_listener_preflight_checks_each_candidate_without_writing() -> R
     .await?;
     assert_eq!(rejected.status(), StatusCode::CONFLICT);
     assert_eq!(store.load_raw("webservice")?, Some(drifted));
+
+    // An edit can leave a saved TCP reservation that the running gateway does
+    // not hold yet. A successful socket bind alone misses this collision.
+    let mut saved_forward: Value = serde_json::from_slice(
+        original_forward
+            .as_deref()
+            .context("forward configuration")?,
+    )?;
+    saved_forward["rules"][0]["enable"] = json!(true);
+    store.save("portforward", &saved_forward)?;
+    let (status, result) = preflight(
+        address,
+        Some(&session),
+        combined(web("shared"), forward.clone()),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["results"][0]["status"], "findings");
+    assert_eq!(
+        result["results"][0]["risks"][0]["addr"],
+        format!("127.0.0.1:{port}")
+    );
+    assert_eq!(
+        result["results"][0]["risks"][0]["error"],
+        format!("TCP: conflicts with saved portforward listener 127.0.0.1:{port}")
+    );
+    assert_eq!(result["results"][1]["status"], "checked");
+
+    let mut disabled_forward = forward.clone();
+    disabled_forward["enable"] = json!(false);
+    let (status, result) = preflight(
+        address,
+        Some(&session),
+        combined(web("shared"), disabled_forward),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["results"][0]["status"], "checked");
+    assert_eq!(result["results"][1]["status"], "checked");
+
+    saved_forward["rules"][0]["enable"] = json!(false);
+    store.save("portforward", &saved_forward)?;
+    let mut saved_web: Value =
+        serde_json::from_slice(&store.load_raw("webservice")?.context("Web configuration")?)?;
+    saved_web["listeners"][2]["enable"] = json!(true);
+    saved_web["listeners"][2]["listenIp"] = json!("0.0.0.0");
+    store.save("webservice", &saved_web)?;
+    let (status, result) =
+        preflight(address, Some(&session), combined(forward, web("shared"))).await?;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["results"][0]["status"], "findings");
+    assert_eq!(
+        result["results"][0]["risks"][0]["error"],
+        format!("TCP: conflicts with saved webservice listener 0.0.0.0:{port}")
+    );
+    assert_eq!(result["results"][1]["status"], "checked");
     child.kill().await?;
     child.wait().await?;
     Ok(())

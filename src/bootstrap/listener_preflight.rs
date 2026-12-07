@@ -116,20 +116,44 @@ fn probe_bindings(
                 Err(error) => error.to_string(),
             }
         };
-        findings.push(PathRisk {
-            kind: RiskKind::ListenUnavailable,
-            hop: 0,
-            module: module.to_owned(),
-            fields: fields.iter().map(|field| (*field).to_owned()).collect(),
-            addr: address.to_string(),
-            error: format!("{name}: {reason}"),
-        });
+        findings.push(listen_risk(
+            module,
+            fields,
+            address,
+            format!("{name}: {reason}"),
+        ));
     }
     findings
 }
 
+fn listen_risk(module: &str, fields: &[&str], address: SocketAddr, error: String) -> PathRisk {
+    PathRisk {
+        kind: RiskKind::ListenUnavailable,
+        hop: 0,
+        module: module.to_owned(),
+        fields: fields.iter().map(|field| (*field).to_owned()).collect(),
+        addr: address.to_string(),
+        error,
+    }
+}
+
 type Bindings = (Vec<(SocketAddr, bool)>, Vec<SocketAddr>);
 type CombinedFindings = [Result<Vec<PathRisk>, ApiError>; 2];
+
+struct CandidateBindings {
+    added: Bindings,
+    retained_tcp: Vec<SocketAddr>,
+}
+
+fn shares_fixed_tcp_address(left: SocketAddr, right: SocketAddr) -> bool {
+    if left.port() == 0 || left.port() != right.port() {
+        return false;
+    }
+    let left = left.ip().to_canonical();
+    let right = right.ip().to_canonical();
+    left.is_ipv4() == right.is_ipv4()
+        && (left == right || left.is_unspecified() || right.is_unspecified())
+}
 
 pub(super) fn check_combined(
     store: &fg_config::ConfigStore,
@@ -173,48 +197,92 @@ fn check_combined_with(
             keys,
             enable,
         } = candidate;
-        match module {
-            Webservice => super::web_admin::batch_listener_bindings(
-                raw,
-                fg_gateway::web::routes::BatchEnable {
+        let (added, mut retained_tcp): (Bindings, Vec<SocketAddr>) = match module {
+            Webservice => {
+                let batch = || fg_gateway::web::routes::BatchEnable {
                     keys: keys.clone(),
                     enable: *enable,
-                },
-            )
-            .map(|tcp| {
+                };
+                let added_tcp = super::web_admin::batch_listener_bindings(raw, batch())?;
+                let desired = super::web_admin::batch_enabled_tcp_bindings(raw, batch())?;
                 (
-                    tcp.into_iter()
-                        .map(|bind| (bind.address, bind.ipv6_only))
-                        .collect(),
-                    Vec::new(),
+                    (
+                        added_tcp
+                            .into_iter()
+                            .map(|bind| (bind.address, bind.ipv6_only))
+                            .collect(),
+                        Vec::new(),
+                    ),
+                    desired.into_iter().map(|bind| bind.address).collect(),
                 )
-            }),
-            Portforward => super::portforward_admin::batch_listener_bindings(
-                raw,
-                fg_gateway::l4::portforward::routes::BatchEnable {
+            }
+            Portforward => {
+                let batch = || fg_gateway::l4::portforward::routes::BatchEnable {
                     keys: keys.clone(),
                     enable: *enable,
-                },
-            )
-            .map(|(tcp, udp)| (tcp.into_iter().map(|addr| (addr, false)).collect(), udp)),
-        }
-    };
-    let findings = [
-        (
-            candidates[0].module,
-            compile(&candidates[0], snapshots[0].1),
-        ),
-        (
-            candidates[1].module,
-            compile(&candidates[1], snapshots[1].1),
-        ),
-    ]
-    .map(|(module, bindings)| {
-        bindings.map(|bindings| {
-            let (name, fields) = details(module);
-            probe(name, fields, bindings)
+                };
+                let (added_tcp, udp) =
+                    super::portforward_admin::batch_listener_bindings(raw, batch())?;
+                let desired = super::portforward_admin::batch_enabled_tcp_addresses(raw, batch())?;
+                (
+                    (
+                        added_tcp.into_iter().map(|addr| (addr, false)).collect(),
+                        udp,
+                    ),
+                    desired,
+                )
+            }
+        };
+        retained_tcp.retain(|retained| !added.0.iter().any(|(addr, _)| addr == retained));
+        Ok::<_, ApiError>(CandidateBindings {
+            added,
+            retained_tcp,
         })
+    };
+    let mut compiled = [
+        compile(&candidates[0], snapshots[0].1),
+        compile(&candidates[1], snapshots[1].1),
+    ];
+    let [first_retained, second_retained] = compiled.each_mut().map(|candidate| {
+        candidate
+            .as_mut()
+            .map(|candidate| std::mem::take(&mut candidate.retained_tcp))
+            .unwrap_or_default()
     });
+    let mut check =
+        |index: usize, candidate: Result<CandidateBindings, ApiError>, retained: &[SocketAddr]| {
+            candidate.map(|candidate| {
+                let (name, fields) = details(candidates[index].module);
+                let (other_name, _) = details(candidates[1 - index].module);
+                let mut added = candidate.added;
+                let mut findings = Vec::new();
+                // A retained address can be saved but not yet loaded. It may bind
+                // successfully in a socket-only probe despite the desired collision.
+                added.0.retain(|(address, _)| {
+                    if let Some(retained) = retained
+                        .iter()
+                        .find(|&&retained| shares_fixed_tcp_address(*address, retained))
+                    {
+                        findings.push(listen_risk(
+                            name,
+                            fields,
+                            *address,
+                            format!("TCP: conflicts with saved {other_name} listener {retained}"),
+                        ));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                findings.extend(probe(name, fields, added));
+                findings
+            })
+        };
+    let [first, second] = compiled;
+    let findings = [
+        check(0, first, &second_retained),
+        check(1, second, &first_retained),
+    ];
     if !store.raw_matches_all(&snapshots).map_err(read_failed)? {
         return Err(ApiError::new(
             StatusCode::CONFLICT,

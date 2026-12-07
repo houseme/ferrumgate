@@ -710,20 +710,12 @@ pub fn batch_enable_listeners(
 ) -> Result<Vec<super::model::ListenerBind>, Failure> {
     use super::validate::active_listeners;
 
-    let bindings = |listener: &Listener| {
-        [
-            listener.binding().ok(),
-            listener.extra_http_binding().ok().flatten(),
-        ]
-        .into_iter()
-        .flatten()
-    };
     let previous: HashSet<_> = if enable && config.settings.enable {
         config
             .listeners
             .iter()
             .filter(|listener| listener.enable)
-            .flat_map(bindings)
+            .flat_map(tcp_bindings)
             .collect()
     } else {
         HashSet::new()
@@ -740,9 +732,33 @@ pub fn batch_enable_listeners(
     }
     Ok(active
         .into_iter()
-        .flat_map(bindings)
+        .flat_map(tcp_bindings)
         .filter(|binding| !previous.contains(binding))
         .collect())
+}
+
+/// Projects the TCP bindings that the saved batch would leave enabled.
+pub fn batch_enabled_tcp_bindings(
+    mut config: FileConfig,
+    BatchEnable { keys, enable }: BatchEnable,
+) -> Result<Vec<super::model::ListenerBind>, Failure> {
+    let (_body, _changed) = batch_enable(&mut config, keys, enable)?;
+    validate_candidate(&config)?;
+    if !config.settings.enable {
+        return Ok(Vec::new());
+    }
+    let listeners = super::validate::active_listeners(true, &config.listeners)
+        .map_err(|_| Failure::Api(StatusCode::BAD_REQUEST, "invalid enabled Web configuration"))?;
+    Ok(listeners.into_iter().flat_map(tcp_bindings).collect())
+}
+
+fn tcp_bindings(listener: &Listener) -> impl Iterator<Item = super::model::ListenerBind> {
+    [
+        listener.binding().ok(),
+        listener.extra_http_binding().ok().flatten(),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// Applies the listener order operation to a candidate snapshot.

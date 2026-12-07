@@ -110,17 +110,32 @@ pub(super) fn batch_listener_bindings(
     raw: Option<&[u8]>,
     batch: BatchEnable,
 ) -> Result<Vec<fg_gateway::web::model::ListenerBind>, ApiError> {
-    let config = raw
+    routes::batch_enable_listeners(parse_listener_config(raw)?, batch).map_err(listener_plan_error)
+}
+
+pub(super) fn batch_enabled_tcp_bindings(
+    raw: Option<&[u8]>,
+    batch: BatchEnable,
+) -> Result<Vec<fg_gateway::web::model::ListenerBind>, ApiError> {
+    routes::batch_enabled_tcp_bindings(parse_listener_config(raw)?, batch)
+        .map_err(listener_plan_error)
+}
+
+fn parse_listener_config(raw: Option<&[u8]>) -> Result<FileConfig, ApiError> {
+    Ok(raw
         .map(serde_json::from_slice::<FileConfig>)
         .transpose()
         .map_err(|_| internal())?
-        .unwrap_or_default();
-    routes::batch_enable_listeners(config, batch).map_err(|error| match error {
+        .unwrap_or_default())
+}
+
+fn listener_plan_error(error: routes::Failure) -> ApiError {
+    match error {
         routes::Failure::Api(status, message) => ApiError::new(status, message),
         routes::Failure::Problems(_) => {
             ApiError::new(StatusCode::BAD_REQUEST, "invalid Web configuration")
         }
-    })
+    }
 }
 
 pub(super) fn mount(
