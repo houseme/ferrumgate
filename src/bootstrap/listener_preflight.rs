@@ -1,9 +1,13 @@
-use std::net::SocketAddr;
+use std::{
+    cell::LazyCell,
+    net::{IpAddr, SocketAddr},
+};
 
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use data_encoding::BASE64URL_NOPAD;
 use fg_admin::{ApiError, ListenerPreflightCandidate, ListenerPreflightModule};
 use fg_core::access_path::{PathRisk, RiskKind};
+use fg_gateway::web::model::ListenerBind;
 use hmac::{KeyInit, Mac, SimpleHmac};
 use sha2::Sha256;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -137,22 +141,33 @@ fn listen_risk(module: &str, fields: &[&str], address: SocketAddr, error: String
     }
 }
 
-type Bindings = (Vec<(SocketAddr, bool)>, Vec<SocketAddr>);
+type Bindings = (Vec<ListenerBind>, Vec<SocketAddr>);
 type CombinedFindings = [Result<Vec<PathRisk>, ApiError>; 2];
 
 struct CandidateBindings {
     added: Bindings,
-    retained_tcp: Vec<SocketAddr>,
+    retained_tcp: Vec<ListenerBind>,
 }
 
-fn shares_fixed_tcp_address(left: SocketAddr, right: SocketAddr) -> bool {
-    if left.port() == 0 || left.port() != right.port() {
+fn shares_fixed_tcp_address(
+    left: ListenerBind,
+    right: ListenerBind,
+    default_dual_stack: impl FnOnce() -> bool,
+) -> bool {
+    if left.address.port() == 0 || left.address.port() != right.address.port() {
         return false;
     }
-    let left = left.ip().to_canonical();
-    let right = right.ip().to_canonical();
-    left.is_ipv4() == right.is_ipv4()
-        && (left == right || left.is_unspecified() || right.is_unspecified())
+    let left_ip = left.address.ip().to_canonical();
+    let right_ip = right.address.ip().to_canonical();
+    match (left_ip, right_ip) {
+        (IpAddr::V6(ip), IpAddr::V4(_)) => {
+            ip.is_unspecified() && !left.ipv6_only && default_dual_stack()
+        }
+        (IpAddr::V4(_), IpAddr::V6(ip)) => {
+            ip.is_unspecified() && !right.ipv6_only && default_dual_stack()
+        }
+        _ => left_ip == right_ip || left_ip.is_unspecified() || right_ip.is_unspecified(),
+    }
 }
 
 pub(super) fn check_combined(
@@ -161,7 +176,13 @@ pub(super) fn check_combined(
 ) -> Result<CombinedFindings, ApiError> {
     let mut held = Vec::new();
     check_combined_with(store, candidates, |module, fields, (tcp, udp)| {
-        probe_bindings(&mut held, module, fields, tcp, udp)
+        probe_bindings(
+            &mut held,
+            module,
+            fields,
+            tcp.into_iter().map(|bind| (bind.address, bind.ipv6_only)),
+            udp,
+        )
     })
 }
 
@@ -197,7 +218,7 @@ fn check_combined_with(
             keys,
             enable,
         } = candidate;
-        let (added, mut retained_tcp): (Bindings, Vec<SocketAddr>) = match module {
+        let (added, mut retained_tcp): (Bindings, Vec<ListenerBind>) = match module {
             Webservice => {
                 let batch = || fg_gateway::web::routes::BatchEnable {
                     keys: keys.clone(),
@@ -205,16 +226,7 @@ fn check_combined_with(
                 };
                 let added_tcp = super::web_admin::batch_listener_bindings(raw, batch())?;
                 let desired = super::web_admin::batch_enabled_tcp_bindings(raw, batch())?;
-                (
-                    (
-                        added_tcp
-                            .into_iter()
-                            .map(|bind| (bind.address, bind.ipv6_only))
-                            .collect(),
-                        Vec::new(),
-                    ),
-                    desired.into_iter().map(|bind| bind.address).collect(),
-                )
+                ((added_tcp, Vec::new()), desired)
             }
             Portforward => {
                 let batch = || fg_gateway::l4::portforward::routes::BatchEnable {
@@ -224,16 +236,17 @@ fn check_combined_with(
                 let (added_tcp, udp) =
                     super::portforward_admin::batch_listener_bindings(raw, batch())?;
                 let desired = super::portforward_admin::batch_enabled_tcp_addresses(raw, batch())?;
+                let binding = |address| ListenerBind {
+                    address,
+                    ipv6_only: false,
+                };
                 (
-                    (
-                        added_tcp.into_iter().map(|addr| (addr, false)).collect(),
-                        udp,
-                    ),
-                    desired,
+                    (added_tcp.into_iter().map(binding).collect(), udp),
+                    desired.into_iter().map(binding).collect(),
                 )
             }
         };
-        retained_tcp.retain(|retained| !added.0.iter().any(|(addr, _)| addr == retained));
+        retained_tcp.retain(|retained| !added.0.contains(retained));
         Ok::<_, ApiError>(CandidateBindings {
             added,
             retained_tcp,
@@ -249,35 +262,40 @@ fn check_combined_with(
             .map(|candidate| std::mem::take(&mut candidate.retained_tcp))
             .unwrap_or_default()
     });
-    let mut check =
-        |index: usize, candidate: Result<CandidateBindings, ApiError>, retained: &[SocketAddr]| {
-            candidate.map(|candidate| {
-                let (name, fields) = details(candidates[index].module);
-                let (other_name, _) = details(candidates[1 - index].module);
-                let mut added = candidate.added;
-                let mut findings = Vec::new();
-                // A retained address can be saved but not yet loaded. It may bind
-                // successfully in a socket-only probe despite the desired collision.
-                added.0.retain(|(address, _)| {
-                    if let Some(retained) = retained
-                        .iter()
-                        .find(|&&retained| shares_fixed_tcp_address(*address, retained))
-                    {
-                        findings.push(listen_risk(
-                            name,
-                            fields,
-                            *address,
-                            format!("TCP: conflicts with saved {other_name} listener {retained}"),
-                        ));
-                        false
-                    } else {
-                        true
-                    }
-                });
-                findings.extend(probe(name, fields, added));
-                findings
-            })
-        };
+    // TCP wildcard listeners without an explicit family use the kernel's default.
+    let default_dual_stack = LazyCell::new(|| {
+        Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))
+            .and_then(|socket| socket.only_v6())
+            .is_ok_and(|ipv6_only| !ipv6_only)
+    });
+    let mut check = |index: usize, candidate: Result<_, ApiError>, retained: &[ListenerBind]| {
+        let CandidateBindings { mut added, .. } = candidate?;
+        let (name, fields) = details(candidates[index].module);
+        let (other_name, _) = details(candidates[1 - index].module);
+        let mut findings = Vec::new();
+        // A retained address can be saved but not yet loaded. It may bind
+        // successfully in a socket-only probe despite the desired collision.
+        added.0.retain(|&binding| {
+            if let Some(retained) = retained.iter().find(|&&retained| {
+                shares_fixed_tcp_address(binding, retained, || *default_dual_stack)
+            }) {
+                findings.push(listen_risk(
+                    name,
+                    fields,
+                    binding.address,
+                    format!(
+                        "TCP: conflicts with saved {other_name} listener {}",
+                        retained.address
+                    ),
+                ));
+                false
+            } else {
+                true
+            }
+        });
+        findings.extend(probe(name, fields, added));
+        Ok(findings)
+    };
     let [first, second] = compiled;
     let findings = [
         check(0, first, &second_retained),
@@ -347,6 +365,32 @@ mod tests {
                 result.expect_err("drifted snapshots").status,
                 StatusCode::CONFLICT
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn saved_wildcard_overlap_uses_the_ipv6_bind_policy_in_either_order() -> anyhow::Result<()> {
+        let ipv4 = ListenerBind {
+            address: "127.0.0.1:12345".parse()?,
+            ipv6_only: false,
+        };
+        for (ipv6_only, default_dual_stack, overlaps) in [
+            (false, true, true),
+            (true, true, false),
+            (false, false, false),
+        ] {
+            let ipv6 = ListenerBind {
+                address: "[::]:12345".parse()?,
+                ipv6_only,
+            };
+            for (left, right) in [(ipv4, ipv6), (ipv6, ipv4)] {
+                assert_eq!(
+                    shares_fixed_tcp_address(left, right, || default_dual_stack),
+                    overlaps,
+                    "{left:?} and {right:?} with dual-stack default {default_dual_stack}"
+                );
+            }
         }
         Ok(())
     }

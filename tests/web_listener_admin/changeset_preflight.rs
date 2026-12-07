@@ -260,8 +260,12 @@ async fn grouped_listener_preflight_checks_each_candidate_without_writing() -> R
     saved_web["listeners"][2]["enable"] = json!(true);
     saved_web["listeners"][2]["listenIp"] = json!("0.0.0.0");
     store.save("webservice", &saved_web)?;
-    let (status, result) =
-        preflight(address, Some(&session), combined(forward, web("shared"))).await?;
+    let (status, result) = preflight(
+        address,
+        Some(&session),
+        combined(forward.clone(), web("shared")),
+    )
+    .await?;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(result["results"][0]["status"], "findings");
     assert_eq!(
@@ -269,6 +273,70 @@ async fn grouped_listener_preflight_checks_each_candidate_without_writing() -> R
         format!("TCP: conflicts with saved webservice listener 0.0.0.0:{port}")
     );
     assert_eq!(result["results"][1]["status"], "checked");
+
+    match std::net::TcpListener::bind("[::1]:0") {
+        Ok(_) => {
+            use socket2::{Domain, Protocol, Socket, Type};
+
+            let default_dual_stack =
+                !Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?.only_v6()?;
+            for (network, ip, overlaps) in [
+                ("tcp", "::", default_dual_stack),
+                ("tcp6", "::", false),
+                ("tcp", "::1", false),
+            ] {
+                saved_web["listeners"][2]["network"] = json!(network);
+                saved_web["listeners"][2]["listenIp"] = json!(ip);
+                store.save("webservice", &saved_web)?;
+                let (status, result) = preflight(
+                    address,
+                    Some(&session),
+                    combined(forward.clone(), web("shared")),
+                )
+                .await?;
+                assert_eq!(status, StatusCode::OK, "{result}");
+                assert_eq!(result["results"][1]["status"], "checked");
+                let added = &result["results"][0];
+                if overlaps {
+                    assert_eq!(added["status"], "findings", "{result}");
+                    assert_eq!(
+                        added["risks"][0]["error"],
+                        format!("TCP: conflicts with saved webservice listener [::]:{port}")
+                    );
+                } else {
+                    assert_eq!(added["status"], "checked", "{result}");
+                }
+            }
+
+            saved_web["listeners"][2]["enable"] = json!(false);
+            saved_web["listeners"][2]["network"] = json!("tcp4");
+            saved_web["listeners"][2]["listenIp"] = json!("127.0.0.1");
+            store.save("webservice", &saved_web)?;
+            saved_forward["rules"][0]["enable"] = json!(true);
+            saved_forward["rules"][0]["listen_address"] = json!("::");
+            store.save("portforward", &saved_forward)?;
+            let (status, result) =
+                preflight(address, Some(&session), combined(forward, web("shared"))).await?;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            assert_eq!(result["results"][0]["status"], "checked");
+            let added = &result["results"][1];
+            if default_dual_stack {
+                assert_eq!(added["status"], "findings", "{result}");
+                assert_eq!(
+                    added["risks"][0]["error"],
+                    format!("TCP: conflicts with saved portforward listener [::]:{port}")
+                );
+            } else {
+                assert_eq!(added["status"], "checked", "{result}");
+            }
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::AddrNotAvailable
+            ) => {}
+        Err(error) => return Err(error.into()),
+    }
     child.kill().await?;
     child.wait().await?;
     Ok(())
