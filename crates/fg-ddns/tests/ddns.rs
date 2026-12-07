@@ -297,6 +297,46 @@ async fn configured_task_timeout_covers_the_provider_response_body() {
 }
 
 #[tokio::test]
+async fn callback_retry_after_is_measured_from_the_rate_limit_response() {
+    let clock = Arc::new(Mutex::new(time::macros::datetime!(2026-01-01 00:00:00 UTC)));
+    let (url, fixture) = spawn_fake({
+        let clock = Arc::clone(&clock);
+        move |request| {
+            assert!(request.starts_with("GET /update "));
+            *clock.lock().expect("clock") += time::Duration::seconds(20);
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec()
+        }
+    })
+    .await;
+    let mut task = base_task("unused");
+    task.provider = "callback".to_owned();
+    task.credentials
+        .extra
+        .insert("url".to_owned(), format!("{url}/update"));
+    task.ipv4 = IpSource::default();
+    task.records[0].value = "192.0.2.1".to_owned();
+    let key = task.key.clone();
+    let scheduler = Scheduler::new(
+        Arc::new(RwLock::new(config_with(vec![task], true))),
+        Deps {
+            clock: Some(Arc::new(move || *clock.lock().expect("clock"))),
+            ..Deps::default()
+        },
+    );
+
+    let result = scheduler.sync_now(&key).await;
+    fixture.abort();
+    let SyncNow::Done(round) = result else {
+        panic!("expected a finished round: {result:?}");
+    };
+    assert!(round.failed, "{round:?}");
+    let status = scheduler.status(&key).expect("rate-limited round status");
+    assert_eq!(status.last_check.as_deref(), Some("2026-01-01T00:00:00Z"));
+    assert_eq!(status.next_check.as_deref(), Some("2026-01-01T00:01:20Z"));
+}
+
+#[tokio::test]
 async fn url_source_dials_requested_family() {
     // The fake server listens on IPv4 loopback only: an IPv6 query finds
     // no dialable address of that family and fails instead of returning

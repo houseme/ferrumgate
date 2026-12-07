@@ -12,8 +12,9 @@
 //!
 //! Failure handling: a failed round increments the streak and schedules
 //! the next attempt by the backoff sequence in [`limits::FAILURE_BACKOFF`]
-//! (capped at the task's own interval; a rate-limited provider error with
-//! `Retry-After` wins if larger); a successful round resets the streak.
+//! (capped at the task's own interval). A rate-limited provider can extend
+//! the deadline with `Retry-After`, measured when the round receives the error.
+//! A successful round resets the streak.
 //! Tasks whose load-time validation failed (`loadErr`) are listed in the
 //! status but never started — hand-edited configs must not run with
 //! missing fields — and the problem clears on the next save.
@@ -298,7 +299,6 @@ async fn perform_triggered_round(
     // 1. Fetch the enabled IP sources. A failure fails the round: the
     //    previous address stays in the state for comparison and no
     //    provider call is made.
-    let mut retry_after: Option<Duration> = None;
     for (source, family) in [(&task.ipv4, Family::V4), (&task.ipv6, Family::V6)] {
         if !source.enable {
             set_family(state, family, None);
@@ -329,16 +329,7 @@ async fn perform_triggered_round(
     outcome.ipv6 = state.ipv6;
 
     if outcome.failed {
-        finish_round(
-            task,
-            state,
-            env,
-            &mut outcome,
-            retry_after,
-            now,
-            webhook_rule,
-        )
-        .await;
+        finish_round(task, state, env, &mut outcome, None, now, webhook_rule).await;
         return outcome;
     }
 
@@ -355,16 +346,7 @@ async fn perform_triggered_round(
         Ok(provider) => provider,
         Err(error) => {
             note_failure(&mut outcome, error.to_string());
-            finish_round(
-                task,
-                state,
-                env,
-                &mut outcome,
-                retry_after,
-                now,
-                webhook_rule,
-            )
-            .await;
+            finish_round(task, state, env, &mut outcome, None, now, webhook_rule).await;
             return outcome;
         }
     };
@@ -378,6 +360,7 @@ async fn perform_triggered_round(
         stun: &|rule, part| stun.and_then(|lookup| lookup(rule, part)),
     };
     let force_interval = time::Duration::seconds(i64::from(task.force_interval));
+    let mut retry_not_before = None;
     for record in task.records.iter().filter(|record| record.enable) {
         let template = if record.value.is_empty() {
             match record.typ {
@@ -456,13 +439,12 @@ async fn perform_triggered_round(
                 }
             }
             Err(error) => {
-                if error.kind == fg_dns::ProviderErrorKind::RateLimited {
-                    retry_after = match (retry_after, error.retry_after) {
-                        (Some(a), Some(b)) => Some(a.max(b)),
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
-                    };
+                if error.kind == fg_dns::ProviderErrorKind::RateLimited
+                    && let Some(wait) = error.retry_after
+                    && let Ok(wait) = time::Duration::try_from(wait)
+                    && let Some(deadline) = (env.now)().checked_add(wait)
+                {
+                    retry_not_before = retry_not_before.max(Some(deadline));
                 }
                 let message = error.to_string();
                 record_state.error = Some(message.clone());
@@ -488,7 +470,7 @@ async fn perform_triggered_round(
         state,
         env,
         &mut outcome,
-        retry_after,
+        retry_not_before,
         now,
         webhook_rule,
     )
@@ -580,7 +562,7 @@ async fn finish_round(
     state: &mut TaskState,
     env: &RoundEnv<'_>,
     outcome: &mut RoundOutcome,
-    retry_after: Option<Duration>,
+    retry_not_before: Option<OffsetDateTime>,
     now: OffsetDateTime,
     webhook_rule: Option<&StunRule>,
 ) {
@@ -610,8 +592,9 @@ async fn finish_round(
         state.fail_streak = 0;
         state.last_success = Some(now);
     }
-    let delay = next_check_delay(task.interval_duration(), state.fail_streak, retry_after);
-    state.next_check = Some(now + time::Duration::try_from(delay).unwrap_or_default());
+    let delay = next_check_delay(task.interval_duration(), state.fail_streak, None);
+    let scheduled = now + time::Duration::try_from(delay).unwrap_or_default();
+    state.next_check = Some(scheduled.max(retry_not_before.unwrap_or(scheduled)));
     if task.webhook.enable
         && (outcome.changed
             || outcome.failed
@@ -1347,12 +1330,15 @@ async fn task_loop(
 }
 
 impl Scheduler {
-    /// Inline round of the loop: skipped entirely while the previous round
-    /// is still going (manual or STUN-triggered).
+    /// Runs the scheduler's round when idle and outside any failure backoff.
+    /// This check also applies after a configuration reload restarts the loop.
     async fn fire_loop_round(self: &Arc<Self>, task: &Task) {
         let Some(_guard) = self.try_start(&task.key) else {
             return;
         };
+        if self.in_failure_backoff(&task.key) {
+            return;
+        }
         let outcome = self.execute_round(task, None).await;
         drop(_guard);
         tracing::debug!(
@@ -1533,6 +1519,91 @@ mod tests {
             next_check_delay(Duration::from_secs(30), 1, None),
             Duration::from_secs(30)
         );
+    }
+
+    #[tokio::test]
+    async fn scheduled_round_honors_retry_after_from_provider_response_time() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct LimitedProvider {
+            calls: Arc<AtomicUsize>,
+            clock: Arc<Mutex<OffsetDateTime>>,
+        }
+
+        impl fg_dns::DnsProvider for LimitedProvider {
+            fn meta(&self) -> &'static fg_dns::Meta {
+                static META: fg_dns::Meta = fg_dns::Meta::new("fake", "Fake");
+                &META
+            }
+
+            fn upsert<'a>(
+                &'a self,
+                _record: &'a fg_dns::Record,
+            ) -> fg_dns::BoxFut<'a, Result<UpsertAction, ProviderError>> {
+                Box::pin(async move {
+                    if self.calls.fetch_add(1, Ordering::Relaxed) != 0 {
+                        return Ok(UpsertAction::Updated);
+                    }
+                    *self.clock.lock().expect("clock") += time::Duration::seconds(20);
+                    let mut error = ProviderError::new(
+                        "fake",
+                        fg_dns::ProviderErrorKind::RateLimited,
+                        fg_dns::msg::RATE_LIMITED,
+                    );
+                    error.retry_after = Some(Duration::from_secs(60));
+                    Err(error)
+                })
+            }
+        }
+
+        let start = now_at();
+        let (now, clock) = fixed_clock(start);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut task = base_task(300, 0);
+        task.ipv4 = IpSource::default();
+        task.records[0].value = "192.0.2.1".to_owned();
+        let scheduler = Arc::new(Scheduler::new(
+            Arc::new(AsyncRwLock::new(FileConfig {
+                settings: crate::model::Settings {
+                    enable: true,
+                    ..Default::default()
+                },
+                tasks: vec![task.clone()],
+            })),
+            Deps {
+                provider_new: {
+                    let clock = Arc::clone(&clock);
+                    let calls = Arc::clone(&calls);
+                    Arc::new(move |_, _, _| {
+                        Ok(Box::new(LimitedProvider {
+                            clock: Arc::clone(&clock),
+                            calls: Arc::clone(&calls),
+                        }))
+                    })
+                },
+                clock: Some(now),
+                ..Deps::default()
+            },
+        ));
+
+        scheduler.fire_loop_round(&task).await;
+        let retry_at = start + time::Duration::seconds(80);
+        let status = scheduler.status(&task.key).expect("failed round status");
+        assert!(status.last_error.is_some());
+        assert_eq!(status.next_check, Some(format_time(retry_at)));
+
+        // A restarted loop may reach its startup deadline while the provider hold is active.
+        *clock.lock().expect("clock") = retry_at - time::Duration::seconds(1);
+        scheduler.fire_loop_round(&task).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        *clock.lock().expect("clock") = retry_at;
+        scheduler.fire_loop_round(&task).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        let status = scheduler
+            .status(&task.key)
+            .expect("successful round status");
+        assert_eq!(status.last_success, Some(format_time(retry_at)));
     }
 
     #[tokio::test]
