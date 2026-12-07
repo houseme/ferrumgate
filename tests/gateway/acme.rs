@@ -705,6 +705,73 @@ async fn pebble_directory_http01_replaces_an_unfinished_order_after_leaf_curve_c
     directory_http01_recovery(true).await
 }
 
+#[tokio::test]
+#[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
+async fn pebble_directory_http01_reuses_saved_csr_and_key_after_restart() -> Result<()> {
+    for issued in [false, true] {
+        let gate = Arc::new(DnsValidationGate::default());
+        let ca = pebble_with_dns_gate(false, Some(gate.clone())).await?;
+        let (directory, mut ssl) = directory_http01_fixture(&ca)?;
+        let state = directory.path().join("issuer");
+        let ssl_file = directory.path().join("ssl.json");
+        if issued {
+            ssl["certs"][0]["acme"]["keyType"] = json!("P384");
+            std::fs::write(&ssl_file, serde_json::to_vec(&ssl)?)?;
+        }
+        let mut gateway = Gateway::spawn_directory(directory).await?;
+        timeout(DEADLINE, gate.observed.notified()).await?;
+        let account = std::fs::read(state.join("account.json"))?;
+
+        // Let the active challenge succeed, but prevent the old process from
+        // advancing the ready order to finalization.
+        ssl["settings"]["enable"] = json!(false);
+        std::fs::write(&ssl_file, serde_json::to_vec(&ssl)?)?;
+        gate.release.notify_one();
+        gateway
+            .wait_log("ACME configuration changed before finalization")
+            .await?;
+        gateway.signal("-TERM").await?;
+        gateway.wait_exit().await?;
+
+        let journal = "http-order.json";
+        let private_key = prepare_order_finalization(&ca, &state, journal, issued).await?;
+        assert!(!state.join("identity.pem").exists());
+        ssl["settings"]["enable"] = json!(true);
+        std::fs::write(&ssl_file, serde_json::to_vec(&ssl)?)?;
+        let mut restarted = Gateway::spawn_directory(gateway.dir).await?;
+        restarted
+            .wait_log("ACME HTTP-01 finalization resumed")
+            .await?;
+        restarted.wait_log("ACME certificate installed").await?;
+        let certificate = wait_for_directory_certificate(restarted.addr, ca.root.clone()).await?;
+        assert_eq!(
+            certificate_curve(&certificate)?,
+            if issued {
+                "1.3.132.0.34"
+            } else {
+                "1.2.840.10045.3.1.7"
+            }
+        );
+        let installed = std::fs::read(state.join("identity.pem"))?;
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&installed)?;
+        let expected = rustls::pki_types::PrivateKeyDer::from_pem_slice(private_key.as_bytes())?;
+        assert!(
+            key.secret_der() == expected.secret_der(),
+            "must install the checkpoint's key"
+        );
+        assert!(std::fs::read(state.join("account.json"))? == account);
+        let path = state.join(journal);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(&path)?)?,
+            Value::Null
+        );
+        assert_eq!(std::fs::metadata(path)?.permissions().mode() & 0o777, 0o600);
+        restarted.signal("-TERM").await?;
+        restarted.wait_exit().await?;
+    }
+    Ok(())
+}
+
 fn directory_http01_fixture(ca: &Pebble) -> Result<(tempfile::TempDir, Value)> {
     let directory = tempfile::tempdir()?;
     let state = directory.path().join("issuer");
@@ -2105,10 +2172,15 @@ enum DnsRestart {
 
 // Reconstruct interruption immediately before submission or after the CA
 // accepts the saved CSR but before the gateway has installed the certificate.
-async fn prepare_dns_finalization(pebble: &Pebble, state: &Path, issued: bool) -> Result<String> {
+async fn prepare_order_finalization(
+    pebble: &Pebble,
+    state: &Path,
+    journal: &str,
+    issued: bool,
+) -> Result<String> {
     use instant_acme::{Account, OrderStatus, RetryPolicy};
 
-    let checkpoint = state.join("dns-order.json");
+    let checkpoint = state.join(journal);
     let mut saved: Value = serde_json::from_slice(&std::fs::read(&checkpoint)?)?;
     let account: Value = serde_json::from_slice(&std::fs::read(state.join("account.json"))?)?;
     let account = Account::builder_with_root(pebble.files.path().join("ca.pem"))?
@@ -2125,12 +2197,13 @@ async fn prepare_dns_finalization(pebble: &Pebble, state: &Path, issued: bool) -
     let policy = RetryPolicy::new().timeout(DEADLINE);
     assert_eq!(order.poll_ready(&policy).await?, OrderStatus::Ready);
 
-    let key = if issued {
+    let key = if saved["leaf_key"] == "P384" {
         rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)?
     } else {
         rcgen::KeyPair::generate()?
     };
-    let mut params = rcgen::CertificateParams::new(vec!["*.example.test".to_owned()])?;
+    let domains: Vec<String> = serde_json::from_value(saved["domains"].clone())?;
+    let mut params = rcgen::CertificateParams::new(domains)?;
     params.distinguished_name = rcgen::DistinguishedName::new();
     let csr = params.serialize_request(&key)?;
     let private_key = key.serialize_pem();
@@ -2455,7 +2528,7 @@ propagation_timeout_secs = 10
             std::fs::write(&ssl_file, serde_json::to_vec(&ssl)?)?;
         }
         let recovered_key = if let DnsRestart::Finalization { issued } = restart {
-            Some(prepare_dns_finalization(&pebble, &state, issued).await?)
+            Some(prepare_order_finalization(&pebble, &state, "dns-order.json", issued).await?)
         } else {
             None
         };
