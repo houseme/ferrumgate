@@ -199,12 +199,23 @@ pub fn batch_enable_listeners(
 
 /// Projects the TCP addresses that the saved batch would leave enabled.
 pub fn batch_enabled_tcp_addresses(
+    config: FileConfig,
+    batch: BatchEnable,
+) -> Result<Vec<SocketAddr>, Failure> {
+    batch_enabled_addresses(config, batch).map(|(tcp, _)| tcp)
+}
+
+/// Projects the TCP and UDP addresses that the saved batch would leave enabled.
+pub fn batch_enabled_addresses(
     mut config: FileConfig,
     BatchEnable { keys, enable }: BatchEnable,
-) -> Result<Vec<SocketAddr>, Failure> {
+) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>), Failure> {
     let (_body, _changed) = enable_rules(&mut config, keys, enable)?;
-    let (tcp, _) = checked_candidate(&config)?;
-    Ok(tcp.into_iter().map(|rule| rule.listen).collect())
+    let (tcp, udp) = checked_candidate(&config)?;
+    Ok((
+        tcp.into_iter().map(|rule| rule.listen).collect(),
+        udp.into_iter().map(|rule| rule.listen).collect(),
+    ))
 }
 
 /// Projects the new listeners for the same saved edit as the single-rule enable route.

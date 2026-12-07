@@ -337,6 +337,40 @@ async fn grouped_listener_preflight_checks_each_candidate_without_writing() -> R
             ) => {}
         Err(error) => return Err(error.into()),
     }
+
+    // The currently running process started with neither forwarding rule
+    // enabled. Only the saved snapshot reserves the wildcard address.
+    saved_web["listeners"][2]["enable"] = json!(false);
+    store.save("webservice", &saved_web)?;
+    let forwarding = json!({"module":"portforward","keys":["candidate"],"enable":true});
+    for (protocol, label) in [("tcp", "TCP"), ("udp", "UDP")] {
+        let config = json!({"rules":[
+            {"key":"retained","enable":true,"protocols":[protocol],
+             "listen_address":"0.0.0.0","listen_ports":port.to_string(),
+             "target_addresses":[occupied.local_addr()?.to_string()]},
+            {"key":"candidate","enable":false,"protocols":[protocol],
+             "listen_address":"127.0.0.1","listen_ports":port.to_string(),
+             "target_addresses":[occupied.local_addr()?.to_string()]}
+        ]});
+        store.save("portforward", &config)?;
+        let saved_bytes = store.load_raw("portforward")?;
+        let (status, result) = preflight(
+            address,
+            Some(&session),
+            combined(web("edge"), forwarding.clone()),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["results"][0]["status"], "checked", "{result}");
+        let candidate = &result["results"][1];
+        assert_eq!(candidate["status"], "findings", "{result}");
+        assert_eq!(candidate["risks"][0]["addr"], format!("127.0.0.1:{port}"));
+        assert_eq!(
+            candidate["risks"][0]["error"],
+            format!("{label}: conflicts with saved portforward listener 0.0.0.0:{port}")
+        );
+        assert_eq!(store.load_raw("portforward")?, saved_bytes);
+    }
     child.kill().await?;
     child.wait().await?;
     Ok(())

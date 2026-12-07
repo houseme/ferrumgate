@@ -151,12 +151,12 @@ pub(super) fn batch_listener_bindings(
         .map_err(preflight_error)
 }
 
-pub(super) fn batch_enabled_tcp_addresses(
+pub(super) fn batch_enabled_addresses(
     raw: Option<&[u8]>,
     batch: BatchEnable,
-) -> Result<Vec<SocketAddr>, ApiError> {
+) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>), ApiError> {
     parse_config(raw)
-        .and_then(|config| routes::batch_enabled_tcp_addresses(config, batch))
+        .and_then(|config| routes::batch_enabled_addresses(config, batch))
         .map_err(preflight_error)
 }
 
