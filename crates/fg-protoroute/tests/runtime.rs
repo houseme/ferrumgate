@@ -525,6 +525,53 @@ async fn target_port_zero_means_listen_port() {
 }
 
 #[tokio::test]
+async fn startup_listener_removal_rejects_retargeting_a_remaining_port() -> anyhow::Result<()> {
+    let reservations = [
+        TcpListener::bind("127.0.0.1:0").await?,
+        TcpListener::bind("127.0.0.1:0").await?,
+    ];
+    let mut ports = [
+        reservations[0].local_addr()?.port(),
+        reservations[1].local_addr()?.port(),
+    ];
+    ports.sort_unstable();
+    let [first, second] = ports;
+    let mut rule = base_rule("r1", first, Vec::new());
+    rule.listen_ports = format!("{first},{second}");
+    rule.target_addresses = vec!["127.0.0.1".into()];
+    rule.target_ports = "1122,2211".into();
+    let manager = Manager::new(
+        FileConfig {
+            settings: Settings::default(),
+            rules: vec![rule],
+        },
+        Deps::default(),
+    );
+    drop(reservations);
+    manager.start().await?;
+    let initial = manager.config().await;
+    let mut candidate = initial.clone();
+    candidate.rules[0].listen_ports = second.to_string();
+    let error = manager
+        .save_listener_remove(
+            candidate,
+            "r1",
+            first,
+            async { panic!("a retargeting removal must not save") },
+            std::convert::identity,
+        )
+        .await
+        .expect_err("removal would remap the retained port from 2211 to 1122");
+    assert!(error.to_string().contains("remaining listener's fallback"));
+    assert_eq!(manager.config().await, initial);
+    let live = manager.rule_status("r1").await;
+    assert_eq!(live.listeners.len(), 2);
+    assert!(live.listeners.iter().all(|listener| listener.listening));
+    manager.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn source_policy_before_sniff() {
     let (ssh_port, seen) = spawn_tagged_backend("SSH").await;
     let listen_port = free_v4_port();

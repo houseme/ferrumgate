@@ -307,12 +307,12 @@ pub(super) fn mount(
         .modeled_route(
             Method::DELETE,
             REMOVE_LISTENER_PATH,
-            "Remove a TCP listener added live in this gateway generation",
+            "Remove one owned TCP listener from a live loopback rule",
             RouteModels::default()
                 .optional_header("if-match", "Exact saved protocol routing configuration revision")
                 .optional_header(CONFIRM_HEADER, "Send 1 from a direct administrator session")
                 .response_header(ACTIVATION, "The listener stopped accepting live")
-                .error_response(StatusCode::CONFLICT, "The listener is not removable in this generation, or configuration is staged")
+                .error_response(StatusCode::CONFLICT, "The listener is not eligible for live removal, or configuration is staged")
                 .error_response(StatusCode::PRECONDITION_FAILED, "The saved protocol routing configuration revision changed")
                 .error_response(StatusCode::PRECONDITION_REQUIRED, "Live listener removal requires confirmation and an If-Match revision"),
             move |accepted: Option<Extension<TcpAcceptedAt>>,
@@ -777,7 +777,7 @@ async fn remove_live_listener(
                 |_| {
                     ApiError::new(
                         StatusCode::CONFLICT,
-                        "live removal requires a matching hot-added listener",
+                        "live removal requires a matching healthy loopback rule and an eligible listener",
                     )
                 },
             )

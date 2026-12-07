@@ -465,9 +465,12 @@ async fn guarded_routing_recovers_a_partial_bind_and_confirms_a_live_generation(
         StatusCode::PRECONDITION_REQUIRED
     );
     assert_eq!(
-        exchange(admin, remove(first.port(), Some(&revision))?)
-            .await?
-            .0,
+        exchange(
+            admin,
+            remove(backend.local_addr()?.port(), Some(&revision))?
+        )
+        .await?
+        .0,
         StatusCode::CONFLICT
     );
 
@@ -534,13 +537,32 @@ async fn guarded_routing_recovers_a_partial_bind_and_confirms_a_live_generation(
     assert_eq!(exchange(admin, restart()?).await?.0, StatusCode::OK);
     assert!(!management_ready(&mut logs).await?);
     check_relay(live).await?;
+    let mut held_started = TcpStream::connect(live).await?;
+    held_started.write_all(REQUEST).await?;
+    let (mut started_peer, _) = timeout(DEADLINE, backend.accept()).await??;
+    timeout(DEADLINE, started_peer.read_exact(&mut request_bytes)).await??;
+    assert_eq!(&request_bytes, REQUEST);
     let revision = get_revision().await?;
-    assert_eq!(
-        exchange(admin, remove(live.port(), Some(&revision))?)
-            .await?
-            .0,
-        StatusCode::CONFLICT
-    );
+    let (status, headers, result) = exchange(admin, remove(live.port(), Some(&revision))?).await?;
+    assert_eq!((status, result), (StatusCode::OK, json!({"ok":true})));
+    assert_eq!(headers["x-ferrumgate-activation"], "live");
+    assert!(TcpStream::connect(live).await.is_err());
+    let after_restart_removal: Value = serde_json::from_slice(
+        &store
+            .load_raw("protoroute")?
+            .context("startup removal bytes")?,
+    )?;
+    assert_eq!(after_restart_removal, removed);
+    started_peer.write_all(ECHO).await?;
+    timeout(DEADLINE, held_started.read_exact(&mut echo)).await??;
+    assert_eq!(&echo, ECHO);
+    held_started.write_all(ECHO).await?;
+    timeout(DEADLINE, started_peer.read_exact(&mut echo)).await??;
+    assert_eq!(&echo, ECHO);
+    drop((held_started, started_peer));
+    for address in [first, second, extra] {
+        check_relay(address).await?;
+    }
 
     child.kill().await?;
     let output = Command::new(env!("CARGO_BIN_EXE_fgate"))
