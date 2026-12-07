@@ -8,8 +8,9 @@ use crate::{
 };
 
 use super::{
-    CERTIFICATES_PATH, CERTIFICATES_UNAVAILABLE, CertList, Certificate, LocalDeployment, ReadState,
-    Source, key_is_unambiguous, read_snapshot, status, valid_deployment_counts, valid_fingerprint,
+    CERTIFICATES_PATH, CERTIFICATES_UNAVAILABLE, CertList, Certificate, LocalDeployment,
+    LocalTargetResult, ReadState, Source, deployment_target_list, key_is_unambiguous,
+    read_snapshot, status, valid_deployment_counts, valid_fingerprint,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -37,21 +38,28 @@ impl Selection {
         })
     }
 
-    fn current(&self, certificates: &[Certificate]) -> Option<(i64, usize)> {
+    fn current<'a>(
+        &self,
+        certificates: &'a [Certificate],
+    ) -> Option<(&'a Certificate, i64, usize)> {
         if !key_is_unambiguous(certificates, &self.key) {
             return None;
         }
         let cert = certificates.iter().find(|cert| cert.key == self.key)?;
         let (fingerprint, checked_at, targets, verified) = checked_identity(cert)?;
         (fingerprint == self.fingerprint && targets == self.targets)
-            .then_some((checked_at, verified))
+            .then_some((cert, checked_at, verified))
     }
 
     fn readback(&self, certificates: &[Certificate]) -> Readback {
         match self.current(certificates) {
-            Some((checked_at, verified)) if checked_at > self.checked_at => {
-                Readback::Newer(verified)
-            }
+            Some((cert, checked_at, verified)) if checked_at > self.checked_at => Readback::Newer {
+                verified,
+                target_results: cert
+                    .local_deployment
+                    .as_ref()
+                    .and_then(LocalDeployment::target_results),
+            },
             Some(_) => Readback::Waiting,
             None => Readback::Changed,
         }
@@ -60,7 +68,10 @@ impl Selection {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Readback {
-    Newer(usize),
+    Newer {
+        verified: usize,
+        target_results: Option<Vec<LocalTargetResult>>,
+    },
     Waiting,
     Changed,
 }
@@ -74,6 +85,7 @@ fn checked_identity(cert: &Certificate) -> Option<(&str, i64, usize, usize)> {
         verified,
         checked_at_unix: Some(checked_at),
         fingerprint: Some(fingerprint),
+        ..
     } = cert.local_deployment.as_ref()?
     else {
         return None;
@@ -277,15 +289,18 @@ impl Editor {
                                 self.certificates.with(|snapshot| {
                                     let list = snapshot.as_ref()?;
                                     Some(match target.readback(&list.certs) {
-                                        Readback::Newer(verified) => format!("较新的核对结果为 {verified}/{} 项通过。", target.targets),
-                                        Readback::Waiting => "尚未读到更新的核对结果。".into(),
-                                        Readback::Changed => "当前证书或部署状态已变化。请核对最新条目。".into(),
+                                        Readback::Newer { verified, target_results } => view! {
+                                            <p role="status">{format!("较新的核对结果为 {verified}/{} 项通过。", target.targets)}</p>
+                                            {target_results.map(deployment_target_list)}
+                                        }.into_any(),
+                                        Readback::Waiting => status("尚未读到更新的核对结果。").into_any(),
+                                        Readback::Changed => status("当前证书或部署状态已变化。请核对最新条目。").into_any(),
                                     })
                                 })
                             });
                             view! {
                                 {status("复核请求已受理。")}
-                                {update.map(|message| view! { <p role="status">{message}</p> })}
+                                {update}
                             }.into_any()
                         }
                         Phase::Notice(message) => status(message).into_any(),
@@ -356,7 +371,10 @@ mod tests {
         assert_eq!(selection.fingerprint, fingerprint);
         assert_eq!(
             selection.readback(&[checked(&fingerprint, 43, 2)]),
-            Readback::Newer(2)
+            Readback::Newer {
+                verified: 2,
+                target_results: None
+            }
         );
         for time in [41, 42] {
             assert_eq!(
@@ -374,6 +392,38 @@ mod tests {
             "checkedAtUnix": 43, "fingerprint": fingerprint,
         }));
         assert_eq!(selection.readback(&[changed_targets]), Readback::Changed);
+    }
+
+    #[test]
+    fn readback_reports_target_results_only_for_a_new_matching_observation() {
+        let fingerprint = "ab".repeat(32);
+        let first = checked(&fingerprint, 42, 1);
+        let selection = Selection::new(&[first], 0).unwrap();
+        let observation = |fingerprint: &str, time| {
+            certificate(json!({
+                "state": "checked", "targets": 2, "verified": 1,
+                "checkedAtUnix": time, "fingerprint": fingerprint,
+                "targetResults": ["unavailable", "verified"],
+            }))
+        };
+        assert_eq!(
+            selection.readback(&[observation(&fingerprint, 43)]),
+            Readback::Newer {
+                verified: 1,
+                target_results: Some(vec![
+                    LocalTargetResult::Unavailable,
+                    LocalTargetResult::Verified
+                ]),
+            }
+        );
+        assert_eq!(
+            selection.readback(&[observation(&fingerprint, 42)]),
+            Readback::Waiting
+        );
+        assert_eq!(
+            selection.readback(&[observation(&"cd".repeat(32), 43)]),
+            Readback::Changed
+        );
     }
 
     #[test]

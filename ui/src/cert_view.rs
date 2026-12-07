@@ -19,6 +19,7 @@ mod rotation;
 
 const DOMAIN_PREVIEW: usize = 6;
 const SAN_PAGE_SIZE: usize = 20;
+const MAX_LOCAL_DEPLOY_TARGETS: usize = 16;
 const CERTIFICATES_PATH: &str = "api/ssl/certs";
 const CERTIFICATES_UNAVAILABLE: &str = "此实例未提供证书条目接口。";
 const RENEWAL_SETTINGS_PATH: &str = "api/ssl/settings";
@@ -68,9 +69,27 @@ enum LocalDeployment {
         verified: usize,
         checked_at_unix: Option<i64>,
         fingerprint: Option<String>,
+        target_results: Option<serde_json::Value>,
     },
     #[serde(other)]
     Unknown,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LocalTargetResult {
+    Verified,
+    RetryPending,
+    Unavailable,
+}
+
+impl LocalTargetResult {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Verified => "核对通过",
+            Self::RetryPending => "等待重试",
+            Self::Unavailable => "不可用",
+        }
+    }
 }
 
 impl LocalDeployment {
@@ -87,10 +106,49 @@ impl LocalDeployment {
             _ => return None,
         })
     }
+
+    fn target_results(&self) -> Option<Vec<LocalTargetResult>> {
+        let Self::Checked {
+            targets,
+            verified,
+            target_results: Some(raw),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let raw = raw.as_array()?;
+        if !valid_deployment_counts(*targets, *verified) || raw.len() != *targets {
+            return None;
+        }
+        let results: Vec<_> = raw
+            .iter()
+            .map(|item| match item.as_str()? {
+                "verified" => Some(LocalTargetResult::Verified),
+                "retryPending" => Some(LocalTargetResult::RetryPending),
+                "unavailable" => Some(LocalTargetResult::Unavailable),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        (results
+            .iter()
+            .filter(|result| **result == LocalTargetResult::Verified)
+            .count()
+            == *verified)
+            .then_some(results)
+    }
 }
 
 fn valid_deployment_counts(targets: usize, verified: usize) -> bool {
-    (1..=16).contains(&targets) && verified <= targets
+    (1..=MAX_LOCAL_DEPLOY_TARGETS).contains(&targets) && verified <= targets
+}
+
+fn deployment_target_list(results: Vec<LocalTargetResult>) -> impl IntoView {
+    let rows = results
+        .into_iter()
+        .map(|result| view! { <li>{result.label()}</li> })
+        .collect_view();
+    view! { <ol aria-label="本机部署目标">{rows}</ol> }
 }
 
 fn valid_fingerprint(value: &str) -> bool {
@@ -849,6 +907,7 @@ fn certificate_table(
                 }
             });
             let deployment = cert.local_deployment.as_ref().and_then(LocalDeployment::label);
+            let target_results = cert.local_deployment.as_ref().and_then(LocalDeployment::target_results);
             let enabled = cert.enable;
             let rotate = selection
                 .zip(rotation::eligible(certificates, index))
@@ -889,6 +948,12 @@ fn certificate_table(
                     </span>
                         {automation}
                         {deployment.map(|label| view! { <div class="help">{label}</div> })}
+                        {target_results.map(|results| view! {
+                            <details class="help">
+                                <summary>"逐项核对结果"</summary>
+                                {deployment_target_list(results)}
+                            </details>
+                        })}
                     </td>
                     {selection.map(|_| view! { <td>{rotate}{deployment_editor.and_then(|editor| editor.button(certificates, index))}</td> })}
                 </tr>
@@ -1012,6 +1077,44 @@ mod tests {
             None
         );
         assert_eq!(label(r#"{"state":"future"}"#), None);
+    }
+
+    #[test]
+    fn local_deployment_details_require_ordered_known_results_and_matching_counts() {
+        use serde_json::json;
+
+        let decode = |target_results| {
+            let mut report = json!({"state":"checked", "targets":3, "verified":1});
+            if let Some(details) = target_results {
+                report["targetResults"] = details;
+            }
+            serde_json::from_value::<LocalDeployment>(report).expect("deployment view")
+        };
+        let result = decode(Some(json!(["retryPending", "verified", "unavailable"])));
+        assert_eq!(
+            result.target_results(),
+            Some(vec![
+                LocalTargetResult::RetryPending,
+                LocalTargetResult::Verified,
+                LocalTargetResult::Unavailable,
+            ])
+        );
+        for details in [
+            None,
+            Some(json!(null)),
+            Some(json!(["verified"])),
+            Some(json!(["verified", "unavailable", "verified"])),
+            Some(json!(["verified", "futureStatus", "unavailable"])),
+            Some(json!(["verified", {"path":"private"}, "unavailable"])),
+            Some(json!({"status":"verified"})),
+        ] {
+            let report = decode(details);
+            assert_eq!(report.target_results(), None);
+            assert_eq!(
+                report.label().as_deref(),
+                Some("本机部署最近核对通过 1/3 项")
+            );
+        }
     }
 
     #[test]
