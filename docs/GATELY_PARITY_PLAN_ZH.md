@@ -1353,7 +1353,7 @@ Gately 的定位是「在浏览器里配置一切」，管理界面是产品的�
 
 `features.toml` 描述编译能力。实际入口以根进程装配、管理 API 注册与数据面调用为准，见 [27 个模块状态](../ARCHITECTURE_EXECUTION.md#当前对齐状态)。已有组件测试的可选模块仍需逐一核查运行时配置、关闭与权限路由。
 
-后续工作按 [模块实现任务与验收计划 v2](IMPLEMENTATION_TASKS_V2_ZH.md) 的主责范围、前置关系与验收条件推进。
+后续工作按 [模块实现任务与验收计划 v3](IMPLEMENTATION_TASKS_V3_ZH.md) 的主责范围、前置关系与验收条件推进。[v3 第一批实现与验收](EXECUTION.md#2026-12-08-v3-第一批模块实现与验收)
 
 第三十三轮覆盖日志保留时间窗、令牌条件撤销、Web 后端均衡、Porkbun 记录身份、STUN 租约观测、Compose 拓扑、Samba 只读策略、File Browser 重启界面、异步备份和离线升级发布。[交付与验收](IMPLEMENTATION_TASKS_V2_ZH.md#第三十三轮十个模块切片)
 

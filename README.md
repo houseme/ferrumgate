@@ -43,7 +43,7 @@ TLS 监听器通过 ALPN 提供 HTTP/2 和 HTTP/1.1。明文 HTTP/2 后端的路
 
 ## 工作区
 
-根包 `ferrumgate` 生成 `fgate`，`crates/fg-gateway` 负责数据面。每个功能模块单独提交，同时更新本页的能力说明和相应验证记录。[架构设计](docs/DESIGN.md) · [贡献规范](AGENT.md)
+根包 `ferrumgate` 生成 `fgate`，`crates/fg-gateway` 负责数据面。每个功能模块单独提交，同时更新本页的能力说明和相应验证记录。[架构设计](docs/DESIGN.md) · [贡献规范](AGENT.md) · [实施任务 v3](docs/IMPLEMENTATION_TASKS_V3_ZH.md)
 
 `fg-config` 负责原子读写模块 JSON，`fg-core` 登记受保护目录。已有 TOML 部署可继续使用 `fgate check/serve --config <TOML>`，也可用 `fgate migrate` 转换到配置目录。[配置目录设计](docs/DESIGN.md#10-配置目录存储wp-00)
 

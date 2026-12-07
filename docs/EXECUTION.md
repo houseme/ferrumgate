@@ -6330,3 +6330,21 @@ macOS arm64、Rust stable 1.100.1 上，锁定离线整仓通过 3,464 项，39 
 - WP-94 Linux/macOS 的 `verify-release --activate-upgrade DIR` 复验签名、目标、当前程序及交接目录，以 `0700` 原子发布新的 `DIR/fgate`。已有交接候选、回退副本和回执可继续核验。
 
 macOS arm64、Rust stable 1.100.1 上，锁定离线整仓通过 3,472 项，39 项默认忽略。472 项管理台宿主测试、Wasm 严格 Clippy、21 项 Pebble 回环、15 项管理 API 契约、全目标全特性严格 Clippy、严格 Rustdoc、离线依赖检查、格式和差异检查均通过。
+
+### 2026-12-08 v3 第一批模块实现与验收
+
+从 `7aaba3d` 核查主线。首批的模块主责、剩余范围和合流顺序见 [实现任务 v3](IMPLEMENTATION_TASKS_V3_ZH.md#v3-第一批)。
+
+- WP-05 联合监听预检以双方候选的保存状态识别新增 TCP 与保留地址的冲突。对可试绑的新增 TCP/UDP 继续执行本机预检，并复核两个配置文件的原始字节。
+- WP-56 `POST /__gately_oidc/introspect` 由 HTTPS 发行方发现文档公布。请求为 URL 编码表单，使用现有机密客户端认证，提交 `token`。其他客户端的令牌、ID 令牌、过期或撤销的令牌仅返回 `active: false`，成功查询带 `Cache-Control: no-store`。
+- WP-23 三次连接尝试以内，在剩余主后端失败后仍可尝试可用备用后端。上游连接已建立时沿用现有的请求体和重试边界。
+- WP-32 HTTP-01 同源 CA 在提交 CSR 前私有持久化订单与签发材料，重启可恢复已就绪、处理中或已签发的同一订单。自定义跨源 CA 沿用既有签发路径。
+- WP-42 NAT-PMP 发出映射申请后遇到关停，停止重传并在原有控制期限内等待回执。收到有效回执时释放网关实际授予的端口。
+- WP-67 `POST /api/storage/files/{key}/upload` 可指定一个 `X-FerrumGate-Content-SHA256` 请求头，值为 64 位小写十六进制。无效或重复声明返回 `400`，完整传输后摘要不匹配返回 `422` 并清理暂存。
+- WP-68 `DELETE /api/notify/pending` 遇到正在进行的补推返回 `409`。持久更新失败返回 `503`。队列清除沿用供应商等待期限。
+- WP-70 / WP-85 `GET /api/backup/status` 增加 `recentRuns`，最多返回 32 条，按完成顺序从新到旧，失败只显示通用原因。管理台可展开查看。进程重启后记录从空开始，备份文件仍按既有保存规则保留。
+- WP-94 在既有 `verify-release --verify-upgrade DIR` 上追加 `--require-activated`，使用同一份签名清单、目标、当前程序和独立摘要参数。命令额外核对 `DIR/fgate` 的内容摘要、文件身份和权限，用于离线发布完成后的只读验收。
+
+本机为 macOS arm64，使用 Rust stable 1.100.1。15 项管理 API 契约、473 项管理台宿主测试、Wasm 构建及严格 Clippy、全特性工作区严格 Clippy、严格 Rustdoc、格式和差异检查通过。单独运行的 22 项 Pebble 回环通过。
+
+锁定离线全仓初跑通过 3,475 项，40 项按既有环境条件忽略，1 项升级参数互斥回归失败。补齐 `--require-activated` 的显式互斥约束后，升级 CLI 套件 6 项通过，2 项打包环境用例继续按条件忽略。
