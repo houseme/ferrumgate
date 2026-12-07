@@ -324,6 +324,13 @@ fn stats_fixture() -> Value {
     })
 }
 
+fn stats_without_cpu_baseline() -> Value {
+    let mut stats = stats_fixture();
+    stats.as_object_mut().unwrap().remove("precpu_stats");
+    stats["memory_stats"]["stats"]["inactive_file"] = json!(225);
+    stats
+}
+
 async fn call(
     address: SocketAddr,
     method: Method,
@@ -625,12 +632,20 @@ async fn compose_stats_require_a_stable_replica_and_cancel_on_disconnect() -> Re
                             } else {
                                 assert_eq!(req.uri().path(), format!("/containers/{CONTAINER_ID}/stats"));
                                 assert_eq!(req.uri().query(), Some("stream=false"));
-                                samples.fetch_add(1, Ordering::Relaxed);
+                                let sample = samples.fetch_add(1, Ordering::Relaxed);
                                 if mode == 2 {
                                     pending_sample.notify_one();
                                     std::future::pending::<()>().await;
                                 }
-                                stats_fixture()
+                                if mode == 0 && sample == 1 {
+                                    let mut stats = stats_without_cpu_baseline();
+                                    stats["precpu_stats"] = json!({
+                                        "cpu_usage": {"total_usage": 0}, "system_cpu_usage": 0,
+                                    });
+                                    stats
+                                } else {
+                                    stats_fixture()
+                                }
                             };
                             Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body.to_string()))))
                         }
@@ -712,6 +727,9 @@ async fn compose_stats_require_a_stable_replica_and_cancel_on_disconnect() -> Re
     let readings = series["samples"].as_array().context("samples")?;
     assert_eq!(readings.len(), 3);
     assert_eq!(readings[0]["usage"]["memUsage"], 100);
+    assert_eq!(readings[1]["usage"]["cpuPercent"], 0.0);
+    assert_eq!(readings[1]["usage"]["memUsage"], 150);
+    assert_eq!(readings[1]["usage"]["memPercent"], 15.0);
     assert_eq!(readings[2]["usage"]["cpuPercent"], 40.0);
     for pair in readings.windows(2) {
         assert!(
@@ -884,6 +902,7 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
                                     2 => (StatusCode::OK, Bytes::from(vec![b' '; 4 * 1024 * 1024 + 1])),
                                     3 => (StatusCode::OK, Bytes::from_static(br#"{"id":"9876543210abcdef9876543210abcdef9876543210abcdef9876543210abcdef"}"#)),
                                     4 => (StatusCode::OK, Bytes::from_static(br#"[1,2]"#)),
+                                    5 => (StatusCode::OK, Bytes::from(serde_json::to_vec(&stats_without_cpu_baseline()).unwrap())),
                                     _ => (StatusCode::OK, Bytes::from(serde_json::to_vec(&stats_fixture()).unwrap())),
                                 }
                             }
@@ -1528,6 +1547,13 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         assert_eq!(status, expected);
         assert!(!String::from_utf8_lossy(&body).contains("engine-private-error"));
     }
+    container_mode.store(5, Ordering::Relaxed);
+    let (status, body) = call(address, Method::GET, STATS, Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let stats: Value = serde_json::from_slice(&body)?;
+    assert_eq!(stats["cpuPercent"], 0.0);
+    assert_eq!(stats["memUsage"], 150);
+    assert_eq!(stats["memPercent"], 15.0);
 
     container_mode.store(0, Ordering::Relaxed);
     let with_query = format!("{PROCESSES}?ps_args=-ef");

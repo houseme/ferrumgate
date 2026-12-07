@@ -1858,22 +1858,6 @@ pub fn demux_docker_stream(input: &[u8]) -> Vec<u8> {
 
 /// Computes normalized CPU %, memory %, network I/O, block I/O, and PIDs from Docker `/stats` JSON.
 pub fn compute_container_stats(raw: &Value) -> ContainerStats {
-    let cpu_total = raw
-        .pointer("/cpu_stats/cpu_usage/total_usage")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let precpu_total = raw
-        .pointer("/precpu_stats/cpu_usage/total_usage")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let sys_cpu = raw
-        .pointer("/cpu_stats/system_cpu_usage")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let presys_cpu = raw
-        .pointer("/precpu_stats/system_cpu_usage")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
     let online_cpus = raw
         .pointer("/cpu_stats/online_cpus")
         .and_then(Value::as_u64)
@@ -1886,27 +1870,44 @@ pub fn compute_container_stats(raw: &Value) -> ContainerStats {
         .unwrap_or(1)
         .max(1);
 
-    let cpu_delta = cpu_total.saturating_sub(precpu_total) as f64;
-    let sys_delta = sys_cpu.saturating_sub(presys_cpu) as f64;
-    let cpu_percent = if sys_delta > 0.0 && cpu_delta > 0.0 {
-        (cpu_delta / sys_delta) * (online_cpus as f64) * 100.0
-    } else {
-        0.0
+    let counter = |path| raw.pointer(path).and_then(Value::as_u64);
+    // The Engine can omit the previous sample or supply zero system ticks
+    // before a baseline exists. A container's previous usage may be zero.
+    let cpu_percent = match (
+        counter("/cpu_stats/cpu_usage/total_usage"),
+        counter("/precpu_stats/cpu_usage/total_usage"),
+        counter("/cpu_stats/system_cpu_usage"),
+        counter("/precpu_stats/system_cpu_usage"),
+    ) {
+        (Some(cpu), Some(previous_cpu), Some(system), Some(previous_system))
+            if previous_system != 0 && system > previous_system && cpu >= previous_cpu =>
+        {
+            ((cpu - previous_cpu) as f64 / (system - previous_system) as f64)
+                * online_cpus as f64
+                * 100.0
+        }
+        _ => 0.0,
     };
 
     let mem_usage = raw
         .pointer("/memory_stats/usage")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    // Discard a stale cache counter that would zero out the usage gauge.
     let mem_cache = raw
         .pointer("/memory_stats/stats")
         .and_then(|stats| {
             ["total_inactive_file", "inactive_file", "cache"]
                 .into_iter()
-                .find_map(|field| stats.get(field)?.as_u64())
+                .find_map(|field| {
+                    stats
+                        .get(field)?
+                        .as_u64()
+                        .filter(|&cache| cache < mem_usage)
+                })
         })
         .unwrap_or(0);
-    let effective_mem = mem_usage.saturating_sub(mem_cache);
+    let effective_mem = mem_usage - mem_cache;
     let mem_limit = raw
         .pointer("/memory_stats/limit")
         .and_then(Value::as_u64)
