@@ -40,7 +40,9 @@ const APPEND_DOMAIN: &[u8] = b"ferrumgate:protoroute-append-listener:v1\0";
 const LIVE_APPEND_DOMAIN: &[u8] = b"ferrumgate:protoroute-append-listener-live:v1\0";
 const LISTENER_BODY_MAX_BYTES: u64 = 1024;
 
-use super::listener_preflight::{preview_header, preview_mac, probe, receipt};
+use super::listener_preflight::{
+    preview_header, preview_mac, probe, probe_with_tcp_families, receipt,
+};
 
 pub(super) fn prepare(
     store: Arc<ConfigStore>,
@@ -222,12 +224,12 @@ pub(super) fn mount(
         .modeled_upload_route(
             Method::POST,
             "/api/protoroute/rules/{key}/listeners/preview",
-            "Preflight one additional TCP listener for an enabled loopback rule",
+            "Preflight one additional TCP port for an eligible enabled rule",
             LISTENER_BODY_MAX_BYTES,
             RouteModels::default()
                 .request::<ListenerAppend>()
                 .response::<Vec<RiskView>>()
-                .response_header(PREVIEW_HEADER, "Mode-bound receipt when the additional loopback listener can bind")
+                .response_header(PREVIEW_HEADER, "Mode-bound receipt when every socket at the additional port can bind")
                 .error_response(StatusCode::CONFLICT, "The port is already configured or the saved protocol routing configuration changed"),
             {
                 let store = append_store.clone();
@@ -245,7 +247,7 @@ pub(super) fn mount(
         .modeled_upload_route(
             Method::POST,
             LISTENERS_PATH,
-            "Save an additional loopback TCP listener for live or guarded-restart activation",
+            "Save an additional TCP port for eligible live or guarded-restart activation",
             LISTENER_BODY_MAX_BYTES,
             RouteModels::default()
                 .request::<ListenerAppend>()
@@ -291,7 +293,7 @@ pub(super) fn mount(
                     if append_receipt_mac(&signing_key, &raw, &key, update.port, false).verify_slice(&tag).is_err() {
                         return Err(stale_receipt());
                     }
-                    let (document, _, _) = listener_append_candidate(&raw, &key, update.port, append_knock.as_deref())?;
+                    let (document, _, _) = listener_append_candidate(&raw, &key, &update, append_knock.as_deref())?;
                     let result = append_store.save_listener_wait_restart(
                         GuardedConfig::Protoroute, Some(&raw), &document, timeout,
                     ).map_err(|_| internal("could not save routing configuration"))?
@@ -527,8 +529,8 @@ fn check_listener_append(
     signing_key: &[u8],
 ) -> Result<(HeaderMap, Json<Vec<RiskView>>), ApiError> {
     let raw = load_routing_bytes(store)?;
-    let (_, endpoint, _) = listener_append_candidate(&raw, key, update.port, knock)?;
-    let findings = probe(CONFIG_NAME, &["listenPorts"], vec![endpoint], Vec::new());
+    let (_, endpoints, _) = listener_append_candidate(&raw, key, &update, knock)?;
+    let findings = probe_with_tcp_families(CONFIG_NAME, &["listenPorts"], endpoints, Vec::new());
     recheck_preflight(store, &raw)?;
     let mut headers = HeaderMap::new();
     if findings.is_empty() {
@@ -569,9 +571,10 @@ fn append_receipt_mac(
 fn listener_append_candidate(
     raw: &[u8],
     key: &str,
-    port: u16,
+    update: &ListenerAppend,
     knock: Option<&dyn KnockProvider>,
-) -> Result<(Value, SocketAddr, FileConfig), ApiError> {
+) -> Result<(Value, Vec<(SocketAddr, bool)>, FileConfig), ApiError> {
+    let port = update.port;
     let config =
         normalize_managed_with_knock(serde_json::from_slice(raw).map_err(|_| invalid())?, knock)
             .map_err(|_| invalid())?;
@@ -590,20 +593,33 @@ fn listener_append_candidate(
     let unsupported = || {
         ApiError::new(
             StatusCode::BAD_REQUEST,
-            "listener append requires a non-zero port and one explicit loopback listener family with fixed upstream ports",
+            "listener append requires a non-zero port, fixed upstream ports, and an explicit loopback or live separate IPv4 and IPv6 listeners without automatic firewall",
         )
     };
-    let ip = rule
-        .listen_address
-        .parse::<IpAddr>()
-        .ok()
-        .filter(IpAddr::is_loopback)
-        .ok_or_else(unsupported)?;
+    let endpoints = match rule.protocols.as_slice() {
+        &[net] => {
+            let ip = rule
+                .listen_address
+                .parse::<IpAddr>()
+                .ok()
+                .filter(IpAddr::is_loopback)
+                .ok_or_else(unsupported)?;
+            vec![(SocketAddr::new(ip, port), net == Net::Tcp6)]
+        }
+        [Net::Tcp4, Net::Tcp6] | [Net::Tcp6, Net::Tcp4]
+            if update.live && rule.listen_address.is_empty() =>
+        {
+            vec![
+                (SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)), false),
+                (SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)), true),
+            ]
+        }
+        _ => return Err(unsupported()),
+    };
     let fallback_ports = fg_protoroute::validate::parse_port_list(&rule.target_ports);
     // Adding a port must not change the target selected by any old listener.
     // Fixed targets also prevent a new loopback listener from forwarding to itself.
     if port == 0
-        || rule.protocols.len() != 1
         || rule.auto_firewall
         || (!rule.target_addresses.is_empty()
             && (fallback_ports.len() != 1 || fallback_ports.contains(&port)))
@@ -635,7 +651,7 @@ fn listener_append_candidate(
         knock,
     )
     .map_err(|_| invalid())?;
-    Ok((document, SocketAddr::new(ip, port), candidate))
+    Ok((document, endpoints, candidate))
 }
 
 async fn append_live_listener(
@@ -659,8 +675,12 @@ async fn append_live_listener(
                 append_receipt_mac(&signing_key, &raw, &key, port, true)
                     .verify_slice(&tag)
                     .map_err(|_| stale_receipt())?;
-                let (document, _, candidate) =
-                    listener_append_candidate(&raw, &key, port, knock.as_deref())?;
+                let (document, _, candidate) = listener_append_candidate(
+                    &raw,
+                    &key,
+                    &ListenerAppend { port, live: true },
+                    knock.as_deref(),
+                )?;
                 Ok((raw, document, candidate))
             }
         }))
@@ -1017,26 +1037,27 @@ mod tests {
             "remark": "owner note",
         }]});
         let raw = serde_json::to_vec(&original)?;
-        let (saved, endpoint, _) =
-            listener_append_candidate(&raw, "rule", 18805, None).expect("eligible loopback rule");
-        assert_eq!(endpoint, SocketAddr::from(([127, 0, 0, 1], 18805)));
+        let append = |raw: &[u8], port| {
+            listener_append_candidate(raw, "rule", &ListenerAppend { port, live: false }, None)
+        };
+        let (saved, endpoints, _) = append(&raw, 18805).expect("eligible loopback rule");
         assert_eq!(
-            listener_append_candidate(&raw, "rule", 18804, None)
-                .expect_err("duplicate port")
-                .status,
+            endpoints,
+            [(SocketAddr::from(([127, 0, 0, 1], 18805)), false)]
+        );
+        assert_eq!(
+            append(&raw, 18804).expect_err("duplicate port").status,
             StatusCode::CONFLICT,
         );
         assert_eq!(
-            listener_append_candidate(&raw, "rule", 18806, None)
-                .expect_err("same port as target")
-                .status,
+            append(&raw, 18806).expect_err("same port as target").status,
             StatusCode::BAD_REQUEST,
         );
         original["rules"][0]["listenPorts"] = json!("18804,18805");
         assert_eq!(saved, original);
         original["rules"][0]["targetPorts"] = json!("18806,18807");
         assert_eq!(
-            listener_append_candidate(&serde_json::to_vec(&original)?, "rule", 18808, None)
+            append(&serde_json::to_vec(&original)?, 18808)
                 .expect_err("positional fallback")
                 .status,
             StatusCode::BAD_REQUEST,
@@ -1044,7 +1065,7 @@ mod tests {
         original["rules"][0]["targetPorts"] = json!("18806");
         original["rules"][0]["listenAddress"] = json!("0.0.0.0");
         assert_eq!(
-            listener_append_candidate(&serde_json::to_vec(&original)?, "rule", 18808, None)
+            append(&serde_json::to_vec(&original)?, 18808)
                 .expect_err("non-loopback listener")
                 .status,
             StatusCode::BAD_REQUEST,

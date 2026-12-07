@@ -586,7 +586,7 @@ async fn guarded_routing_recovers_a_partial_bind_and_confirms_a_live_generation(
 }
 
 #[tokio::test]
-async fn dual_family_routing_removal_preserves_established_relays() -> Result<()> {
+async fn dual_family_routing_port_changes_preserve_established_relays() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
     let admin_reservation = TcpListener::bind("127.0.0.1:0").await?;
@@ -772,6 +772,75 @@ async fn dual_family_routing_removal_preserves_established_relays() -> Result<()
             .context("saved routing bytes")?,
     )?;
     assert_eq!(saved["rules"][0]["listenPorts"], retained.to_string());
+
+    let (append_v4, append_v6) = reserve_dual_listener_port().await?;
+    let appended = append_v4.local_addr()?.port();
+    drop(append_v4);
+    let preview_append = |live| {
+        request(Method::POST, APPEND_PREVIEW)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(
+                json!({"port": appended, "live": live}).to_string(),
+            )))
+    };
+    let append = |receipt: &header::HeaderValue| {
+        request(Method::POST, APPEND)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-gately-confirm", "1")
+            .header(RECEIPT, receipt)
+            .body(Full::new(Bytes::from(
+                json!({"port": appended, "live": true}).to_string(),
+            )))
+    };
+    let (status, headers, findings) = exchange(admin, preview_append(true)?).await?;
+    assert_eq!(status, StatusCode::OK, "{findings}");
+    assert_eq!(findings.as_array().context("preview findings")?.len(), 1);
+    assert!(!headers.contains_key(RECEIPT));
+    drop(append_v6);
+    assert_eq!(
+        exchange(admin, preview_append(false)?).await?.0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, headers, findings) = exchange(admin, preview_append(true)?).await?;
+    assert_eq!((status, findings), (StatusCode::OK, json!([])));
+    let receipt = headers.get(RECEIPT).context("dual-family append receipt")?;
+
+    let ipv6_blocker = tokio::net::TcpSocket::new_v6()?;
+    socket2::SockRef::from(&ipv6_blocker).set_only_v6(true)?;
+    ipv6_blocker.bind((std::net::Ipv6Addr::UNSPECIFIED, appended).into())?;
+    let ipv6_blocker = ipv6_blocker.listen(1)?;
+    let before_append = store.load_raw("protoroute")?;
+    assert_eq!(
+        exchange(admin, append(receipt)?).await?.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(store.load_raw("protoroute")?, before_append);
+    assert!(TcpStream::connect(addresses(appended)[0]).await.is_err());
+    drop(ipv6_blocker);
+
+    let (status, headers, response) = exchange(admin, append(receipt)?).await?;
+    assert_eq!((status, response), (StatusCode::OK, json!({"ok": true})));
+    assert_eq!(headers["x-ferrumgate-activation"], "live");
+    for port in [retained, appended] {
+        for address in addresses(port) {
+            drop(relay(address).await?);
+        }
+    }
+    for (client, target) in &mut relays {
+        client.write_all(b"keep").await?;
+        let mut bytes = [0; 4];
+        timeout(DEADLINE, target.read_exact(&mut bytes)).await??;
+        assert_eq!(&bytes, b"keep");
+    }
+    let saved: Value = serde_json::from_slice(
+        &store
+            .load_raw("protoroute")?
+            .context("dual listener append")?,
+    )?;
+    assert_eq!(
+        saved["rules"][0]["listenPorts"],
+        format!("{retained},{appended}")
+    );
     child.kill().await?;
     Ok(())
 }

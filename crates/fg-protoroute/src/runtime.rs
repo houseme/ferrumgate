@@ -245,6 +245,14 @@ impl ListenSpec {
             auto_firewall: rule.auto_firewall,
         })
     }
+
+    fn allows_live_port_edit(&self) -> bool {
+        let loopback = self.protocols.len() == 1
+            && parse_listen_ip(&self.listen_address).is_some_and(|ip| ip.is_loopback());
+        let separate_families =
+            self.protocols == [Net::Tcp4, Net::Tcp6] && self.listen_address.is_empty();
+        (loopback || separate_families) && !self.auto_firewall
+    }
 }
 
 /// Status of one bound or failed `(protocol, port)` listener.
@@ -478,8 +486,8 @@ impl Manager {
         Ok((saved, false))
     }
 
-    /// Binds an additional loopback socket, commits the caller's validated
-    /// configuration, then publishes the socket to the running rule.
+    /// Binds every socket for an additional TCP port, commits the caller's
+    /// validated configuration, then publishes the port to the running rule.
     pub async fn save_listener_append<E>(
         &self,
         candidate: FileConfig,
@@ -489,7 +497,7 @@ impl Manager {
         reject: impl Fn(anyhow::Error) -> E,
     ) -> std::result::Result<(), E> {
         let mut state = self.state.lock().await;
-        let (index, next, spec, runtime, net) = (|| {
+        let (index, next, spec, runtime) = (|| {
             anyhow::ensure!(
                 state.running && !self.relay_cancel.is_cancelled(),
                 "routing is not running"
@@ -518,32 +526,34 @@ impl Manager {
                 "existing listeners are not healthy"
             );
             let spec = ListenSpec::from_rule(next, &candidate.settings)?;
-            let &[net] = spec.protocols.as_slice() else {
-                anyhow::bail!("listener append requires one protocol family");
-            };
             anyhow::ensure!(
-                parse_listen_ip(&spec.listen_address).is_some_and(|ip| ip.is_loopback())
-                    && !spec.auto_firewall,
-                "listener append requires an explicit loopback address"
+                spec.allows_live_port_edit(),
+                "listener append requires an explicit loopback or separate IPv4 and IPv6 listeners without automatic firewall"
             );
             let mut previous = spec.ports.clone();
             previous.retain(|candidate_port| *candidate_port != port);
             anyhow::ensure!(
-                spec.ports.len() == previous.len() + 1 && previous == active.spec.ports,
-                "listener append must add exactly one port"
+                port != 0 && spec.ports.len() == previous.len() + 1 && previous == active.spec.ports,
+                "listener append must add exactly one fixed port"
             );
             let old = active.runtime.load();
             let runtime = RuleRuntime::compile(next, &candidate.settings, &self.deps, Some(&old))?;
-            Ok((index, next.clone(), spec, Arc::new(runtime), net))
+            Ok((index, next.clone(), spec, Arc::new(runtime)))
         })()
         .map_err(&reject)?;
-        let listener = bind_tcp(net, &spec.listen_address, port)
-            .await
-            .map_err(&reject)?;
-        let actual = listener
-            .local_addr()
-            .context("appended socket address")
-            .map_err(&reject)?;
+        // Keep each new socket unpublished until the whole port can bind and the
+        // guarded configuration save succeeds. An error drops every socket.
+        let mut listeners = Vec::with_capacity(spec.protocols.len());
+        for &net in &spec.protocols {
+            let listener = bind_tcp(net, &spec.listen_address, port)
+                .await
+                .map_err(&reject)?;
+            let actual = listener
+                .local_addr()
+                .context("appended socket address")
+                .map_err(&reject)?;
+            listeners.push((net, listener, actual));
+        }
         let active = state
             .active
             .get_mut(key)
@@ -564,14 +574,16 @@ impl Manager {
                 .filter_map(|entry| validate::parse_ip_or_cidr(entry))
                 .collect(),
         ));
-        self.add_listener(
-            active,
-            net,
-            listener,
-            (actual.port(), Some(actual)),
-            port_quota,
-            source_quota,
-        );
+        for (net, listener, actual) in listeners {
+            self.add_listener(
+                active,
+                net,
+                listener,
+                (port, Some(actual)),
+                Arc::clone(&port_quota),
+                Arc::clone(&source_quota),
+            );
+        }
         active.listeners.sort_by_key(|listener| listener.port);
         state.config.rules[index] = next;
         self.sync_open_ports(&state);
@@ -618,12 +630,8 @@ impl Manager {
                 .active
                 .get(key)
                 .context("routing rule is not listening")?;
-            let loopback = active.spec.protocols.len() == 1
-                && parse_listen_ip(&active.spec.listen_address).is_some_and(|ip| ip.is_loopback());
-            let separate_families = active.spec.protocols == [Net::Tcp4, Net::Tcp6]
-                && active.spec.listen_address.is_empty();
             anyhow::ensure!(
-                (loopback || separate_families) && !active.spec.auto_firewall,
+                active.spec.allows_live_port_edit(),
                 "listener removal requires an explicit loopback or separate IPv4 and IPv6 listeners without automatic firewall"
             );
             anyhow::ensure!(
