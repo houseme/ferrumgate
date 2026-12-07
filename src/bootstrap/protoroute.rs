@@ -293,7 +293,7 @@ pub(super) fn mount(
                     if append_receipt_mac(&signing_key, &raw, &key, update.port, false).verify_slice(&tag).is_err() {
                         return Err(stale_receipt());
                     }
-                    let (document, _, _) = listener_append_candidate(&raw, &key, &update, append_knock.as_deref())?;
+                    let ListenerAppendCandidate { document, .. } = listener_append_candidate(&raw, &key, &update, append_knock.as_deref())?;
                     let result = append_store.save_listener_wait_restart(
                         GuardedConfig::Protoroute, Some(&raw), &document, timeout,
                     ).map_err(|_| internal("could not save routing configuration"))?
@@ -529,7 +529,8 @@ fn check_listener_append(
     signing_key: &[u8],
 ) -> Result<(HeaderMap, Json<Vec<RiskView>>), ApiError> {
     let raw = load_routing_bytes(store)?;
-    let (_, endpoints, _) = listener_append_candidate(&raw, key, &update, knock)?;
+    let ListenerAppendCandidate { endpoints, .. } =
+        listener_append_candidate(&raw, key, &update, knock)?;
     let findings = probe_with_tcp_families(CONFIG_NAME, &["listenPorts"], endpoints, Vec::new());
     recheck_preflight(store, &raw)?;
     let mut headers = HeaderMap::new();
@@ -568,12 +569,19 @@ fn append_receipt_mac(
     )
 }
 
+#[derive(Debug)]
+struct ListenerAppendCandidate {
+    document: Value,
+    endpoints: Vec<(SocketAddr, bool)>,
+    config: FileConfig,
+}
+
 fn listener_append_candidate(
     raw: &[u8],
     key: &str,
     update: &ListenerAppend,
     knock: Option<&dyn KnockProvider>,
-) -> Result<(Value, Vec<(SocketAddr, bool)>, FileConfig), ApiError> {
+) -> Result<ListenerAppendCandidate, ApiError> {
     let port = update.port;
     let config =
         normalize_managed_with_knock(serde_json::from_slice(raw).map_err(|_| invalid())?, knock)
@@ -651,7 +659,11 @@ fn listener_append_candidate(
         knock,
     )
     .map_err(|_| invalid())?;
-    Ok((document, endpoints, candidate))
+    Ok(ListenerAppendCandidate {
+        document,
+        endpoints,
+        config: candidate,
+    })
 }
 
 async fn append_live_listener(
@@ -675,7 +687,11 @@ async fn append_live_listener(
                 append_receipt_mac(&signing_key, &raw, &key, port, true)
                     .verify_slice(&tag)
                     .map_err(|_| stale_receipt())?;
-                let (document, _, candidate) = listener_append_candidate(
+                let ListenerAppendCandidate {
+                    document,
+                    config: candidate,
+                    ..
+                } = listener_append_candidate(
                     &raw,
                     &key,
                     &ListenerAppend { port, live: true },
@@ -1040,7 +1056,11 @@ mod tests {
         let append = |raw: &[u8], port| {
             listener_append_candidate(raw, "rule", &ListenerAppend { port, live: false }, None)
         };
-        let (saved, endpoints, _) = append(&raw, 18805).expect("eligible loopback rule");
+        let ListenerAppendCandidate {
+            document: saved,
+            endpoints,
+            ..
+        } = append(&raw, 18805).expect("eligible loopback rule");
         assert_eq!(
             endpoints,
             [(SocketAddr::from(([127, 0, 0, 1], 18805)), false)]
