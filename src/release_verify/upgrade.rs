@@ -38,12 +38,12 @@ const CANDIDATE: &str = "candidate";
 const ROLLBACK: &str = "rollback";
 const RECEIPT: &str = "receipt.json";
 const ACTIVE: &str = "fgate";
+const RESTORED: &str = "fgate.rollback";
 
 pub(super) struct UpgradeSource<'a> {
     pub signing_key_id: &'a str,
     pub target: &'a str,
     pub archive: &'a ChecksumEntry,
-    pub current: &'a Path,
     pub expected_current_sha256: &'a str,
 }
 
@@ -75,6 +75,7 @@ pub(super) fn parse_sha256(value: &str) -> Result<String, &'static str> {
 pub(super) fn publish(
     mut candidate: BinaryCandidate,
     candidate_bytes: u64,
+    current: &Path,
     source: &UpgradeSource<'_>,
 ) -> Result<String> {
     let create_file = |name| {
@@ -87,7 +88,7 @@ pub(super) fn publish(
         .map(File::from)
     };
     let mut rollback = create_file(ROLLBACK).context("create private rollback copy")?;
-    let rollback_bytes = read_regular(source.current, |file, metadata| {
+    let rollback_bytes = read_regular(current, |file, metadata| {
         let size = current_executable_size(metadata)?;
         ensure!(
             io::copy(&mut file.take(size + 1), &mut rollback)? == size,
@@ -160,6 +161,7 @@ pub(super) fn verify(
     path: &Path,
     extracted: &mut File,
     candidate_bytes: u64,
+    current: &Path,
     source: &UpgradeSource<'_>,
     require_activated: bool,
 ) -> Result<String> {
@@ -167,22 +169,50 @@ pub(super) fn verify(
     // owner of the private handoff created under the same filesystem identity.
     let owner = extracted.metadata()?.uid();
     let (path, directory) = open_bundle(path)?;
-    let candidate = Executable {
-        filename: CANDIDATE,
-        bytes: candidate_bytes,
-        sha256: bounded_sha256(extracted, candidate_bytes)?,
-    };
+    let candidate = candidate_executable(extracted, candidate_bytes)?;
     verify_bundle(
         &path,
         &directory,
         owner,
         &candidate,
         source,
+        Rollback::CheckCurrent(current),
         require_activated,
     )
+    .map(|(receipt, _)| receipt)
 }
 
 pub(super) fn activate(
+    path: &Path,
+    extracted: &mut File,
+    candidate_bytes: u64,
+    current: &Path,
+    source: &UpgradeSource<'_>,
+) -> Result<String> {
+    let owner = extracted.metadata()?.uid();
+    let (path, directory) = open_bundle(path)?;
+    let candidate = candidate_executable(extracted, candidate_bytes)?;
+    let mut active = stage_binary(&path, &directory, owner, ACTIVE)?;
+    extracted.rewind()?;
+    ensure!(
+        io::copy(&mut extracted.take(candidate_bytes + 1), &mut active.file)? == candidate_bytes
+            && bounded_sha256(&mut active.file, candidate_bytes)? == candidate.sha256,
+        "staged active executable differs from the signed candidate"
+    );
+    let (receipt, _) = verify_bundle(
+        &path,
+        &directory,
+        owner,
+        &candidate,
+        source,
+        Rollback::CheckCurrent(current),
+        false,
+    )?;
+    active.publish(candidate_bytes)?;
+    Ok(receipt)
+}
+
+pub(super) fn prepare_rollback(
     path: &Path,
     extracted: &mut File,
     candidate_bytes: u64,
@@ -190,29 +220,39 @@ pub(super) fn activate(
 ) -> Result<String> {
     let owner = extracted.metadata()?.uid();
     let (path, directory) = open_bundle(path)?;
-    let opened = fstat(&directory)?;
-    check_bundle_owner(&opened, owner)?;
+    let candidate = candidate_executable(extracted, candidate_bytes)?;
+    let mut restored = stage_binary(&path, &directory, owner, RESTORED)?;
+    let (receipt, bytes) = verify_bundle(
+        &path,
+        &directory,
+        owner,
+        &candidate,
+        source,
+        Rollback::CopyTo(&mut restored.file),
+        false,
+    )?;
+    restored.publish(bytes)?;
+    Ok(receipt)
+}
 
-    let candidate = Executable {
+fn candidate_executable(extracted: &mut File, bytes: u64) -> Result<Executable> {
+    Ok(Executable {
         filename: CANDIDATE,
-        bytes: candidate_bytes,
-        sha256: bounded_sha256(extracted, candidate_bytes)?,
-    };
-    let mut active = BinaryCandidate::new(&path.join(ACTIVE))?;
-    let parent = fstat(&active.parent)?;
+        bytes,
+        sha256: bounded_sha256(extracted, bytes)?,
+    })
+}
+
+fn stage_binary(path: &Path, directory: &File, owner: u32, name: &str) -> Result<BinaryCandidate> {
+    let opened = fstat(directory)?;
+    check_bundle_owner(&opened, owner)?;
+    let staged = BinaryCandidate::new(&path.join(name))?;
+    let parent = fstat(&staged.parent)?;
     ensure!(
         (opened.st_dev, opened.st_ino) == (parent.st_dev, parent.st_ino),
-        "upgrade bundle moved before activation"
+        "upgrade bundle moved before staging"
     );
-    extracted.rewind()?;
-    ensure!(
-        io::copy(&mut extracted.take(candidate_bytes + 1), &mut active.file)? == candidate_bytes
-            && bounded_sha256(&mut active.file, candidate_bytes)? == candidate.sha256,
-        "staged active executable differs from the signed candidate"
-    );
-    let receipt = verify_bundle(&path, &directory, owner, &candidate, source, false)?;
-    active.publish(candidate_bytes)?;
-    Ok(receipt)
+    Ok(staged)
 }
 
 fn open_bundle(path: &Path) -> Result<(PathBuf, File)> {
@@ -232,24 +272,29 @@ fn check_bundle_owner(stat: &fs::Stat, owner: u32) -> Result<()> {
     Ok(())
 }
 
+enum Rollback<'a> {
+    CheckCurrent(&'a Path),
+    CopyTo(&'a mut File),
+}
+
 fn verify_bundle(
     path: &Path,
     directory: &File,
     owner: u32,
     candidate: &Executable,
     source: &UpgradeSource<'_>,
+    rollback: Rollback<'_>,
     require_activated: bool,
-) -> Result<String> {
+) -> Result<(String, u64)> {
     let initial = fstat(directory)?;
     check_bundle_owner(&initial, owner)?;
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let entry = |name| {
+        statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
+            .with_context(|| format!("inspect upgrade bundle entry {name}"))
+    };
 
-    read_regular(source.current, |current, metadata| {
-        let bytes = current_executable_size(metadata)?;
-        ensure!(
-            bounded_sha256(current, bytes)? == source.expected_current_sha256,
-            "current executable SHA-256 mismatch"
-        );
+    let verify = |bytes, mut output: Option<&mut File>| {
         let receipt = source.receipt(candidate, bytes)?;
         let receipt_file = format!("{receipt}\n");
         let receipt_sha256 = sha256_reader(receipt_file.as_bytes())?;
@@ -264,10 +309,6 @@ fn verify_bundle(
             ),
         ];
 
-        let entry = |name| {
-            statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
-                .with_context(|| format!("inspect upgrade bundle entry {name}"))
-        };
         let active = require_activated.then_some((
             ACTIVE,
             candidate.bytes,
@@ -298,8 +339,19 @@ fn verify_bundle(
                 same_stat_revision(&before, &fstat(&file)?),
                 "upgrade bundle entry {name} changed while opening"
             );
+            let actual = if name == ROLLBACK
+                && let Some(output) = output.take()
+            {
+                ensure!(
+                    io::copy(&mut (&mut file).take(bytes + 1), output)? == bytes,
+                    "rollback executable length changed while reading"
+                );
+                bounded_sha256(output, bytes)?
+            } else {
+                bounded_sha256(&mut file, bytes)?
+            };
             ensure!(
-                bounded_sha256(&mut file, bytes)? == digest,
+                actual == digest,
                 "upgrade bundle entry {name} SHA-256 mismatch"
             );
             ensure!(
@@ -318,8 +370,26 @@ fn verify_bundle(
             same_stat_revision(&initial, &fs::lstat(path)?),
             "upgrade bundle changed during verification"
         );
-        Ok(receipt)
-    })
+        Ok((receipt, bytes))
+    };
+    match rollback {
+        Rollback::CheckCurrent(path) => read_regular(path, |current, metadata| {
+            let bytes = current_executable_size(metadata)?;
+            ensure!(
+                bounded_sha256(current, bytes)? == source.expected_current_sha256,
+                "current executable SHA-256 mismatch"
+            );
+            verify(bytes, None)
+        }),
+        Rollback::CopyTo(output) => {
+            let bytes = u64::try_from(entry(ROLLBACK)?.st_size)?;
+            ensure!(
+                (1..=MAX_UPGRADE_BINARY).contains(&bytes),
+                "rollback executable must be nonempty and at most {MAX_UPGRADE_BINARY} bytes"
+            );
+            verify(bytes, Some(output))
+        }
+    }
 }
 
 fn current_executable_size(metadata: &Metadata) -> Result<u64> {

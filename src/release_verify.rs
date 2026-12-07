@@ -22,7 +22,7 @@ const LAYOUT_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Args)]
 #[cfg_attr(
     any(target_os = "linux", target_os = "macos"),
-    command(group(clap::ArgGroup::new("upgrade_mode").args(["prepare_upgrade", "verify_upgrade", "activate_upgrade"])))
+    command(group(clap::ArgGroup::new("upgrade_mode").args(["prepare_upgrade", "verify_upgrade", "activate_upgrade", "prepare_rollback"])))
 )]
 pub(super) struct VerifyReleaseArgs {
     /// The local release artifact to verify.
@@ -78,7 +78,7 @@ pub(super) struct VerifyReleaseArgs {
     #[arg(
         long,
         requires = "verify_upgrade",
-        conflicts_with_all = ["prepare_upgrade", "activate_upgrade", "prepare_binary", "directory"]
+        conflicts_with_all = ["prepare_upgrade", "activate_upgrade", "prepare_rollback", "prepare_binary", "directory"]
     )]
     require_activated: bool,
     /// Recheck the handoff and publish DIR/fgate for offline activation without overwriting.
@@ -90,6 +90,15 @@ pub(super) struct VerifyReleaseArgs {
         value_name = "DIR"
     )]
     activate_upgrade: Option<PathBuf>,
+    /// Verify the handoff and publish DIR/fgate.rollback without overwriting.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[arg(
+        long,
+        requires_all = ["expect_target", "inspect_layout", "expected_current_sha256"],
+        conflicts_with_all = ["directory", "prepare_binary", "current_binary"],
+        value_name = "DIR"
+    )]
+    prepare_rollback: Option<PathBuf>,
     /// Current local executable to use as the reference for the rollback copy.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[arg(long, requires = "upgrade_mode", value_name = "PATH")]
@@ -195,6 +204,7 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
             .verify_upgrade
             .as_ref()
             .or(args.activate_upgrade.as_ref())
+            .or(args.prepare_rollback.as_ref())
             .map(|_| tempfile::tempfile())
             .transpose()
             .context("create a private executable snapshot")?;
@@ -219,6 +229,7 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
             .as_ref()
             .or(args.verify_upgrade.as_ref())
             .or(args.activate_upgrade.as_ref())
+            .or(args.prepare_rollback.as_ref())
         {
             let size = layout
                 .as_ref()
@@ -231,26 +242,32 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
                     .as_deref()
                     .context("missing release target")?,
                 archive: entry,
-                current: args
-                    .current_binary
-                    .as_deref()
-                    .context("missing current binary")?,
                 expected_current_sha256: args
                     .expected_current_sha256
                     .as_deref()
                     .context("missing current binary SHA-256")?,
             };
+            let current = || {
+                args.current_binary
+                    .as_deref()
+                    .context("missing current binary")
+            };
             let (action, receipt) = if let Some(candidate) = candidate {
                 (
                     "Prepared verified",
-                    upgrade::publish(candidate, size, &source)?,
+                    upgrade::publish(candidate, size, current()?, &source)?,
                 )
             } else {
                 let mut extracted = verified_executable.context("missing executable snapshot")?;
-                if args.activate_upgrade.is_some() {
+                if args.prepare_rollback.is_some() {
+                    (
+                        "Prepared offline rollback from",
+                        upgrade::prepare_rollback(directory, &mut extracted, size, &source)?,
+                    )
+                } else if args.activate_upgrade.is_some() {
                     (
                         "Activated offline",
-                        upgrade::activate(directory, &mut extracted, size, &source)?,
+                        upgrade::activate(directory, &mut extracted, size, current()?, &source)?,
                     )
                 } else {
                     (
@@ -259,6 +276,7 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
                             directory,
                             &mut extracted,
                             size,
+                            current()?,
                             &source,
                             args.require_activated,
                         )?,

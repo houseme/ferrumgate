@@ -680,6 +680,13 @@ fn publishes_an_upgrade_bundle_bound_to_the_signed_archive_and_current_binary() 
             ])
             .output()
     };
+    let prepare_rollback = |directory: &Path, digest: &str| {
+        base_command()
+            .arg("--prepare-rollback")
+            .arg(directory)
+            .args(["--expected-current-sha256", digest])
+            .output()
+    };
     let active_path = bundle.join("fgate");
     let verified = verify(&bundle)?;
     assert!(verified.status.success(), "{verified:?}");
@@ -850,6 +857,68 @@ fn publishes_an_upgrade_bundle_bound_to_the_signed_archive_and_current_binary() 
     assert!(mismatched_active.stdout.is_empty());
     assert_eq!(fs::read(&active_path)?, changed);
     assert_eq!(verify(&bundle)?.stdout, prepared.stdout);
+
+    let restored_path = bundle.join("fgate.rollback");
+    let rollback_with_installed = command(&current)
+        .args(["--prepare-rollback", "upgrade"])
+        .args(["--expected-current-sha256", &current_sha256])
+        .output()?;
+    assert_eq!(rollback_with_installed.status.code(), Some(2));
+    assert!(!restored_path.exists());
+    assert_eq!(
+        base_command()
+            .args(["--prepare-rollback", "upgrade"])
+            .output()?
+            .status
+            .code(),
+        Some(2)
+    );
+    assert!(!restored_path.exists());
+
+    // The old executable may have been replaced already. Recovery trusts the
+    // independently recorded digest and leaves the active candidate alone.
+    fs::write(&current, candidate)?;
+    let wrong_digest = prepare_rollback(&bundle, &"0".repeat(64))?;
+    assert!(!wrong_digest.status.success(), "{wrong_digest:?}");
+    assert!(
+        String::from_utf8_lossy(&wrong_digest.stderr).contains("entry rollback SHA-256 mismatch")
+    );
+    assert!(wrong_digest.stdout.is_empty());
+    assert!(!restored_path.exists());
+    fs::write(&rollback_path, candidate)?;
+    let changed_rollback = prepare_rollback(&bundle, &current_sha256)?;
+    assert!(!changed_rollback.status.success(), "{changed_rollback:?}");
+    assert!(
+        String::from_utf8_lossy(&changed_rollback.stderr)
+            .contains("entry rollback SHA-256 mismatch")
+    );
+    assert!(!restored_path.exists());
+    fs::write(&rollback_path, old)?;
+    assert!(
+        !prepare_rollback(&bundle_alias.join("."), &current_sha256)?
+            .status
+            .success()
+    );
+    symlink("missing-recovery-target", &restored_path)?;
+    assert!(!prepare_rollback(&bundle, &current_sha256)?.status.success());
+    assert_eq!(
+        fs::read_link(&restored_path)?,
+        Path::new("missing-recovery-target")
+    );
+    fs::remove_file(&restored_path)?;
+    let restored = prepare_rollback(&bundle, &current_sha256)?;
+    assert!(restored.status.success(), "{restored:?}");
+    assert_eq!(restored.stdout, prepared.stdout);
+    assert_eq!(fs::read(&restored_path)?, old);
+    assert_eq!(
+        fs::metadata(&restored_path)?.permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(!prepare_rollback(&bundle, &current_sha256)?.status.success());
+    assert_eq!(fs::read(&restored_path)?, old);
+    assert_eq!(fs::read(&active_path)?, changed);
+    assert_eq!(fs::read(&current)?, candidate);
+    fs::write(&current, old)?;
 
     assert_eq!(fs::read(&current)?, old);
     assert_eq!(fs::metadata(&current)?.permissions().mode() & 0o777, 0o755);
