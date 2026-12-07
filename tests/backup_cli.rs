@@ -2406,6 +2406,36 @@ async fn restores_observed_local_backup_policy_and_can_roll_it_back() -> Result<
     assert_eq!(store.versions("backup")?.len(), 1);
 
     let before_schedule = store.load_raw("backup")?.context("restored retention")?;
+    for incomplete in [
+        json!({"schedule": "@hourly"}),
+        json!({"keepCount": 9}),
+        json!({"keepDays": 15}),
+    ] {
+        std::fs::write(
+            source.path().join("backup.json"),
+            serde_json::to_vec(&json!({"settings": incomplete}))?,
+        )?;
+        let partial = Bytes::from(fg_backup::archive::pack_config_dir(
+            source.path(),
+            OffsetDateTime::now_utc(),
+        )?);
+        let request = stage_archive(&partial).await?;
+        for path in [PREVIEW_RETENTION, APPLY] {
+            let (parts, body) = preview_fields(path, admin, &request).await?;
+            assert_eq!(parts.status, StatusCode::BAD_REQUEST, "{path}: {body:?}");
+        }
+        assert_eq!(store.load_raw("backup")?, Some(before_schedule.clone()));
+        assert_eq!(store.versions("backup")?.len(), 1);
+        let id = request["candidateId"].as_str().context("candidate id")?;
+        let discard = format!("{CANDIDATE_PATH}?candidateId={id}");
+        assert_eq!(
+            call(Method::DELETE, &discard, admin, Bytes::new())
+                .await?
+                .0
+                .status,
+            StatusCode::NO_CONTENT
+        );
+    }
     let apply_schedule = async |request: &Value| {
         call(
             Method::POST,

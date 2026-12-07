@@ -1276,7 +1276,7 @@ impl BackupManager {
     }
 
     /// Restores just the local retention fields in the existing backup configuration.
-    /// The saved policy takes effect when the process next starts.
+    /// The archive must include both fields. The saved policy takes effect at the next startup.
     #[cfg(unix)]
     pub async fn restore_candidate_retention(
         self: &Arc<Self>,
@@ -1492,30 +1492,29 @@ impl BackupManager {
             let compared =
                 downloads.compare_restore_archive(&zip, digest, true, &cancel, |entry| {
                     if entry.name == "backup.json" {
-                        if restore_schedule {
-                            let original: serde_json::Value = serde_json::from_slice(&entry.data)
-                                .map_err(|_| ManagerError::BadRequest("invalid backup settings".into()))?;
-                            let settings = &original["settings"];
-                            if !settings["schedule"]
-                                .as_str()
-                                .is_some_and(|schedule| !schedule.trim().is_empty())
-                            {
-                                return Err(ManagerError::BadRequest(
-                                    "backup schedule restore requires an explicit archived schedule".into(),
-                                ));
-                            }
-                            if restore_retention
-                                && (!settings["keepCount"].is_u64() || !settings["keepDays"].is_u64())
-                            {
-                                return Err(ManagerError::BadRequest(
-                                    "combined backup restore requires explicit archived keepCount and keepDays".into(),
-                                ));
-                            }
-                            if restore_enable && !settings["enable"].is_boolean() {
-                                return Err(ManagerError::BadRequest(
-                                    "automatic backup restore requires explicit archived enablement".into(),
-                                ));
-                            }
+                        // Check the selected fields before normalization fills defaults.
+                        let original: serde_json::Value = serde_json::from_slice(&entry.data)
+                            .map_err(|_| ManagerError::BadRequest("invalid backup settings".into()))?;
+                        let settings = &original["settings"];
+                        if restore_schedule && !settings["schedule"]
+                            .as_str()
+                            .is_some_and(|schedule| !schedule.trim().is_empty())
+                        {
+                            return Err(ManagerError::BadRequest(
+                                "backup schedule restore requires an explicit archived schedule".into(),
+                            ));
+                        }
+                        if restore_retention
+                            && (!settings["keepCount"].is_u64() || !settings["keepDays"].is_u64())
+                        {
+                            return Err(ManagerError::BadRequest(
+                                "backup retention restore requires explicit archived keepCount and keepDays".into(),
+                            ));
+                        }
+                        if restore_enable && !settings["enable"].is_boolean() {
+                            return Err(ManagerError::BadRequest(
+                                "automatic backup restore requires explicit archived enablement".into(),
+                            ));
                         }
                         archived = Some(local_restore_settings(&entry.data)?);
                     }
