@@ -1522,6 +1522,8 @@ async fn serve_oidc(
     if ["authorization", "origin", "referer"]
         .into_iter()
         .any(|name| parts.headers.get_all(name).iter().nth(1).is_some())
+        || (target.path() == oidc_paths::INTROSPECTION_PATH
+            && parts.headers.get_all(CONTENT_TYPE).iter().nth(1).is_some())
     {
         return reply(StatusCode::BAD_REQUEST);
     }
@@ -1532,6 +1534,7 @@ async fn serve_oidc(
             oidc_paths::LOGIN_PATH
                 | oidc_paths::TOKEN_PATH
                 | oidc_paths::REVOKE_PATH
+                | oidc_paths::INTROSPECTION_PATH
                 | oidc_paths::USERINFO_PATH
                 | oidc_paths::LOGOUT_PATH
         ) {
@@ -1561,7 +1564,7 @@ async fn serve_oidc(
             .headers
             .iter()
             .filter_map(|(name, value)| match name.as_str() {
-                "authorization" | "cookie" | "origin" | "referer" => {
+                "authorization" | "content-type" | "cookie" | "origin" | "referer" => {
                     Some((name.as_str(), value.to_str().ok()?))
                 }
                 _ => None,

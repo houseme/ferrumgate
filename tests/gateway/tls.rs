@@ -237,6 +237,7 @@ async fn directory_oidc_uses_tls_issuer_and_rotates_live_signing_state() -> Resu
     const VERIFIER: &str = "verifier-identifier-oidc-fixture-0123456789-ABCDEFG";
     const SECRET: &str = "fixture-oidc-client-secret";
     const OTHER_SECRET: &str = "fixture-oidc-other-secret";
+    const INTROSPECT_PATH: &str = "/__gately_oidc/introspect";
     // HTTP Basic encoding of the synthetic local-confidential client credentials.
     const BASIC: &str = "Basic bG9jYWwtY29uZmlkZW50aWFsOmZpeHR1cmUtb2lkYy1jbGllbnQtc2VjcmV0";
     let directory = tempfile::tempdir()?;
@@ -311,6 +312,15 @@ async fn directory_oidc_uses_tls_issuer_and_rotates_live_signing_state() -> Resu
         403
     );
     assert_eq!(
+        send(
+            &mut plain,
+            request(Method::POST, INTROSPECT_PATH, HOST, full("token=fixture")),
+        )
+        .await?
+        .status(),
+        403
+    );
+    assert_eq!(
         get(&mut plain, "elsewhere.test", DISCOVERY_PATH).await?.0,
         404
     );
@@ -332,6 +342,15 @@ async fn directory_oidc_uses_tls_issuer_and_rotates_live_signing_state() -> Resu
         discovery["revocation_endpoint_auth_methods_supported"],
         json!(["client_secret_basic", "client_secret_post"])
     );
+    assert_eq!(
+        discovery["introspection_endpoint"],
+        format!("{issuer}{INTROSPECT_PATH}")
+    );
+    assert_eq!(
+        discovery["introspection_endpoint_auth_methods_supported"],
+        json!(["client_secret_basic", "client_secret_post"])
+    );
+    assert_eq!(get(&mut secure, &authority, INTROSPECT_PATH).await?.0, 405);
     assert_eq!(get(&mut secure, &authority, "/").await?.1, "site");
     assert_eq!(get(&mut secure, HOST, DISCOVERY_PATH).await?.0, 421);
     let mut other = http_client(
@@ -483,6 +502,93 @@ async fn directory_oidc_uses_tls_issuer_and_rotates_live_signing_state() -> Resu
     }
     let access = tokens["access_token"].as_str().context("access token")?;
     let id_token = tokens["id_token"].as_str().context("ID token")?;
+    let introspect = |token| -> Result<_> {
+        let mut query = post_form(
+            INTROSPECT_PATH,
+            format!("token={token}&token_type_hint=refresh_token"),
+        );
+        query.headers_mut().insert(AUTHORIZATION, BASIC.parse()?);
+        Ok(query)
+    };
+    for token in [access, refresh] {
+        let response = send(&mut secure, introspect(token)?).await?;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        assert!(
+            !response
+                .headers()
+                .contains_key("access-control-allow-origin")
+        );
+        let report: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(report["active"], true);
+        assert_eq!(report["client_id"], "local-confidential");
+        assert_eq!(report["sub"], "u1");
+        assert_eq!(report["iss"], issuer);
+        assert!(report["exp"].as_i64() > report["iat"].as_i64());
+        assert!(report.get("token").is_none());
+    }
+    let post_credentials =
+        format!("client_id=local-confidential&client_secret={SECRET}&token={access}");
+    let response = send(
+        &mut secure,
+        post_form(INTROSPECT_PATH, post_credentials.clone()),
+    )
+    .await?;
+    assert_eq!(response.status(), 200);
+    let report: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    assert_eq!(report["active"], true);
+    assert_eq!(report["token_type"], "Bearer");
+    assert_eq!(report["scope"], "openid offline_access");
+    let untyped = request(
+        Method::POST,
+        INTROSPECT_PATH,
+        &authority,
+        full(post_credentials),
+    );
+    assert_eq!(send(&mut secure, untyped).await?.status(), 415);
+    for req in [
+        introspect(id_token)?,
+        introspect("unknown")?,
+        post_form(
+            INTROSPECT_PATH,
+            format!("client_id=local-other&client_secret={OTHER_SECRET}&token={access}"),
+        ),
+        post_form(
+            INTROSPECT_PATH,
+            format!("client_id=local-other&client_secret={OTHER_SECRET}&token={refresh}"),
+        ),
+    ] {
+        let response = send(&mut secure, req).await?;
+        assert_eq!(response.status(), 200);
+        let report: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(report, json!({"active": false}));
+    }
+    for (body, status) in [
+        (format!("client_id=local-confidential&token={access}"), 401),
+        (format!("client_id=local-app&token={access}"), 401),
+        (
+            format!(
+                "client_id=local-confidential&client_secret={SECRET}&token={access}&token=other"
+            ),
+            400,
+        ),
+        (
+            format!(
+                "client_id=local-confidential&client_secret={SECRET}&token={}",
+                "a".repeat(MAX_FORM_BYTES)
+            ),
+            413,
+        ),
+    ] {
+        assert_eq!(
+            send(&mut secure, post_form(INTROSPECT_PATH, body))
+                .await?
+                .status(),
+            status
+        );
+    }
     let use_access = || -> Result<_> {
         let mut request = request(Method::GET, USERINFO_PATH, &authority, full(""));
         request
@@ -538,15 +644,18 @@ async fn directory_oidc_uses_tls_issuer_and_rotates_live_signing_state() -> Resu
     assert_eq!(rejected.status(), 400);
     let error: Value = serde_json::from_slice(&rejected.into_body().collect().await?.to_bytes())?;
     assert_eq!(error["error"], "invalid_grant");
+    for token in [access, refresh] {
+        let response = send(&mut secure, introspect(token)?).await?;
+        assert_eq!(response.status(), 200);
+        let report: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(report, json!({"active": false}));
+    }
+    let still_active = refreshed["access_token"].as_str().context("access token")?;
     let mut prior_access = request(Method::GET, USERINFO_PATH, &authority, full(""));
-    prior_access.headers_mut().insert(
-        AUTHORIZATION,
-        format!(
-            "Bearer {}",
-            refreshed["access_token"].as_str().context("access token")?
-        )
-        .parse()?,
-    );
+    prior_access
+        .headers_mut()
+        .insert(AUTHORIZATION, format!("Bearer {still_active}").parse()?);
     assert_eq!(send(&mut secure, prior_access).await?.status(), 200);
 
     let auth_path = format!(
@@ -662,6 +771,10 @@ async fn directory_oidc_uses_tls_issuer_and_rotates_live_signing_state() -> Resu
     gateway.signal("-HUP").await?;
     gateway.wait_log("configuration reloaded").await?;
     assert_eq!(send(&mut secure, userinfo()).await?.status(), 200);
+    let response = send(&mut secure, introspect(still_active)?).await?;
+    assert_eq!(response.status(), 200);
+    let report: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    assert_eq!(report["active"], true);
     let rotated = KeyPair::generate()?;
     config["settings"]["oidc"]["signingKey"] = json!(rotated.to_pem());
     write(gateway.dir.path(), &config)?;
@@ -670,6 +783,10 @@ async fn directory_oidc_uses_tls_issuer_and_rotates_live_signing_state() -> Resu
     let jwks: Value = serde_json::from_slice(&get(&mut secure, &authority, JWKS_PATH).await?.1)?;
     assert_eq!(jwks["keys"][0]["kid"], rotated.kid());
     assert_eq!(send(&mut secure, userinfo()).await?.status(), 401);
+    let response = send(&mut secure, introspect(still_active)?).await?;
+    assert_eq!(response.status(), 200);
+    let report: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    assert_eq!(report, json!({"active": false}));
     let logout = send(
         &mut secure,
         request(

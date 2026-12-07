@@ -23,6 +23,7 @@ use super::jwt::{Claims, compute_at_hash, sign_rs256, verify_rs256};
 use super::keys::KeyPair;
 use super::model::{ACCESS_TOKEN_TTL_SECS, ID_TOKEN_TTL_SECS, MAX_FORM_BYTES, OidcClient};
 use super::revocation::{NewRefreshToken, RefreshToken, Revocation};
+use super::userinfo::validate_access_subject;
 use super::{
     OidcRequest, OidcResponse, OidcState, cors_preflight_response, decode_form_component,
     json_response_with_cors, parse_form_params, unix_seconds,
@@ -122,17 +123,9 @@ pub(super) fn handle_revoke(
     }
 
     let form = parse_form_params(req.body);
-    if ["token", "token_type_hint", "client_id", "client_secret"]
-        .iter()
-        .any(|key| form.iter().filter(|(name, _)| name == key).nth(1).is_some())
-    {
-        return oauth_error(400, "invalid_request", "duplicate form parameter", false);
-    }
-    let Some((_, token)) = form
-        .iter()
-        .find(|(name, value)| name == "token" && !value.is_empty())
-    else {
-        return oauth_error(400, "invalid_request", "token is required", false);
+    let token = match submitted_token(&form) {
+        Ok(token) => token,
+        Err(error) => return error,
     };
     let (client, _) = match authenticate_client(req, &form, clients) {
         Ok(authenticated) => authenticated,
@@ -167,6 +160,118 @@ pub(super) fn handle_revoke(
         ],
         body: Vec::new(),
     }
+}
+
+/// Reports the activity of a token belonging to the authenticated client (RFC 7662).
+pub(super) fn handle_introspection(
+    req: &OidcRequest<'_>,
+    state: &OidcState,
+    key_pair: &KeyPair,
+    issuer: &str,
+    revocation: &Revocation,
+) -> OidcResponse {
+    if !req.is_tls {
+        return oauth_error(403, "invalid_request", "HTTPS is required", false);
+    }
+    if req.method != "POST" {
+        return OidcResponse::method_not_allowed("POST");
+    }
+    if req.body.len() > MAX_FORM_BYTES {
+        return oauth_error(413, "invalid_request", "request body exceeds 64 KiB", false);
+    }
+    if !req.header("content-type").is_some_and(|value| {
+        value.split(';').next().is_some_and(|media_type| {
+            media_type
+                .trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        })
+    }) {
+        return oauth_error(
+            415,
+            "invalid_request",
+            "URL-encoded form is required",
+            false,
+        );
+    }
+
+    let form = parse_form_params(req.body);
+    let token = match submitted_token(&form) {
+        Ok(token) => token,
+        Err(error) => return error,
+    };
+    let (client, used_basic) = match authenticate_client(req, &form, &state.settings.clients) {
+        Ok(authenticated) => authenticated,
+        Err(error) => return error,
+    };
+    if client.public {
+        return oauth_error(
+            401,
+            "invalid_client",
+            "introspection requires a confidential client",
+            used_basic,
+        );
+    }
+
+    let now = unix_seconds(req.now);
+    let body = if let Some(record) = revocation.lookup_refresh_token(token, now)
+        && record.client_id == client.id
+        && verify_live_user(
+            &state.auth_users,
+            &state.auth_secret,
+            client,
+            &record.user_id,
+            &record.username,
+            &record.cred_fingerprint,
+        )
+        .is_some()
+    {
+        json!({
+            "active": true,
+            "client_id": client.id,
+            "sub": record.user_id,
+            "iss": issuer,
+            "scope": record.scopes.join(" "),
+            "iat": record.issued_at,
+            "exp": record.expires_at,
+        })
+    } else if let Ok(claims) = verify_rs256(key_pair, token, now, true)
+        && claims.aud == client.id
+        && claims.azp == client.id
+        && validate_access_subject(state, &claims, issuer, revocation).is_ok()
+    {
+        json!({
+            "active": true,
+            "client_id": client.id,
+            "sub": claims.sub,
+            "aud": claims.aud,
+            "iss": claims.iss,
+            "scope": claims.scope,
+            "token_type": "Bearer",
+            "iat": claims.iat,
+            "exp": claims.exp,
+        })
+    } else {
+        json!({"active": false})
+    };
+    json_response_with_cors(200, &body, "POST", NO_STORE)
+}
+
+fn submitted_token(form: &[(String, String)]) -> Result<&str, OidcResponse> {
+    if ["token", "token_type_hint", "client_id", "client_secret"]
+        .iter()
+        .any(|key| form.iter().filter(|(name, _)| name == key).nth(1).is_some())
+    {
+        return Err(oauth_error(
+            400,
+            "invalid_request",
+            "duplicate form parameter",
+            false,
+        ));
+    }
+    form.iter()
+        .find(|(name, value)| name == "token" && !value.is_empty())
+        .map(|(_, token)| token.as_str())
+        .ok_or_else(|| oauth_error(400, "invalid_request", "token is required", false))
 }
 
 #[allow(clippy::too_many_arguments)]

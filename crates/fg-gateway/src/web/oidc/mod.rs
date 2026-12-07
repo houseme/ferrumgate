@@ -56,9 +56,9 @@ use crate::web::auth::{SESSION_TTL, SSO_COOKIE, TOTP_COOKIE_TTL};
 use authorize::sign_reauth_token;
 use keys::{KeyError, KeyPair};
 use model::{
-    AUTHORIZE_PATH, DISCOVERY_PATH, JWKS_PATH, LOGIN_PATH, LOGOUT_PATH, MAX_FORM_BYTES, OIDC_PATH,
-    OIDC_SESSION_COOKIE, OIDC_TOTP_COOKIE, OidcSettings, REAUTH_PARAM, REVOKE_PATH, TOKEN_PATH,
-    USERINFO_PATH,
+    AUTHORIZE_PATH, DISCOVERY_PATH, INTROSPECTION_PATH, JWKS_PATH, LOGIN_PATH, LOGOUT_PATH,
+    MAX_FORM_BYTES, OIDC_PATH, OIDC_SESSION_COOKIE, OIDC_TOTP_COOKIE, OidcSettings, REAUTH_PARAM,
+    REVOKE_PATH, TOKEN_PATH, USERINFO_PATH,
 };
 use revocation::Revocation;
 use validate::{ParsedIssuer, parse_issuer};
@@ -426,7 +426,7 @@ impl OidcProvider {
 
         // HTTPS enforcement when the issuer scheme is `https`.
         if issuer.is_https() && !Self::is_effective_https(req) {
-            if req.method == "GET" || req.method == "HEAD" {
+            if matches!(req.method, "GET" | "HEAD") && req.path != INTROSPECTION_PATH {
                 let mut target = format!("{}{}", issuer.canonical, req.path);
                 if !req.query.is_empty() {
                     target.push('?');
@@ -479,6 +479,20 @@ impl OidcProvider {
                 &issuer.canonical,
                 &self.revocation,
             ),
+            INTROSPECTION_PATH if issuer.is_https() => {
+                let mut response = token::handle_introspection(
+                    req,
+                    &guard,
+                    key_pair,
+                    &issuer.canonical,
+                    &self.revocation,
+                );
+                // Introspection uses confidential client credentials over a back channel.
+                response
+                    .headers
+                    .retain(|(name, _)| !name.starts_with("Access-Control-"));
+                response
+            }
             USERINFO_PATH => userinfo::handle_userinfo(
                 req,
                 &guard,

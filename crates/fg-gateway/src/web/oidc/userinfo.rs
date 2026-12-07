@@ -6,9 +6,9 @@
 
 use serde_json::{Map, Value};
 
-use crate::web::auth::shared::cred_fingerprint;
+use crate::web::auth::shared::{AuthUser, cred_fingerprint};
 
-use super::jwt::verify_rs256;
+use super::jwt::{Claims, verify_rs256};
 use super::keys::KeyPair;
 use super::model::MAX_FORM_BYTES;
 use super::revocation::Revocation;
@@ -44,44 +44,10 @@ pub fn handle_userinfo(
         return unauthorized("invalid or expired access token");
     };
 
-    // Must be an Access Token minted by this issuer with `openid` scope (not an ID token).
-    if claims.iss != issuer || claims.at_hash.is_some() || !claims.has_scope("openid") {
-        return unauthorized("token is not a valid access token for this issuer");
-    }
-
-    // Immediate revocation check (user, client, user+client, group+client).
-    if !revocation.is_access_token_valid(&claims) {
-        return unauthorized("access token has been revoked");
-    }
-
-    // Live client & allow-list verification.
-    let client_id = claims.client_id();
-    let Some(client) = state.settings.find_client(client_id) else {
-        return unauthorized("client no longer exists");
+    let user = match validate_access_subject(state, &claims, issuer, revocation) {
+        Ok(user) => user,
+        Err(description) => return unauthorized(description),
     };
-
-    // Live shared-user verification (sub == immutable user.id).
-    let Some(user) = state.auth_users.iter().find(|u| u.id == claims.sub) else {
-        return unauthorized("user no longer exists");
-    };
-
-    // Generation changes and restarts invalidate issuance state.
-    let Some(record) = claims
-        .jti
-        .as_deref()
-        .and_then(|jti| revocation.access_token_record(jti))
-    else {
-        return unauthorized("access token is no longer active");
-    };
-    if record.username != user.name
-        || record.cred_fingerprint != cred_fingerprint(&state.auth_secret, user)
-    {
-        return unauthorized("user credentials or username changed");
-    }
-
-    if !client.allows_user(user) {
-        return unauthorized("user is no longer permitted for this client");
-    }
 
     // Build live claims filtered strictly by the token's granted scopes.
     let mut obj = Map::new();
@@ -113,6 +79,45 @@ pub fn handle_userinfo(
 
     let body = Value::Object(obj);
     json_response_with_cors(200, &body, USERINFO_CORS_METHODS, "no-store")
+}
+
+/// Checks live issuance and authorization state for a signature-verified access token.
+pub(super) fn validate_access_subject<'a>(
+    state: &'a OidcState,
+    claims: &Claims,
+    issuer: &str,
+    revocation: &Revocation,
+) -> Result<&'a AuthUser, &'static str> {
+    if claims.iss != issuer || claims.at_hash.is_some() || !claims.has_scope("openid") {
+        return Err("token is not a valid access token for this issuer");
+    }
+    if !revocation.is_access_token_valid(claims) {
+        return Err("access token has been revoked");
+    }
+    let client = state
+        .settings
+        .find_client(claims.client_id())
+        .ok_or("client no longer exists")?;
+    let user = state
+        .auth_users
+        .iter()
+        .find(|u| u.id == claims.sub)
+        .ok_or("user no longer exists")?;
+    // Generation changes and restarts invalidate issuance state.
+    let record = claims
+        .jti
+        .as_deref()
+        .and_then(|jti| revocation.access_token_record(jti))
+        .ok_or("access token is no longer active")?;
+    if record.username != user.name
+        || record.cred_fingerprint != cred_fingerprint(&state.auth_secret, user)
+    {
+        return Err("user credentials or username changed");
+    }
+    if !client.allows_user(user) {
+        return Err("user is no longer permitted for this client");
+    }
+    Ok(user)
 }
 
 fn extract_bearer_token(req: &OidcRequest<'_>) -> Option<String> {

@@ -17,8 +17,10 @@ pub const DISCOVERY_PATH: &str = "/.well-known/openid-configuration";
 pub const AUTHORIZE_PATH: &str = "/__gately_oidc/authorize";
 /// Token endpoint path.
 pub const TOKEN_PATH: &str = "/__gately_oidc/token";
-/// Refresh token revocation endpoint path for authenticated confidential clients.
+/// Token revocation endpoint path for authenticated confidential clients.
 pub const REVOKE_PATH: &str = "/__gately_oidc/revoke";
+/// Token introspection endpoint path for authenticated confidential clients.
+pub const INTROSPECTION_PATH: &str = "/__gately_oidc/introspect";
 /// UserInfo endpoint path.
 pub const USERINFO_PATH: &str = "/__gately_oidc/userinfo";
 /// JSON Web Key Set endpoint path.
@@ -51,7 +53,7 @@ pub const ID_TOKEN_TTL_SECS: u64 = 3600;
 pub const REFRESH_TOKEN_TTL_SECS: u64 = 30 * 24 * 3600;
 /// Re-authentication marker lifetime (30 minutes).
 pub const REAUTH_TTL_SECS: u64 = 30 * 60;
-/// Maximum accepted form body size at the token endpoint (64 KiB).
+/// Maximum accepted form body size at OIDC endpoints (64 KiB).
 pub const MAX_FORM_BYTES: usize = 64 * 1024;
 /// Minimum plaintext client secret length for confidential clients.
 pub const MIN_CLIENT_SECRET_LEN: usize = 16;
