@@ -37,6 +37,7 @@ struct Executable {
 const CANDIDATE: &str = "candidate";
 const ROLLBACK: &str = "rollback";
 const RECEIPT: &str = "receipt.json";
+const ACTIVE: &str = "fgate";
 
 pub(super) struct UpgradeSource<'a> {
     pub signing_key_id: &'a str,
@@ -160,6 +161,7 @@ pub(super) fn verify(
     extracted: &mut File,
     candidate_bytes: u64,
     source: &UpgradeSource<'_>,
+    require_activated: bool,
 ) -> Result<String> {
     // This snapshot was created by the verifier, so its owner is the expected
     // owner of the private handoff created under the same filesystem identity.
@@ -170,7 +172,14 @@ pub(super) fn verify(
         bytes: candidate_bytes,
         sha256: bounded_sha256(extracted, candidate_bytes)?,
     };
-    verify_bundle(&path, &directory, owner, &candidate, source)
+    verify_bundle(
+        &path,
+        &directory,
+        owner,
+        &candidate,
+        source,
+        require_activated,
+    )
 }
 
 pub(super) fn activate(
@@ -189,7 +198,7 @@ pub(super) fn activate(
         bytes: candidate_bytes,
         sha256: bounded_sha256(extracted, candidate_bytes)?,
     };
-    let mut active = BinaryCandidate::new(&path.join("fgate"))?;
+    let mut active = BinaryCandidate::new(&path.join(ACTIVE))?;
     let parent = fstat(&active.parent)?;
     ensure!(
         (opened.st_dev, opened.st_ino) == (parent.st_dev, parent.st_ino),
@@ -201,7 +210,7 @@ pub(super) fn activate(
             && bounded_sha256(&mut active.file, candidate_bytes)? == candidate.sha256,
         "staged active executable differs from the signed candidate"
     );
-    let receipt = verify_bundle(&path, &directory, owner, &candidate, source)?;
+    let receipt = verify_bundle(&path, &directory, owner, &candidate, source, false)?;
     active.publish(candidate_bytes)?;
     Ok(receipt)
 }
@@ -229,6 +238,7 @@ fn verify_bundle(
     owner: u32,
     candidate: &Executable,
     source: &UpgradeSource<'_>,
+    require_activated: bool,
 ) -> Result<String> {
     let initial = fstat(directory)?;
     check_bundle_owner(&initial, owner)?;
@@ -258,8 +268,14 @@ fn verify_bundle(
             statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
                 .with_context(|| format!("inspect upgrade bundle entry {name}"))
         };
-        let mut verified = Vec::with_capacity(expected.len());
-        for (name, bytes, digest, mode) in expected {
+        let active = require_activated.then_some((
+            ACTIVE,
+            candidate.bytes,
+            candidate.sha256.as_str(),
+            0o700,
+        ));
+        let mut verified = Vec::with_capacity(expected.len() + usize::from(require_activated));
+        for (name, bytes, digest, mode) in expected.into_iter().chain(active) {
             let before = entry(name)?;
             ensure!(
                 FileType::from_raw_mode(before.st_mode) == FileType::RegularFile

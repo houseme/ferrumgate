@@ -73,6 +73,14 @@ pub(super) struct VerifyReleaseArgs {
         value_name = "DIR"
     )]
     verify_upgrade: Option<PathBuf>,
+    /// With --verify-upgrade, also verify the activated DIR/fgate against the signed candidate.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[arg(
+        long,
+        requires = "verify_upgrade",
+        conflicts_with_all = ["prepare_upgrade", "activate_upgrade", "prepare_binary", "directory"]
+    )]
+    require_activated: bool,
     /// Recheck the handoff and publish DIR/fgate for offline activation without overwriting.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[arg(
@@ -247,7 +255,13 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
                 } else {
                     (
                         "Verified",
-                        upgrade::verify(directory, &mut extracted, size, &source)?,
+                        upgrade::verify(
+                            directory,
+                            &mut extracted,
+                            size,
+                            &source,
+                            args.require_activated,
+                        )?,
                     )
                 }
             };

@@ -569,26 +569,27 @@ fn publishes_an_upgrade_bundle_bound_to_the_signed_archive_and_current_binary() 
     fs::set_permissions(&current, fs::Permissions::from_mode(0o755))?;
     let current_sha256 = sha256_reader(old.as_slice())?;
 
-    let command = |installed: &Path| {
+    let base_command = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_fgate"));
+        command.current_dir(root).args([
+            "verify-release",
+            name,
+            "--inspect-layout",
+            "--expect-target",
+            "linux-amd64",
+            "--checksums",
+            "checksums.txt",
+            "--signature",
+            "checksums.txt.minisig",
+            "--public-key",
+            "trusted.pub",
+            "--json",
+        ]);
         command
-            .current_dir(root)
-            .args([
-                "verify-release",
-                name,
-                "--inspect-layout",
-                "--expect-target",
-                "linux-amd64",
-                "--checksums",
-                "checksums.txt",
-                "--signature",
-                "checksums.txt.minisig",
-                "--public-key",
-                "trusted.pub",
-                "--current-binary",
-            ])
-            .arg(installed)
-            .arg("--json");
+    };
+    let command = |installed: &Path| {
+        let mut command = base_command();
+        command.arg("--current-binary").arg(installed);
         command
     };
     let prepare = |installed: &Path| {
@@ -668,10 +669,32 @@ fn publishes_an_upgrade_bundle_bound_to_the_signed_archive_and_current_binary() 
             .args(["--expected-current-sha256", &current_sha256])
             .output()
     };
+    let verify_activated = || {
+        command(&current)
+            .arg("--verify-upgrade")
+            .arg(&bundle)
+            .args([
+                "--require-activated",
+                "--expected-current-sha256",
+                &current_sha256,
+            ])
+            .output()
+    };
     let active_path = bundle.join("fgate");
     let verified = verify(&bundle)?;
     assert!(verified.status.success(), "{verified:?}");
     assert_eq!(verified.stdout, prepared.stdout);
+    let not_activated = verify_activated()?;
+    assert!(!not_activated.status.success(), "{not_activated:?}");
+    assert!(not_activated.stdout.is_empty());
+    let verify_flag_without_mode = base_command().arg("--require-activated").output()?;
+    assert_eq!(verify_flag_without_mode.status.code(), Some(2));
+    let activate_with_verify_flag = command(&current)
+        .args(["--activate-upgrade", "upgrade", "--require-activated"])
+        .args(["--expected-current-sha256", &current_sha256])
+        .output()?;
+    assert_eq!(activate_with_verify_flag.status.code(), Some(2));
+    assert!(!active_path.exists());
     assert_eq!(
         prepare(&current)
             .args([
@@ -794,11 +817,39 @@ fn publishes_an_upgrade_bundle_bound_to_the_signed_archive_and_current_binary() 
     assert_eq!(fs::read(&receipt_path)?, prepared.stdout);
     assert_eq!(fs::read_dir(&bundle)?.count(), 4);
     assert_eq!(verify(&bundle)?.stdout, prepared.stdout);
+    let verified_active = verify_activated()?;
+    assert!(verified_active.status.success(), "{verified_active:?}");
+    assert_eq!(verified_active.stdout, prepared.stdout);
     let repeated_activation = activate(&bundle)?;
     assert!(!repeated_activation.status.success());
     assert!(repeated_activation.stdout.is_empty());
     assert_eq!(fs::read(&active_path)?, candidate);
     assert_eq!(fs::read_dir(&bundle)?.count(), 4);
+
+    let saved_active = root.join("saved-active");
+    fs::rename(&active_path, &saved_active)?;
+    symlink(&saved_active, &active_path)?;
+    let linked_active = verify_activated()?;
+    assert!(!linked_active.status.success(), "{linked_active:?}");
+    assert!(
+        String::from_utf8_lossy(&linked_active.stderr)
+            .contains("entry fgate must be an owner-only regular file")
+    );
+    assert!(linked_active.stdout.is_empty());
+    fs::remove_file(&active_path)?;
+    fs::rename(saved_active, &active_path)?;
+
+    let mut changed = candidate.to_vec();
+    changed[0] ^= 1;
+    fs::write(&active_path, &changed)?;
+    let mismatched_active = verify_activated()?;
+    assert!(!mismatched_active.status.success(), "{mismatched_active:?}");
+    assert!(
+        String::from_utf8_lossy(&mismatched_active.stderr).contains("entry fgate SHA-256 mismatch")
+    );
+    assert!(mismatched_active.stdout.is_empty());
+    assert_eq!(fs::read(&active_path)?, changed);
+    assert_eq!(verify(&bundle)?.stdout, prepared.stdout);
 
     assert_eq!(fs::read(&current)?, old);
     assert_eq!(fs::metadata(&current)?.permissions().mode() & 0o777, 0o755);
