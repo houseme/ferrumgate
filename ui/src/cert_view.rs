@@ -14,11 +14,13 @@ use crate::{
     list::{DEFAULT_PAGE_SIZE, filter_sorted, paginate},
 };
 
+mod deployment;
 mod rotation;
 
 const DOMAIN_PREVIEW: usize = 6;
 const SAN_PAGE_SIZE: usize = 20;
 const CERTIFICATES_PATH: &str = "api/ssl/certs";
+const CERTIFICATES_UNAVAILABLE: &str = "此实例未提供证书条目接口。";
 const RENEWAL_SETTINGS_PATH: &str = "api/ssl/settings";
 
 #[derive(Deserialize)]
@@ -52,7 +54,11 @@ struct Certificate {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "state", rename_all = "camelCase")]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 enum LocalDeployment {
     Unavailable,
     ConfigurationChanged,
@@ -60,6 +66,8 @@ enum LocalDeployment {
     Checked {
         targets: usize,
         verified: usize,
+        checked_at_unix: Option<i64>,
+        fingerprint: Option<String>,
     },
     #[serde(other)]
     Unknown,
@@ -71,14 +79,37 @@ impl LocalDeployment {
             Self::Unavailable => "本机部署不可用".into(),
             Self::ConfigurationChanged => "本机部署配置待生效".into(),
             Self::Pending => "本机部署待核对".into(),
-            Self::Checked { targets, verified }
-                if (1..=16).contains(targets) && verified <= targets =>
-            {
+            Self::Checked {
+                targets, verified, ..
+            } if valid_deployment_counts(*targets, *verified) => {
                 format!("本机部署最近核对通过 {verified}/{targets} 项")
             }
             _ => return None,
         })
     }
+}
+
+fn valid_deployment_counts(targets: usize, verified: usize) -> bool {
+    (1..=16).contains(&targets) && verified <= targets
+}
+
+fn valid_fingerprint(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn key_is_unambiguous(certificates: &[Certificate], key: &str) -> bool {
+    (1..=128).contains(&key.len())
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        && certificates
+            .iter()
+            .filter(|entry| entry.key.trim() == key)
+            .count()
+            == 1
 }
 
 #[derive(Deserialize)]
@@ -529,6 +560,7 @@ pub fn CertView(administrator: bool) -> impl IntoView {
     let renewal_filter = RwSignal::new(RenewalFilter::All);
     let requested = RwSignal::new(1_usize);
     let selected_rotation = RwSignal::new(None::<(String, String)>);
+    let deployment = deployment::Editor::direct(administrator, certificates, read);
     let counts = Memo::new(move |_| {
         certificates.with(|snapshot| {
             snapshot
@@ -585,13 +617,35 @@ pub fn CertView(administrator: bool) -> impl IntoView {
             selected_rotation.set(None);
         }
     });
+    if let Some(deployment) = deployment {
+        Effect::new(move |_| {
+            deployment.retain_visible(|key| {
+                matching.with(|matched| {
+                    certificates.with(|snapshot| {
+                        matched
+                            .as_ref()
+                            .zip(snapshot.as_ref())
+                            .is_some_and(|(matched, list)| {
+                                paginate(matched, requested.get(), DEFAULT_PAGE_SIZE)
+                                    .rows
+                                    .iter()
+                                    .any(|&index| list.certs[index].key == key)
+                            })
+                    })
+                })
+            });
+        });
+    }
     let refresh = move || {
+        if let Some(deployment) = deployment {
+            deployment.dismiss();
+        }
         selected_rotation.set(None);
         read_snapshot(
             certificates,
             read,
             CERTIFICATES_PATH,
-            "此实例未提供证书条目接口。",
+            CERTIFICATES_UNAVAILABLE,
         )
     };
     refresh();
@@ -600,7 +654,7 @@ pub fn CertView(administrator: bool) -> impl IntoView {
         <section class="overview configuration-view cert-view" aria-labelledby="cert-heading">
             <div class="overview-heading">
                 <h1 id="cert-heading">"SSL 证书"</h1>
-                <button type="button" class="quiet" disabled=move || read.get() == ReadState::Pending
+                <button type="button" class="quiet" disabled=move || read.get() == ReadState::Pending || deployment.is_some_and(deployment::Editor::busy)
                     on:click=move |_| refresh()>"刷新证书"</button>
             </div>
             <section class="module-panel configuration-panel" aria-labelledby="cert-list-heading"
@@ -645,13 +699,14 @@ pub fn CertView(administrator: bool) -> impl IntoView {
                     if list.certs.is_empty() {
                         status("暂无证书条目。").into_any()
                     } else {
-                        certificate_table(&list.certs, matched.as_deref().unwrap_or_default(), requested, certificates, administrator.then_some(selected_rotation))
+                        certificate_table(&list.certs, matched.as_deref().unwrap_or_default(), requested, certificates, administrator.then_some(selected_rotation), deployment)
                     }
                 })))}
             </section>
             {move || selected_rotation.with(|target| {
                 target.as_ref().map(|(key, label)| rotation::panel(key.clone(), label.clone(), selected_rotation))
             })}
+            {deployment.map(deployment::Editor::panel)}
             <RenewalPolicyPanel/>
         </section>
     }
@@ -764,6 +819,7 @@ fn certificate_table(
     requested: RwSignal<usize>,
     snapshot: RwSignal<Option<CertList>>,
     selection: Option<RwSignal<Option<(String, String)>>>,
+    deployment_editor: Option<deployment::Editor>,
 ) -> AnyView {
     if matching.is_empty() {
         return status("没有匹配的证书。").into_any();
@@ -834,7 +890,7 @@ fn certificate_table(
                         {automation}
                         {deployment.map(|label| view! { <div class="help">{label}</div> })}
                     </td>
-                    {selection.map(|_| view! { <td>{rotate}</td> })}
+                    {selection.map(|_| view! { <td>{rotate}{deployment_editor.and_then(|editor| editor.button(certificates, index))}</td> })}
                 </tr>
             }
         })

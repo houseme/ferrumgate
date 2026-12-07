@@ -7,7 +7,7 @@ use web_sys::{
     js_sys::{Date, Uint8Array},
 };
 
-use super::{Certificate, Source, status};
+use super::{Certificate, Source, key_is_unambiguous, status, valid_fingerprint};
 use crate::api::{self, Error};
 
 const MAX_PEM_BYTES: u32 = 1 << 20;
@@ -51,25 +51,7 @@ struct Receipt {
 pub(super) fn eligible(certificates: &[Certificate], index: usize) -> Option<&str> {
     let certificate = certificates.get(index)?;
     let key = certificate.key.as_str();
-    (certificate.source == Source::Upload
-        && !key.is_empty()
-        && key.len() <= 128
-        && key
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        && certificates
-            .iter()
-            .filter(|entry| entry.key.trim() == key)
-            .count()
-            == 1)
-        .then_some(key)
-}
-
-fn valid_fingerprint(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    (certificate.source == Source::Upload && key_is_unambiguous(certificates, key)).then_some(key)
 }
 
 fn valid_revision(value: &str) -> bool {

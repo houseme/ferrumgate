@@ -557,7 +557,7 @@ fn socket_endpoint(origin: &str) -> Option<String> {
     ))
 }
 
-fn is_direct_origin(expected: &str) -> bool {
+pub(crate) fn is_direct_origin(expected: &str) -> bool {
     let Some(window) = web_sys::window() else {
         return false;
     };

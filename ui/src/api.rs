@@ -251,6 +251,27 @@ pub(crate) async fn post<T: DeserializeOwned>(
     json(&checked("POST", path, Some(encode(data)?), None).await?).await
 }
 
+pub(crate) async fn post_accepted<T: DeserializeOwned>(
+    path: &str,
+    data: &impl Serialize,
+) -> Result<T, Error> {
+    accepted(path, Some(encode(data)?)).await
+}
+
+pub(crate) async fn post_accepted_without_body<T: DeserializeOwned>(
+    path: &str,
+) -> Result<T, Error> {
+    accepted(path, None).await
+}
+
+async fn accepted<T: DeserializeOwned>(path: &str, body: Option<RequestBody>) -> Result<T, Error> {
+    let response = checked("POST", path, body, None).await?;
+    if response.status() != 202 {
+        return Err(Error::BadResponse);
+    }
+    json(&response).await
+}
+
 pub(crate) async fn post_with_signal<T: DeserializeOwned>(
     path: &str,
     data: &impl Serialize,

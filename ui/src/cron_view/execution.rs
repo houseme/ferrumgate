@@ -14,6 +14,29 @@ struct Execution {
     manual: bool,
 }
 
+impl Execution {
+    fn validate(self) -> Result<Self, Error> {
+        if self.id.len() != 32
+            || !self
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            || utc_timestamp_key(&self.started).is_none()
+            || !(1..=EXECUTION_TIMEOUT_MAX).contains(&self.timeout)
+        {
+            return Err(Error::BadResponse);
+        }
+        Ok(self)
+    }
+
+    fn validate_admission(self) -> Result<Self, Error> {
+        if !self.manual {
+            return Err(Error::BadResponse);
+        }
+        self.validate()
+    }
+}
+
 #[derive(Deserialize)]
 struct Snapshot {
     #[serde(deserialize_with = "Deserialize::deserialize")]
@@ -22,18 +45,7 @@ struct Snapshot {
 
 impl Snapshot {
     fn validate(self) -> Result<Option<Execution>, Error> {
-        if self.execution.as_ref().is_some_and(|run| {
-            run.id.len() != 32
-                || !run
-                    .id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                || utc_timestamp_key(&run.started).is_none()
-                || !(1..=EXECUTION_TIMEOUT_MAX).contains(&run.timeout)
-        }) {
-            return Err(Error::BadResponse);
-        }
-        Ok(self.execution)
+        self.execution.map(Execution::validate).transpose()
     }
 }
 
@@ -53,9 +65,22 @@ async fn read_execution(path: &str) -> Result<Option<Execution>, Error> {
 
 enum State {
     Unread,
+    Idle,
+    ConfirmStart,
     Busy(&'static str),
-    Active(Execution),
+    Active(Execution, Option<&'static str>),
     Message(&'static str),
+}
+
+impl State {
+    fn can_start(&self) -> bool {
+        matches!(self, Self::Unread | Self::Idle)
+    }
+}
+
+fn still_selected(expanded: RwSignal<Option<String>>, state: RwSignal<State>, key: &str) -> bool {
+    expanded.try_with_untracked(|selected| selected.as_deref() == Some(key)) == Some(true)
+        && state.try_with_untracked(|_| ()).is_some()
 }
 
 pub(super) fn panel(
@@ -71,6 +96,7 @@ pub(super) fn panel(
     };
     let path = task_path(&task.key, route)?;
     let label = task.kind.label();
+    let may_start = administrator && task.kind == TaskKind::Http;
     let selection = StoredValue::new((task.key.clone(), path));
     let state = RwSignal::new(State::Unread);
     let load = move |_| {
@@ -81,11 +107,52 @@ pub(super) fn panel(
         state.set(State::Busy("正在读取当前执行…"));
         spawn_local(async move {
             let next = match read_execution(&path).await {
-                Ok(Some(run)) => State::Active(run),
-                Ok(None) => State::Message("当前没有正在运行的执行。"),
+                Ok(Some(run)) => State::Active(run, None),
+                Ok(None) => State::Idle,
                 Err(error) => State::Message(error_notice(&error)),
             };
             let _ = state.try_set(next);
+        });
+    };
+    let review_start = move |_| {
+        if may_start && !saving.get_untracked() && state.with_untracked(State::can_start) {
+            state.set(State::ConfirmStart);
+        }
+    };
+    let confirm_start = move |_| {
+        if !may_start
+            || saving.get_untracked()
+            || !state.with_untracked(|value| matches!(value, State::ConfirmStart))
+        {
+            return;
+        }
+        let (key, path) = selection.get_value();
+        batch(|| {
+            state.set(State::Busy("正在提交 HTTP 执行…"));
+            saving.set(true);
+        });
+        spawn_local(async move {
+            if !still_selected(expanded, state, &key) {
+                let _ = saving.try_set(false);
+                return;
+            }
+            let admission = api::post_accepted_without_body::<Execution>(&format!("{path}/start"))
+                .await
+                .and_then(Execution::validate_admission);
+            if !still_selected(expanded, state, &key) {
+                let _ = saving.try_set(false);
+                return;
+            }
+            let next = match admission {
+                Ok(admitted) => admission_state(admitted, read_execution(&path).await),
+                Err(error) => State::Message(start_error_notice(&error)),
+            };
+            batch(|| {
+                if still_selected(expanded, state, &key) {
+                    let _ = state.try_set(next);
+                }
+                let _ = saving.try_set(false);
+            });
         });
     };
     let cancel = move |_| {
@@ -93,7 +160,7 @@ pub(super) fn panel(
             return;
         }
         let Some(expected) = state.with_untracked(|value| match value {
-            State::Active(run) => Some(run.clone()),
+            State::Active(run, _) => Some(run.clone()),
             _ => None,
         }) else {
             return;
@@ -105,9 +172,7 @@ pub(super) fn panel(
         });
         spawn_local(async move {
             let current = read_execution(&path).await;
-            if expanded.try_with_untracked(|selected| selected.as_ref() == Some(&key)) != Some(true)
-                || state.try_with_untracked(|_| ()).is_none()
-            {
+            if !still_selected(expanded, state, &key) {
                 let _ = saving.try_set(false);
                 return;
             }
@@ -142,16 +207,32 @@ pub(super) fn panel(
                         format!("重新读取当前 {label} 执行")
                     }}
                 </button>
+                {may_start.then(|| view! {
+                    <button type="button" class="quiet"
+                        disabled=move || saving.get() || !state.with(State::can_start)
+                        on:click=review_start>"启动后台 HTTP 执行"</button>
+                })}
                 {move || state.with(|value| match value {
                     State::Unread => ().into_any(),
+                    State::Idle => view! { <p class="notice" role="status">"当前没有正在运行的执行。"</p> }.into_any(),
+                    State::ConfirmStart => view! {
+                        <p>"确认后立即启动此 HTTP 任务。执行结果可在执行记录中查看。"</p>
+                        <button type="button" disabled=move || saving.get()
+                            on:click=confirm_start>"确认启动 HTTP 执行"</button>
+                        <button type="button" class="quiet" on:click=move |_| state.set(State::Unread)>
+                            "取消启动"
+                        </button>
+                    }.into_any(),
                     State::Busy(message) | State::Message(message) =>
                         view! { <p class="notice" role="status">{*message}</p> }.into_any(),
-                    State::Active(run) => {
+                    State::Active(run, notice) => {
                         let started = run.started.clone();
                         let datetime = started.clone();
                         let timeout = format!("{} 秒", run.timeout);
                         let trigger = if run.manual { "手动" } else { "定时" };
+                        let notice = *notice;
                         view! {
+                            {notice.map(|message| view! { <p class="notice" role="status">{message}</p> })}
                             <dl class="metrics">
                                 <div><dt>"本次执行的开始时间 (UTC)"</dt>
                                     <dd><time datetime=datetime>{started}</time></dd></div>
@@ -170,6 +251,26 @@ pub(super) fn panel(
         }
         .into_any(),
     )
+}
+
+fn admission_state(admitted: Execution, readback: Result<Option<Execution>, Error>) -> State {
+    match readback {
+        Ok(Some(current)) if current == admitted => {
+            State::Active(current, Some("服务已受理启动，当前正在执行。"))
+        }
+        Ok(Some(_)) => State::Message("服务已受理启动，当前执行已变化。请重新读取。"),
+        Ok(None) => State::Message("服务已受理启动。请在执行记录中核对结果。"),
+        Err(_) => State::Message("服务已受理启动。当前状态读取失败，请重新读取。"),
+    }
+}
+
+fn start_error_notice(error: &Error) -> &'static str {
+    match error {
+        Error::Http(401 | 403 | 404 | 405) => error_notice(error),
+        Error::Http(409) => "已有执行，或任务类型已变化。请重新读取当前执行。",
+        Error::Http(503) => "服务暂时无法启动执行。请重新读取当前执行。",
+        _ => "无法确认启动是否受理。请重新读取当前执行。",
+    }
 }
 
 fn error_notice(error: &Error) -> &'static str {
@@ -241,6 +342,64 @@ mod tests {
             serde_json::to_value(Cancellation { id: &parsed.id }).unwrap(),
             json!({"id": sample()["id"]})
         );
+    }
+
+    #[test]
+    fn admission_requires_valid_manual_metadata_and_matching_readback() {
+        let admitted = serde_json::from_value::<Execution>(sample())
+            .unwrap()
+            .validate_admission()
+            .unwrap();
+        let mut scheduled = admitted.clone();
+        scheduled.manual = false;
+        assert!(matches!(
+            scheduled.validate_admission(),
+            Err(Error::BadResponse)
+        ));
+        let mut malformed = admitted.clone();
+        malformed.id.truncate(31);
+        assert!(matches!(
+            malformed.validate_admission(),
+            Err(Error::BadResponse)
+        ));
+
+        assert!(matches!(
+            admission_state(admitted.clone(), Ok(Some(admitted.clone()))),
+            State::Active(current, Some(message)) if current == admitted && message.contains("正在执行")
+        ));
+        let mut other = admitted.clone();
+        other.id = "ab".repeat(16);
+        let mut changed = admitted.clone();
+        changed.timeout += 1;
+        for readback in [
+            Ok(Some(other)),
+            Ok(Some(changed)),
+            Ok(None),
+            Err(Error::Connection),
+        ] {
+            assert!(matches!(
+                admission_state(admitted.clone(), readback),
+                State::Message(message) if message.contains("已受理启动")
+            ));
+        }
+    }
+
+    #[test]
+    fn start_conflict_or_uncertain_admission_requires_a_fresh_read() {
+        assert!(State::Unread.can_start());
+        assert!(State::Idle.can_start());
+        assert!(!State::ConfirmStart.can_start());
+        assert!(!State::Busy("正在提交 HTTP 执行…").can_start());
+        for error in [
+            Error::Http(409),
+            Error::Http(503),
+            Error::BadResponse,
+            Error::Connection,
+        ] {
+            let notice = start_error_notice(&error);
+            assert!(notice.contains("重新读取当前执行"));
+            assert!(!State::Message(notice).can_start());
+        }
     }
 
     #[test]
