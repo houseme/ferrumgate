@@ -27,6 +27,7 @@
 //! | POST | `/api/cron/tasks-delete` | `{"keys":[…]}` | `{"removed":N}` |
 //! | POST | `/api/cron/tasks/{key}/run` | — | run `RecordView`, or `{"ok":true,"skipped":true}` when the previous run is still going, or `500 {"error":…}` on failure |
 //! | GET | `/api/cron/tasks/{key}/http-execution` | — | `{"execution":null}` or metadata for the active HTTP execution |
+//! | POST | `/api/cron/tasks/{key}/http-execution/start` (managed API) | — | `202` with the admitted execution metadata, or `409` when the task is busy or is not an HTTP task |
 //! | POST | `/api/cron/tasks/{key}/http-execution/cancel` | `{"id":"…"}` | `{"cancelled":true}` when accepted, or `409` if the execution ended or changed |
 //! | GET | `/api/cron/tasks/{key}/command-execution` | — | `{"execution":null}` or metadata for the active Unix command execution |
 //! | POST | `/api/cron/tasks/{key}/command-execution/cancel` | `{"id":"…"}` | `{"cancelled":true}` when accepted, or `409` if the execution ended or changed |
@@ -73,7 +74,7 @@ use tokio::sync::RwLock;
 use crate::{
     history::{HistoryOutcome, RunRecord, RunSummary},
     model::{FileConfig, Task, TaskKind, limits},
-    runtime::{Execution, RunNow, Scheduler, embedded_time_zone},
+    runtime::{Execution, RunNow, Scheduler, StartHttpError, embedded_time_zone},
     schedule,
     validate::{normalize, validate, validate_spec},
 };
@@ -318,6 +319,7 @@ pub fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
     let (http_timeout, set_http_timeout) = (state.clone(), state.clone());
     let (command_timeout, set_command_timeout) = (state.clone(), state.clone());
     let (http_execution, cancel_http_execution) = (state.clone(), state.clone());
+    let start_http_execution = state.scheduler.clone();
     let (command_execution, cancel_command_execution) = (state.clone(), state.clone());
     let (run, order) = (state.clone(), state.clone());
     let (batch_enable, group) = (state.clone(), state.clone());
@@ -451,6 +453,17 @@ pub fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
                 .response::<CancellationReceipt>()
                 .error_response(StatusCode::CONFLICT, "The observed HTTP execution ended or changed"),
             move |path, body: Bytes| tasks_cancel_execution(cancel_http_execution, path, TaskKind::Http, body),
+        )
+        .modeled_route(
+            Method::POST,
+            "/api/cron/tasks/{key}/http-execution/start",
+            "Admit a manual scheduled HTTP task and return its execution metadata",
+            RouteModels::default()
+                .response::<Execution>()
+                .response_status(StatusCode::ACCEPTED)
+                .error_response(StatusCode::CONFLICT, "The task is busy or has a different type")
+                .error_response(StatusCode::SERVICE_UNAVAILABLE, "The scheduler cannot admit a run"),
+            move |path| tasks_start_http_execution(start_http_execution, path),
         )
         .modeled_route(
             Method::GET,
@@ -1098,6 +1111,39 @@ struct CancelExecution {
 struct CancellationReceipt {
     /// The cancellation request was accepted by the still-active execution.
     cancelled: bool,
+}
+
+async fn tasks_start_http_execution(
+    scheduler: Arc<Scheduler>,
+    path: Result<Path<String>, PathRejection>,
+) -> Response {
+    let key = match item_key(path) {
+        Ok(key) => key,
+        Err(failure) => return failure.into(),
+    };
+    let (status, message) = match scheduler.start_http_execution(&key).await {
+        Ok(execution) => {
+            return (
+                StatusCode::ACCEPTED,
+                [(axum::http::header::CACHE_CONTROL, "no-store")],
+                Json(execution),
+            )
+                .into_response();
+        }
+        Err(StartHttpError::NotFound) => return missing_item().into(),
+        Err(StartHttpError::WrongKind) => {
+            (StatusCode::CONFLICT, "scheduled task is not an HTTP task")
+        }
+        Err(StartHttpError::Busy) => (
+            StatusCode::CONFLICT,
+            "scheduled task already has an active execution",
+        ),
+        Err(StartHttpError::Unavailable) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "scheduler cannot admit an execution",
+        ),
+    };
+    Failure::Api(status, message.into()).into()
 }
 
 async fn tasks_execution(

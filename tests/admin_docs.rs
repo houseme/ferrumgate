@@ -983,6 +983,12 @@ fn api_docs_exports_selected_cron_and_performance_routes() -> Result<()> {
             ),
             (
                 "cron",
+                "/api/cron/tasks/{key}/http-execution/start",
+                "post",
+                "cron:write",
+            ),
+            (
+                "cron",
                 "/api/cron/tasks/{key}/command-execution",
                 "get",
                 "cron:read",
@@ -1013,6 +1019,11 @@ fn api_docs_exports_selected_cron_and_performance_routes() -> Result<()> {
             }
         }
         if modules.contains(&"cron") {
+            let admission = &spec["paths"]["/api/cron/tasks/{key}/http-execution/start"]["post"];
+            assert!(admission.get("requestBody").is_none());
+            for status in ["202", "409", "503"] {
+                assert!(admission["responses"][status].is_object(), "{status}");
+            }
             let parameters = spec["paths"]["/api/cron/tasks/{key}/history"]["get"]["parameters"]
                 .as_array()
                 .context("missing Cron history query parameters")?;

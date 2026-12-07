@@ -50,6 +50,13 @@ pub enum RunNow {
     Record(RunRecord),
 }
 
+pub(crate) enum StartHttpError {
+    NotFound,
+    WrongKind,
+    Busy,
+    Unavailable,
+}
+
 /// State shared with the detached execution tasks.
 struct Inner {
     history: RwLock<BTreeMap<String, History>>,
@@ -143,6 +150,18 @@ struct RunningGuard {
 }
 
 impl RunningGuard {
+    async fn execute(self, task: Task, manual: bool) -> RunRecord {
+        let record = exec::run_record(
+            &task,
+            manual,
+            self.inner.http.clone(),
+            &self.control.token,
+            self.started,
+        )
+        .await;
+        self.finish(task.kind, record)
+    }
+
     fn finish(self, kind: TaskKind, mut record: RunRecord) -> RunRecord {
         // Serialize cancellation with publication of the final history record.
         let mut running = self.inner.running.lock().expect("running lock");
@@ -480,15 +499,38 @@ impl Scheduler {
                 .push_record(&task.key, task.kind, skipped_record(&self.inner, true));
             return RunNow::Busy;
         };
-        let record = exec::run_record(
-            &task,
-            true,
-            self.inner.http.clone(),
-            &guard.control.token,
-            started,
-        )
-        .await;
-        RunNow::Record(guard.finish(task.kind, record))
+        RunNow::Record(guard.execute(task, true).await)
+    }
+
+    /// Admits a manual HTTP run without tying its lifetime to the response.
+    pub(crate) async fn start_http_execution(
+        &self,
+        key: &str,
+    ) -> Result<Execution, StartHttpError> {
+        let config = self.config.read().await;
+        let task = config
+            .tasks
+            .iter()
+            .find(|task| task.key == key)
+            .ok_or(StartHttpError::NotFound)?;
+        if task.kind != TaskKind::Http || task.http.is_none() {
+            return Err(StartHttpError::WrongKind);
+        }
+        if self.inner.exec_root.is_cancelled() {
+            return Err(StartHttpError::Unavailable);
+        }
+        let guard = self
+            .try_start(task, self.inner.now(), true)
+            .ok_or(StartHttpError::Busy)?;
+        let execution = guard
+            .control
+            .execution
+            .clone()
+            .ok_or(StartHttpError::Unavailable)?;
+        let task = task.clone();
+        drop(config);
+        tokio::spawn(guard.execute(task, true));
+        Ok(execution)
     }
 
     fn try_start(
@@ -704,18 +746,7 @@ impl Scheduler {
                 .push_record(&task.key, task.kind, skipped_record(&self.inner, false));
             return;
         };
-        let inner = Arc::clone(&self.inner);
-        tokio::spawn(async move {
-            let record = exec::run_record(
-                &task,
-                false,
-                inner.http.clone(),
-                &guard.control.token,
-                started,
-            )
-            .await;
-            guard.finish(task.kind, record);
-        });
+        tokio::spawn(guard.execute(task, false));
     }
 }
 

@@ -880,6 +880,7 @@ async fn cron_cancels_only_the_observed_local_http_execution() -> Result<()> {
     let (mut child, admin) = start(directory.path(), &[]).await?;
     let list = "/api/cron/tasks";
     let execution = format!("{list}/{TASK}/http-execution");
+    let admit = format!("{execution}/start");
     let sibling_path = format!("{list}/{SIBLING}/http-execution");
     let cancel = format!("{execution}/cancel");
     let sibling_cancel = format!("{sibling_path}/cancel");
@@ -993,9 +994,24 @@ async fn cron_cancels_only_the_observed_local_http_execution() -> Result<()> {
     assert_eq!(canceled["history"][0]["success"], false);
     assert_eq!(canceled["history"][0]["skipped"], false);
 
-    let next_run = start_run(TASK);
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(reader.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            request(admin, Method::POST, &admit, token).await?.0,
+            expected
+        );
+    }
+    let (code, receipt) = request(admin, Method::POST, &admit, Some(&writer)).await?;
+    assert_eq!(code, StatusCode::ACCEPTED);
     let mut next = timeout(DEADLINE, receive("/first")).await??;
     let next_state = status(&execution).await?.1;
+    assert_eq!(receipt, next_state["execution"]);
+    assert_eq!(
+        request(admin, Method::POST, &admit, Some(&writer)).await?.0,
+        StatusCode::CONFLICT
+    );
     let next_id = next_state["execution"]["id"]
         .as_str()
         .context("next active execution ID")?;
@@ -1010,8 +1026,18 @@ async fn cron_cancels_only_the_observed_local_http_execution() -> Result<()> {
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
             .await?;
     }
-    assert_eq!(timeout(DEADLINE, next_run).await???.0, StatusCode::OK);
     assert_eq!(timeout(DEADLINE, sibling).await???.0, StatusCode::OK);
+    let latest = timeout(DEADLINE, async {
+        loop {
+            let (code, latest) = status(&history).await?;
+            assert_eq!(code, StatusCode::OK);
+            if latest["total"] == 2 {
+                return Ok::<_, anyhow::Error>(latest);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
     assert_eq!(
         post_cancel(
             &cancel,
@@ -1022,7 +1048,6 @@ async fn cron_cancels_only_the_observed_local_http_execution() -> Result<()> {
         .0,
         StatusCode::CONFLICT
     );
-    let latest = status(&history).await?.1;
     assert_eq!(latest["total"], 2);
     assert!(latest["history"][0].get("cancelled").is_none());
     assert_eq!(latest["history"][0]["success"], true);
