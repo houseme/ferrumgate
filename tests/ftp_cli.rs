@@ -14,7 +14,9 @@ use http_body_util::{BodyExt, Full};
 use hyper::{HeaderMap, Method, Request, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
 use rcgen::{CertificateParams, KeyPair};
-use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs, pki_types::ServerName};
+use rustls::{
+    ClientConfig, ClientConnection, RootCertStore, crypto::aws_lc_rs, pki_types::ServerName,
+};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::{
@@ -516,11 +518,13 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
     let mut roots = RootCertStore::empty();
     roots.add(certificate.der().clone())?;
     roots.add(replacement.der().clone())?;
-    let client = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let connector = TlsConnector::from(Arc::new(client));
+    let client = Arc::new(
+        ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let connector = TlsConnector::from(client.clone());
     let secure = async |mut control: BufReader<TcpStream>, name: &'static str| -> Result<_> {
         send(&mut control, "AUTH TLS\r\n", "234").await?;
         Ok(timeout(
@@ -676,6 +680,20 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
         }
     })
     .await??;
+    let mut draining = BufReader::new(secure(open_control().await?, NAME).await?);
+    send(&mut draining, "USER fixture\r\n", "331").await?;
+    send(&mut draining, &format!("PASS {password}\r\n"), "230").await?;
+    send(&mut draining, "PBSZ 0\r\n", "200").await?;
+    send(&mut draining, "PROT P\r\n", "200").await?;
+    let upload = passive(send(&mut draining, "EPSV\r\n", "229").await?)?;
+    let mut stalled_handshake = timeout(DEADLINE, TcpStream::connect(upload)).await??;
+    send(&mut draining, "STOR fixture.txt\r\n", "150").await?;
+    // See the server's first handshake record before withholding the rest of the exchange.
+    let mut upload_tls = ClientConnection::new(client, ServerName::try_from(NAME)?)?;
+    let mut client_hello = Vec::new();
+    upload_tls.write_tls(&mut client_hello)?;
+    timeout(DEADLINE, stalled_handshake.write_all(&client_hello)).await??;
+    assert_eq!(timeout(DEADLINE, stalled_handshake.read_u8()).await??, 22);
     ensure!(
         Command::new("kill")
             .args(["-TERM", &server.id().context("fgate pid")?.to_string()])
@@ -684,6 +702,10 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
             .success(),
         "stop fgate"
     );
+    reply(&mut draining, "421 Service not available").await?;
+    assert_eq!(timeout(DEADLINE, draining.read(&mut [0])).await??, 0);
+    timeout(DEADLINE, stalled_handshake.read_to_end(&mut Vec::new())).await??;
+    assert_eq!(std::fs::read(&file)?, b"FTPS fixture body");
     ensure!(
         timeout(DEADLINE, server.wait()).await??.success(),
         "drain fgate"
@@ -846,6 +868,10 @@ async fn directory_ftp_serves_a_shared_user_over_passive_loopback_and_drains() -
     assert_eq!(content, b"FTP fixture body");
     reply(&mut control, "226 ").await?;
 
+    let passive = send(&mut control, "EPSV\r\n", "229 ").await?;
+    let port = passive.split('|').nth(3).context("EPSV port")?.parse()?;
+    let waiting_passive = SocketAddr::new(ftp.ip(), port);
+    send(&mut control, "RETR fixture.txt\r\n", "150 ").await?;
     assert!(
         Command::new("kill")
             .args(["-TERM", &fgate.id().context("fgate PID")?.to_string()])
@@ -853,10 +879,11 @@ async fn directory_ftp_serves_a_shared_user_over_passive_loopback_and_drains() -
             .await?
             .success()
     );
+    reply(&mut control, "421 Service not available").await?;
+    assert_eq!(timeout(DEADLINE, control.read(&mut [0])).await??, 0);
     assert!(timeout(DEADLINE, fgate.wait()).await??.success());
     assert!(TcpStream::connect(ftp).await.is_err());
-    let mut drained = String::new();
-    let _ = timeout(DEADLINE, control.read_to_string(&mut drained)).await??;
+    assert!(TcpStream::connect(waiting_passive).await.is_err());
     Ok(())
 }
 

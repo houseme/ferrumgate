@@ -1077,35 +1077,20 @@ pub async fn serve_session<S>(
 
                 match list_res {
                     Ok(Ok((entries, writable))) => {
-                        if write_reply(&mut reader, 150, "Opening data connection for listing.")
-                            .await
-                            .is_err()
+                        let mut data_stream = match open_data_channel(
+                            &mut reader,
+                            channel,
+                            &ctx,
+                            data_timeout,
+                            data_tls,
+                            &cancel,
+                            "Opening data connection for listing.",
+                        )
+                        .await
                         {
-                            break;
-                        }
-                        let mut data_stream = match channel
-                            .establish(
-                                ctx.transport.as_ref(),
-                                data_timeout,
-                                ctx.tls_acceptor.as_ref(),
-                                data_tls,
-                            )
-                            .await
-                        {
-                            Ok(s) => s,
-                            Err(err) => {
-                                if write_reply(
-                                    &mut reader,
-                                    425,
-                                    &format!("Can't open data connection: {err}."),
-                                )
-                                .await
-                                .is_err()
-                                {
-                                    break;
-                                }
-                                continue;
-                            }
+                            Ok(Some(stream)) => stream,
+                            Ok(None) => continue,
+                            Err(_) => break,
                         };
 
                         let transfer = DataTransfer::start(&ctx.sessions, idle_timeout, &cancel);
@@ -1187,39 +1172,20 @@ pub async fn serve_session<S>(
                         .await;
                 match open_res {
                     Ok(Ok(file)) => {
-                        if write_reply(
+                        let mut data_stream = match open_data_channel(
                             &mut reader,
-                            150,
+                            channel,
+                            &ctx,
+                            data_timeout,
+                            data_tls,
+                            &cancel,
                             "Opening data connection for file transfer.",
                         )
                         .await
-                        .is_err()
                         {
-                            break;
-                        }
-                        let mut data_stream = match channel
-                            .establish(
-                                ctx.transport.as_ref(),
-                                data_timeout,
-                                ctx.tls_acceptor.as_ref(),
-                                data_tls,
-                            )
-                            .await
-                        {
-                            Ok(s) => s,
-                            Err(err) => {
-                                if write_reply(
-                                    &mut reader,
-                                    425,
-                                    &format!("Can't open data connection: {err}."),
-                                )
-                                .await
-                                .is_err()
-                                {
-                                    break;
-                                }
-                                continue;
-                            }
+                            Ok(Some(stream)) => stream,
+                            Ok(None) => continue,
+                            Err(_) => break,
                         };
                         let transfer = DataTransfer::start(&ctx.sessions, idle_timeout, &cancel);
                         let xfer =
@@ -1279,7 +1245,17 @@ pub async fn serve_session<S>(
                 // A failed TLS handshake must not create or truncate the target.
                 // Plain FTP keeps the existing filesystem-error reply order.
                 let (protected, pending) = if data_tls {
-                    match prepare_upload(&mut reader, channel, &ctx, data_timeout, true).await {
+                    match open_data_channel(
+                        &mut reader,
+                        channel,
+                        &ctx,
+                        data_timeout,
+                        true,
+                        &cancel,
+                        "Ok to send data.",
+                    )
+                    .await
+                    {
                         Ok(Some(stream)) => (Some(stream), None),
                         Ok(None) => continue,
                         Err(_) => break,
@@ -1295,8 +1271,16 @@ pub async fn serve_session<S>(
                 match open_res {
                     Ok(Ok(file)) => {
                         let mut data_stream = if let Some(channel) = pending {
-                            match prepare_upload(&mut reader, channel, &ctx, data_timeout, false)
-                                .await
+                            match open_data_channel(
+                                &mut reader,
+                                channel,
+                                &ctx,
+                                data_timeout,
+                                false,
+                                &cancel,
+                                "Ok to send data.",
+                            )
+                            .await
                             {
                                 Ok(Some(stream)) => stream,
                                 Ok(None) => continue,
@@ -1478,23 +1462,30 @@ pub async fn serve_session<S>(
     let _ = reader.into_inner().shutdown().await;
 }
 
-async fn prepare_upload<S: AsyncRead + AsyncWrite + Unpin>(
+async fn open_data_channel<S: AsyncRead + AsyncWrite + Unpin>(
     reader: &mut BufReader<S>,
     channel: PendingDataChannel,
     ctx: &SessionContext,
     timeout: Duration,
     data_tls: bool,
+    cancel: &CancellationToken,
+    opening_reply: &str,
 ) -> io::Result<Option<DataStream>> {
-    write_reply(reader, 150, "Ok to send data.").await?;
-    match channel
-        .establish(
+    write_reply(reader, 150, opening_reply).await?;
+    let established = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            write_reply_brief(reader, 421, "Service not available, closing control connection.").await?;
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "session cancelled"));
+        }
+        result = channel.establish(
             ctx.transport.as_ref(),
             timeout,
             ctx.tls_acceptor.as_ref(),
             data_tls,
-        )
-        .await
-    {
+        ) => result,
+    };
+    match established {
         Ok(stream) => Ok(Some(stream)),
         Err(err) => {
             write_reply(reader, 425, &format!("Can't open data connection: {err}.")).await?;
