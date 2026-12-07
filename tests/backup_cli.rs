@@ -74,6 +74,8 @@ const LEGACY_FIXTURE_HEX: &str = concat!(
 
 #[tokio::test]
 async fn asynchronous_local_backup_reports_the_admitted_run_after_disconnect() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
     store.save("storage", &json!({}))?;
@@ -202,6 +204,14 @@ async fn asynchronous_local_backup_reports_the_admitted_run_after_disconnect() -
     assert_eq!(runs[0]["error"], "backup failed");
     assert_ne!(runs[0]["runId"], run_id);
     assert_eq!(runs[1], finished);
+    let expected_runs = status["recentRuns"].clone();
+    let state_path = directory.path().join("backup_runs.state");
+    assert_eq!(
+        std::fs::metadata(&state_path)?.permissions().mode() & 0o777,
+        0o600
+    );
+    let checkpoint: Value = serde_json::from_slice(&std::fs::read(&state_path)?)?;
+    assert_eq!(checkpoint["runs"], expected_runs);
 
     std::fs::remove_file(&backup_dir)?;
     std::fs::rename(&held_dir, &backup_dir)?;
@@ -215,8 +225,10 @@ async fn asynchronous_local_backup_reports_the_admitted_run_after_disconnect() -
     .await?;
     assert_eq!(response.status, StatusCode::OK);
     let status: Value = serde_json::from_slice(&bytes)?;
-    assert_eq!(status["recentRuns"], json!([]));
-    assert!(status["lastRun"].is_null());
+    assert_eq!(status["running"], false);
+    assert!(status["activeRun"].is_null());
+    assert_eq!(status["recentRuns"], expected_runs);
+    assert_eq!(status["lastRun"], expected_runs[0]);
     assert_eq!(std::fs::read(backup_dir.join(name))?, archive);
     stop_backup(&mut restarted).await
 }

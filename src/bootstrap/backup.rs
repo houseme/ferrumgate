@@ -596,18 +596,12 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
             "/api/backup/status",
             "Get local backup status",
             move || async move {
-                let mut status = status.status();
-                if let Some(last) = &mut status.last_run
-                    && last.error.is_some()
-                {
-                    last.error = Some("backup failed".to_owned());
-                }
                 (
                     [(
                         axum::http::header::CACHE_CONTROL,
                         HeaderValue::from_static("no-store"),
                     )],
-                    Json(status),
+                    Json(status.status()),
                 )
             },
         )

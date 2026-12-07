@@ -32,7 +32,7 @@ pub mod limits {
     pub const MAX_KEEP_COUNT: u32 = 365;
     /// Maximum entries inspected in the local backup directory per listing or pruning pass.
     pub const MAX_LOCAL_DIRECTORY_ENTRIES: usize = 4096;
-    /// Maximum completed executions shown in the current process's backup status.
+    /// Maximum completed executions shown in backup status history.
     pub const MAX_RECENT_RUNS: usize = 32;
     /// Maximum allowed retention age in days (`0` disables age-based pruning).
     pub const MAX_KEEP_DAYS: u32 = 3650;
@@ -322,6 +322,13 @@ pub struct BackupRunResult {
     pub error: Option<String>,
 }
 
+impl BackupRunResult {
+    pub(crate) fn redact_error(mut self) -> Self {
+        self.error = (!self.ok).then(|| "backup failed".into());
+        self
+    }
+}
+
 /// Observation of the single backup occupying the runtime's execution slot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -345,7 +352,7 @@ pub struct BackupStatus {
     pub next_run_at: Option<String>,
     pub last_run: Option<BackupRunResult>,
     /// Recent manual and scheduled outcomes in completion order, newest first.
-    /// History starts empty on process startup and exposes only generic failure text.
+    /// On Unix, history is restored from private state. Failures expose only generic text.
     #[serde(default)]
     pub recent_runs: Vec<BackupRunResult>,
 }

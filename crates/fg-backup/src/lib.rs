@@ -18,6 +18,8 @@ pub mod model;
 pub mod restore;
 pub mod retention;
 pub mod routes;
+#[cfg(unix)]
+mod run_history;
 pub mod runtime;
 pub mod validate;
 

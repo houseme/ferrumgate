@@ -1089,7 +1089,7 @@ fn status_details(status: &BackupStatus, manual_running: bool) -> impl IntoView 
             .collect_view();
         view! {
             <details>
-                <summary>"本次进程的备份运行记录"</summary>
+                <summary>"最近备份运行记录"</summary>
                 <ol>{runs}</ol>
             </details>
         }

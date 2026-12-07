@@ -216,7 +216,7 @@ async fn admitted_manual_backup_owns_execution_without_a_waiter() {
 }
 
 #[tokio::test]
-async fn recent_backup_runs_keep_distinct_outcomes_within_the_process_limit() {
+async fn recent_backup_runs_keep_distinct_outcomes_within_the_history_limit() {
     let directory = tempfile::tempdir().unwrap();
     let store = ConfigStore::open(directory.path()).unwrap();
     seed_config_dir(&store);
@@ -263,8 +263,81 @@ async fn recent_backup_runs_keep_distinct_outcomes_within_the_process_limit() {
     );
 
     let reloaded = BackupManager::load(store, Deps::default()).unwrap();
+    #[cfg(unix)]
+    {
+        let restored = reloaded.status();
+        assert!(!restored.running);
+        assert!(restored.active_run.is_none());
+        assert_eq!(restored.last_run, status.recent_runs.first().cloned());
+        assert_eq!(restored.recent_runs, status.recent_runs);
+    }
+    #[cfg(not(unix))]
     assert!(reloaded.status().recent_runs.is_empty());
     assert_eq!(reloaded.list_backups().await.unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_history_checkpoint_keeps_the_archive_and_retries_in_memory_outcomes() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ConfigStore::open(directory.path()).unwrap();
+    seed_config_dir(&store);
+    let clock = StepClock::new(fixed_time());
+    let manager = BackupManager::load(
+        store.clone(),
+        Deps {
+            clock: Some(clock.as_fn()),
+            ..Deps::default()
+        },
+    )
+    .unwrap();
+    let state = directory.path().join("backup_runs.state");
+    fs::create_dir(&state).unwrap();
+
+    let first = manager.run_backup_now().await.unwrap();
+    let entry = first.entry.as_ref().unwrap();
+    let bytes = fs::read(directory.path().join("backups").join(&entry.name)).unwrap();
+    unpack_and_validate(&bytes).unwrap();
+    assert_eq!(
+        manager.status().recent_runs.as_slice(),
+        std::slice::from_ref(&first)
+    );
+    assert!(state.is_dir());
+    assert!(fs::read_dir(directory.path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".backup_runs.state.")
+    }));
+
+    fs::remove_dir(&state).unwrap();
+    clock.advance_secs(1);
+    let second = manager.run_backup_now().await.unwrap();
+    drop(manager);
+    let restarted = BackupManager::load(store, Deps::default()).unwrap();
+    assert_eq!(restarted.status().recent_runs, [second, first]);
+    assert_eq!(restarted.list_backups().await.unwrap().len(), 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn backup_history_ignores_a_symlink_to_valid_external_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ConfigStore::open(directory.path()).unwrap();
+    seed_config_dir(&store);
+    let manager = BackupManager::load(store.clone(), Deps::default()).unwrap();
+    manager.run_backup_now().await.unwrap();
+    drop(manager);
+
+    let state = directory.path().join("backup_runs.state");
+    let external = tempfile::tempdir().unwrap();
+    let target = external.path().join("run-history");
+    fs::rename(&state, &target).unwrap();
+    std::os::unix::fs::symlink(&target, state).unwrap();
+    let restarted = BackupManager::load(store, Deps::default()).unwrap();
+    assert!(restarted.status().recent_runs.is_empty());
+    assert_eq!(restarted.list_backups().await.unwrap().len(), 1);
 }
 
 // ---------------------------------------------------------------------------

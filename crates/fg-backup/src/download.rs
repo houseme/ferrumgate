@@ -53,6 +53,10 @@ impl LocalDownloads {
         })
     }
 
+    pub(crate) fn config_dir(&self) -> &File {
+        &self.config_dir
+    }
+
     pub(crate) fn ensure_live_config_dir(&self, path: &Path) -> Result<(), ManagerError> {
         let current = open(path, DIRECTORY_FLAGS, Mode::empty())
             .map(File::from)

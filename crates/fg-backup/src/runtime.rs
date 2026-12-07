@@ -45,6 +45,7 @@ use crate::{
         LocalAutomaticBackupPolicy, LocalAutomaticBackupPolicyPreview, LocalBackupPolicy,
         LocalBackupPolicyPreview,
     },
+    run_history,
 };
 
 /// Injectable UTC clock for deterministic tests.
@@ -185,33 +186,18 @@ struct RunningGuard {
 #[derive(Default)]
 struct BackupRuns {
     active: Option<ActiveBackupRun>,
-    last: Option<BackupRunResult>,
-    previous: VecDeque<BackupRunResult>,
+    recent: VecDeque<BackupRunResult>,
 }
 
 impl BackupRuns {
     fn record(&mut self, result: BackupRunResult) {
-        if let Some(previous) = self.last.replace(result) {
-            self.previous.push_front(redact_run_error(previous));
-            self.previous.truncate(limits::MAX_RECENT_RUNS - 1);
-        }
+        self.recent.push_front(result);
+        self.recent.truncate(limits::MAX_RECENT_RUNS);
     }
 
     fn recent(&self) -> Vec<BackupRunResult> {
-        self.last
-            .iter()
-            .cloned()
-            .map(redact_run_error)
-            .chain(self.previous.iter().cloned())
-            .collect()
+        self.recent.iter().cloned().collect()
     }
-}
-
-fn redact_run_error(mut result: BackupRunResult) -> BackupRunResult {
-    if result.error.is_some() {
-        result.error = Some("backup failed".into());
-    }
-    result
 }
 
 #[cfg(unix)]
@@ -301,9 +287,22 @@ impl BackupManager {
         settings: Settings,
         scheduler_deadline: SchedulerDeadline,
     ) -> Result<Self> {
+        #[cfg(unix)]
+        let downloads = crate::download::LocalDownloads::open(store.dir())?;
+        #[cfg(unix)]
+        let runs = BackupRuns {
+            active: None,
+            recent: run_history::load(downloads.config_dir()).unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not load backup run history");
+                VecDeque::new()
+            }),
+        };
+        #[cfg(not(unix))]
+        let runs = BackupRuns::default();
+
         Ok(Self {
             #[cfg(unix)]
-            downloads: crate::download::LocalDownloads::open(store.dir())?,
+            downloads,
             #[cfg(unix)]
             export_slot: Arc::new(Semaphore::new(1)),
             #[cfg(unix)]
@@ -323,7 +322,7 @@ impl BackupManager {
             local_config_workers: Arc::new(Semaphore::new(2)),
             run_lock: Arc::new(AsyncMutex::new(())),
             metadata_slots: Arc::new(Semaphore::new(2)),
-            runs: Arc::new(StdMutex::new(BackupRuns::default())),
+            runs: Arc::new(StdMutex::new(runs)),
             scheduler_deadline: StdMutex::new(scheduler_deadline),
             digest_cache: StdMutex::new(HashMap::new()),
             cancel: CancellationToken::new(),
@@ -484,7 +483,7 @@ impl BackupManager {
             target: s.target,
             schedule: s.schedule.clone(),
             next_run_at: next_run.and_then(|at| at.format(&Rfc3339).ok()),
-            last_run: runs.last.clone(),
+            last_run: runs.recent.front().cloned(),
             recent_runs: runs.recent(),
         }
     }
@@ -630,10 +629,7 @@ impl BackupManager {
                     pruned,
                     error: None,
                 };
-                self.runs
-                    .lock()
-                    .expect("backup runs lock poisoned")
-                    .record(result.clone());
+                self.record_completed_run(&guard, result.clone()).await;
                 self.emit_done_event(&entry, pruned, *trigger);
                 Ok(result)
             }
@@ -648,16 +644,56 @@ impl BackupManager {
                     finished_at,
                     entry: None,
                     pruned: 0,
-                    error: Some(err_msg.clone()),
+                    error: None,
                 };
-                self.runs
-                    .lock()
-                    .expect("backup runs lock poisoned")
-                    .record(result);
+                self.record_completed_run(&guard, result).await;
                 self.emit_failed_event(guard.settings.target, *trigger, &err_msg);
                 Err(err)
             }
         }
+    }
+
+    async fn record_completed_run(&self, guard: &Arc<RunningGuard>, result: BackupRunResult) {
+        let result = result.redact_error();
+        #[cfg(unix)]
+        {
+            let mut recent = guard
+                .runs
+                .lock()
+                .expect("backup runs lock poisoned")
+                .recent();
+            recent.truncate(limits::MAX_RECENT_RUNS - 1);
+            recent.insert(0, result.clone());
+            let guard = guard.clone();
+            let downloads = self.downloads.clone();
+            let store = self.store.clone();
+            let saved = tokio::task::spawn_blocking(move || {
+                let saved = (|| -> Result<()> {
+                    downloads.ensure_live_config_dir(store.dir())?;
+                    run_history::persist(downloads.config_dir(), recent)
+                })();
+                // Complete the live observation even when writing the history failed.
+                // The worker keeps the execution slot if its caller was cancelled.
+                guard
+                    .runs
+                    .lock()
+                    .expect("backup runs lock poisoned")
+                    .record(result);
+                saved
+            })
+            .await
+            .context("backup history worker failed")
+            .and_then(std::convert::identity);
+            if let Err(error) = saved {
+                tracing::warn!(%error, "could not persist backup run history");
+            }
+        }
+        #[cfg(not(unix))]
+        guard
+            .runs
+            .lock()
+            .expect("backup runs lock poisoned")
+            .record(result);
     }
 
     async fn execute_backup_inner(
