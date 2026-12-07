@@ -21,6 +21,7 @@ use self::soap::{Gateway, MappingRequest};
 
 /// UPnP lease requested before the refresh cycle (re-added at half life).
 pub const UPNP_LEASE_SECS: u32 = limits::UPNP_LEASE_SECS;
+const MAX_DEVICE_DESCRIPTION_BYTES: usize = 256 * 1024;
 
 /// Why a UPnP / NAT-PMP mapping attempt failed. Codes travel to logs and
 /// the rule's last error; never to the wire.
@@ -449,7 +450,7 @@ pub async fn gateway_from_location(
 
 /// Fetches the device description at `url`, selects the WAN connection
 /// service by priority and verifies its control URL points at the
-/// gateway.
+/// gateway. The description must be a direct response of at most 256 KiB.
 async fn fetch_gateway(
     url: &reqwest::Url,
     gateway: IpAddr,
@@ -457,15 +458,16 @@ async fn fetch_gateway(
 ) -> Result<Gateway, UpnpError> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
-        // The description lives on the gateway itself: no proxy.
+        // Read the description from the discovered endpoint itself.
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|error| UpnpError::Http(error.to_string()))?;
-    let response = tokio::select! {
+    let mut response = tokio::select! {
         biased;
         _ = token.cancelled() => return Err(UpnpError::Cancelled),
         result = client.get(url.clone()).send() => {
-            result.map_err(|error| UpnpError::Http(error.to_string()))?
+            result.map_err(|error| UpnpError::Http(error.without_url().to_string()))?
         }
     };
     if !response.status().is_success() {
@@ -474,13 +476,29 @@ async fn fetch_gateway(
             response.status()
         )));
     }
-    let description = tokio::select! {
-        biased;
-        _ = token.cancelled() => return Err(UpnpError::Cancelled),
-        result = response.text() => {
-            result.map_err(|error| UpnpError::Http(error.to_string()))?
-        }
+    let too_large = || UpnpError::Description {
+        detail: "设备描述超过 256 KiB".into(),
     };
+    if response
+        .content_length()
+        .is_some_and(|bytes| bytes > MAX_DEVICE_DESCRIPTION_BYTES as u64)
+    {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(UpnpError::Cancelled),
+            result = response.chunk() => result.map_err(|error| UpnpError::Http(error.without_url().to_string()))?,
+        };
+        let Some(chunk) = chunk else { break };
+        if chunk.len() > MAX_DEVICE_DESCRIPTION_BYTES - bytes.len() {
+            return Err(too_large());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let description = String::from_utf8_lossy(&bytes);
     let service = ssdp::select_wan_service(&description).ok_or(UpnpError::NoGateway)?;
     let control_url = ssdp::resolve_control_url(
         url,

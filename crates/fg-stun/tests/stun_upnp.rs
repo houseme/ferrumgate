@@ -801,6 +801,77 @@ async fn gateway_from_location_selects_service_and_resolves_control_url() {
     hostile.stop();
 }
 
+#[tokio::test]
+async fn gateway_description_requires_a_direct_response() -> anyhow::Result<()> {
+    let gateway = FakeGateway::spawn(false, "203.0.113.1").await;
+    let location = gateway.location();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let response = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        let mut request = [0; 1024];
+        assert!(socket.read(&mut request).await? > 0);
+        socket
+            .write_all(
+                format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+    });
+    let outcome = upnp::gateway_from_location(
+        &format!("http://{address}/desc.xml"),
+        "127.0.0.1".parse()?,
+        &token(),
+    )
+    .await;
+    response.await??;
+    gateway.stop();
+    assert!(matches!(outcome, Err(UpnpError::Http(_))), "{outcome:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_description_bounds_a_chunked_response() -> anyhow::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let response = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        let mut request = [0; 1024];
+        assert!(socket.read(&mut request).await? > 0);
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        let descriptor = format!(
+            "<root><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>http://{address}/ctl</controlURL></service></root>"
+        );
+        let mut body = format!("{:x}\r\n{descriptor}\r\n", descriptor.len()).into_bytes();
+        let padding = vec![b' '; 32 * 1024];
+        for _ in 0..9 {
+            body.extend_from_slice(b"8000\r\n");
+            body.extend_from_slice(&padding);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"0\r\n\r\n");
+        // The client may close the connection before the padding finishes.
+        let _ = socket.write_all(&body).await;
+        Ok::<_, std::io::Error>(())
+    });
+    let outcome = upnp::gateway_from_location(
+        &format!("http://{address}/desc.xml"),
+        "127.0.0.1".parse()?,
+        &token(),
+    )
+    .await;
+    response.await??;
+    assert!(
+        matches!(outcome, Err(UpnpError::Description { .. })),
+        "{outcome:?}"
+    );
+    Ok(())
+}
+
 // -- runtime lifecycle tests -------------------------------------------------
 
 fn channel_rule(upnp: bool, natpmp: bool) -> Rule {
