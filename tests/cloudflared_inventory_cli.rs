@@ -501,6 +501,30 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
     if quick {
         assert_eq!(record["args"][6], "--url");
         assert_eq!(record["args"][7], "http://127.0.0.1:8080/");
+        let loaded_config =
+            std::path::Path::new(record["args"][2].as_str().context("config path")?);
+        for (suffix, registered) in [("fixture-edge-down", false), ("fixture-edge-up", true)] {
+            std::fs::write(loaded_config.with_extension(suffix), b"")?;
+            timeout(DEADLINE, async {
+                loop {
+                    let (code, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+                    assert_eq!(code, StatusCode::OK);
+                    assert_eq!(status["runtimeActive"], true);
+                    assert_eq!(status["connector"]["pid"], pid);
+                    assert_eq!(status["connector"]["since"], since);
+                    if status["connector"]["edgeRegistered"] == registered {
+                        assert_eq!(
+                            status["connector"]["quickUrl"],
+                            "https://random-words-here.trycloudflare.com"
+                        );
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .with_context(|| format!("connector edge registration should become {registered}"))??;
+        }
     } else {
         assert_eq!(record["args"][6], "run");
         let (code, view) = request(admin, Method::GET, ACTIVATION, Some(&read)).await?;

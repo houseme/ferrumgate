@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     io::Write as _,
     net::IpAddr,
@@ -179,7 +180,56 @@ pub struct IngressPlan {
 struct Observation {
     pid: Option<u32>,
     quick_url: Option<String>,
-    edge_registered: bool,
+    registered_edges: BTreeSet<u8>,
+}
+
+impl Observation {
+    fn observe_registration(&mut self, line: &str) {
+        let Some((index, registered)) = edge_registration(line) else {
+            return;
+        };
+        if registered {
+            self.registered_edges.insert(index);
+        } else {
+            self.registered_edges.remove(&index);
+        }
+    }
+}
+
+fn edge_registration(line: &str) -> Option<(u8, bool)> {
+    fn registration_state(message: &str) -> Option<bool> {
+        [
+            ("Registered tunnel connection", true),
+            ("Unregistered tunnel connection", false),
+            ("Retrying connection in up to", false),
+        ]
+        .into_iter()
+        .find_map(|(prefix, registered)| {
+            let suffix = message.strip_prefix(prefix)?;
+            (suffix.is_empty() || suffix.starts_with(' ')).then_some(registered)
+        })
+    }
+
+    let line = line.trim_start();
+    if line.starts_with('{') {
+        #[derive(serde::Deserialize)]
+        struct Event<'a> {
+            message: &'a str,
+            #[serde(rename = "connIndex")]
+            index: u8,
+        }
+        let event: Event<'_> = serde_json::from_str(line).ok()?;
+        return Some((event.index, registration_state(event.message)?));
+    }
+
+    let message = line.strip_prefix("INF ").unwrap_or(line);
+    let registered = registration_state(message)?;
+    let index = message
+        .split_ascii_whitespace()
+        .find_map(|field| field.strip_prefix("connIndex="))?
+        .parse()
+        .ok()?;
+    Some((index, registered))
 }
 
 #[derive(serde::Serialize)]
@@ -189,6 +239,7 @@ pub struct ConnectorStatus {
     pub process: ProcessStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
+    /// A connection still registered according to this launch's output.
     pub edge_registered: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quick_url: Option<String>,
@@ -219,7 +270,7 @@ impl ManagedConnector {
             if quick && current.quick_url.is_none() {
                 current.quick_url = crate::tunnel::parse_quick_url(line);
             }
-            current.edge_registered |= crate::tunnel::is_registered_connection(line);
+            current.observe_registration(line);
         })
         .with_start_notice(move |pid| {
             *for_start.lock().expect("cloudflared observation") = Observation {
@@ -364,7 +415,7 @@ impl ManagedConnector {
                     .ok()
             }),
             quick_url: current.then(|| observation.quick_url.clone()).flatten(),
-            edge_registered: current && observation.edge_registered,
+            edge_registered: current && !observation.registered_edges.is_empty(),
             program_pin_configured: self.program_snapshot.is_some(),
             running_program_verified: current && self.program_snapshot.is_some(),
         }
@@ -449,6 +500,26 @@ impl ManagedConnector {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn edge_observation_updates_only_the_reported_connection() {
+        let mut observation = Observation::default();
+        for line in [
+            "INF Registered tunnel connection connection=fixture connIndex=1 ip=192.0.2.1",
+            "INF Registered tunnel connection connIndex=1",
+            r#"{"message":"Registered tunnel connection","connIndex":2}"#,
+            "INF Registered tunnel connection connIndex=256",
+            "INF Registered tunnel connection",
+        ] {
+            observation.observe_registration(line);
+        }
+        assert_eq!(observation.registered_edges, BTreeSet::from([1, 2]));
+        observation.observe_registration("INF Unregistered tunnel connection connIndex=0");
+        observation.observe_registration("INF Retrying connection in up to 1s connIndex=1");
+        assert_eq!(observation.registered_edges, BTreeSet::from([2]));
+        observation.observe_registration("INF Unregistered tunnel connection connIndex=2");
+        assert!(observation.registered_edges.is_empty());
+    }
 
     #[tokio::test]
     async fn ingress_summary_filters_remote_identifiers_credentials_and_origins() -> Result<()> {

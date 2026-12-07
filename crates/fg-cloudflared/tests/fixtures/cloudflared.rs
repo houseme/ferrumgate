@@ -11,11 +11,15 @@
 //! - `die` anywhere in argv: sleep 300 ms, then exit 1 — exercises the
 //!   auto-restart backoff.
 //! - `--url …` in argv (quick tunnel): prints a trycloudflare public
-//!   address line and a registered-connection line, then idles.
+//!   address line and a registered-connection line. With a managed config file,
+//!   it waits for local markers to report disconnection and reconnection.
 //! - Otherwise (token tunnel): prints a registered-connection line and
 //!   idles until stopped.
 
-use std::{env, process, thread, time::Duration};
+use std::{
+    env, process, thread,
+    time::{Duration, Instant},
+};
 
 fn json_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -82,7 +86,30 @@ fn main() {
     }
     if args.iter().any(|arg| arg == "--url") {
         println!("INF |  https://random-words-here.trycloudflare.com  |");
-        println!("INF Registered tunnel connection connIndex=0");
+        println!("2026-01-01T00:00:00Z INF Registered tunnel connection connIndex=0");
+        if let Some(config) = args.windows(2).find(|pair| pair[0] == "--config") {
+            let config = std::path::Path::new(&config[1]);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            for (suffix, line) in [
+                (
+                    "fixture-edge-down",
+                    "2026-01-01T00:00:01Z INF Unregistered tunnel connection connIndex=0",
+                ),
+                (
+                    "fixture-edge-up",
+                    r#"{"level":"info","connIndex":0,"message":"Registered tunnel connection"}"#,
+                ),
+            ] {
+                let trigger = config.with_extension(suffix);
+                while !trigger.is_file() {
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                println!("{line}");
+            }
+        }
         idle();
         return;
     }
