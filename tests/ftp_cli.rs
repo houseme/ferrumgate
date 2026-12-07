@@ -714,6 +714,102 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
 }
 
 #[tokio::test]
+async fn directory_ftps_cancels_pending_control_tls_at_drain() -> Result<()> {
+    const NAME: &str = "ftp-control-drain.fixture.test";
+    let temporary = tempfile::tempdir()?;
+    let directory = temporary.path().join("private");
+    let share = temporary.path().join("share");
+    std::fs::create_dir(&share)?;
+    let store = ConfigStore::open(&directory)?;
+    let key = KeyPair::generate()?;
+    let certificate = CertificateParams::new(vec![NAME.into()])?.self_signed(&key)?;
+    store.save(
+        "ssl",
+        &json!({"settings":{"enable":false}, "certs":[{
+            "key":"fixture", "remark":"fixture", "source":"upload", "enable":true,
+            "certPem":certificate.pem(), "keyPem":key.serialize_pem()
+        }]}),
+    )?;
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate.der().clone())?;
+    let client = Arc::new(
+        ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let connector = TlsConnector::from(client.clone());
+    let password = bcrypt::hash("Fixture-FTPS-control-drain", 4)?;
+
+    for mode in [1, 2] {
+        let reserved = TcpListener::bind("127.0.0.1:0").await?;
+        let address = reserved.local_addr()?;
+        store.save(
+            "ftp",
+            &json!({"enable": true, "tlsMode": mode, "port": address.port(), "users": [{
+                "name": "fixture", "password": password, "root": share
+            }]}),
+        )?;
+        drop(reserved);
+        let (mut server, _, _stderr) = start(&directory).await?;
+        let open_control = async || -> Result<_> {
+            let stream = timeout(DEADLINE, async {
+                loop {
+                    if let Ok(stream) = TcpStream::connect(address).await {
+                        break stream;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await?;
+            let mut control = BufReader::new(stream);
+            if mode == 1 {
+                reply(&mut control, "220").await?;
+                send(&mut control, "AUTH TLS\r\n", "234").await?;
+            }
+            Ok(control)
+        };
+        let ready = open_control().await?;
+        let ready = timeout(
+            DEADLINE,
+            connector.connect(ServerName::try_from(NAME)?, ready.into_inner()),
+        )
+        .await??;
+        let mut ready = BufReader::new(ready);
+        if mode == 2 {
+            reply(&mut ready, "220").await?;
+        }
+
+        let mut stalled = open_control().await?;
+        let mut handshake = ClientConnection::new(client.clone(), ServerName::try_from(NAME)?)?;
+        let mut client_hello = Vec::new();
+        handshake.write_tls(&mut client_hello)?;
+        timeout(DEADLINE, stalled.get_mut().write_all(&client_hello)).await??;
+        // Establish that the server has started negotiating TLS, then withhold the next flight.
+        assert_eq!(timeout(DEADLINE, stalled.read_u8()).await??, 22);
+
+        ensure!(
+            Command::new("kill")
+                .args(["-TERM", &server.id().context("fgate pid")?.to_string()])
+                .status()
+                .await?
+                .success(),
+            "stop fgate"
+        );
+        // The established session's 421 confirms that cancellation has reached FTP.
+        reply(&mut ready, "421 Service not available").await?;
+        timeout(Duration::from_secs(1), stalled.read_to_end(&mut Vec::new()))
+            .await
+            .with_context(|| format!("control TLS mode {mode} waited for forced shutdown"))??;
+        ensure!(
+            timeout(DEADLINE, server.wait()).await??.success(),
+            "drain fgate"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn directory_ftps_does_not_bind_when_its_dns_winner_is_not_yet_valid() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let directory = temporary.path().join("private");

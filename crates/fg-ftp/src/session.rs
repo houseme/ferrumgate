@@ -250,23 +250,20 @@ pub async fn serve_session<S>(
             tracing::warn!("FTP implicit TLS mode active without certificate acceptor");
             return;
         };
-        match tokio::time::timeout(conn_timeout, acceptor.accept(stream)).await {
-            Ok(Ok(tls_stream)) => (ControlIo::Tls(Box::new(tls_stream)), true),
-            Ok(Err(err)) => {
-                ctx.sessions
-                    .control_tls_handshake_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(peer = %meta.peer_addr, error = %err, "FTPS implicit TLS handshake failed");
-                return;
-            }
-            Err(_) => {
-                ctx.sessions
-                    .control_tls_handshake_timeouts
-                    .fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(peer = %meta.peer_addr, "FTPS implicit TLS handshake timed out");
-                return;
-            }
-        }
+        let Some(secured) = accept_control_tls(
+            acceptor,
+            stream,
+            conn_timeout,
+            &cancel,
+            &ctx.sessions,
+            meta.peer_addr,
+            "implicit TLS",
+        )
+        .await
+        else {
+            return;
+        };
+        (secured, true)
     } else {
         (ControlIo::Plain(stream), false)
     };
@@ -447,30 +444,25 @@ pub async fn serve_session<S>(
                     ControlIo::Tls(_) => return,
                 };
                 let hs_timeout = ctx.timeouts.connection(&settings);
-                match tokio::time::timeout(hs_timeout, acceptor.accept(raw)).await {
-                    Ok(Ok(tls_stream)) => {
-                        reader = BufReader::new(ControlIo::Tls(Box::new(tls_stream)));
-                        tls_active = true;
-                        // Reset any pre-TLS auth state.
-                        pending_user = None;
-                        pbsz_set = false;
-                        data_tls = false;
-                    }
-                    Ok(Err(err)) => {
-                        ctx.sessions
-                            .control_tls_handshake_failures
-                            .fetch_add(1, Ordering::Relaxed);
-                        tracing::debug!(peer = %meta.peer_addr, error = %err, "FTPS AUTH TLS handshake failed");
-                        return;
-                    }
-                    Err(_) => {
-                        ctx.sessions
-                            .control_tls_handshake_timeouts
-                            .fetch_add(1, Ordering::Relaxed);
-                        tracing::debug!(peer = %meta.peer_addr, "FTPS AUTH TLS handshake timed out");
-                        return;
-                    }
-                }
+                let Some(secured) = accept_control_tls(
+                    acceptor,
+                    raw,
+                    hs_timeout,
+                    &cancel,
+                    &ctx.sessions,
+                    meta.peer_addr,
+                    "AUTH TLS",
+                )
+                .await
+                else {
+                    return;
+                };
+                reader = BufReader::new(secured);
+                tls_active = true;
+                // Reset any pre-TLS auth state.
+                pending_user = None;
+                pbsz_set = false;
+                data_tls = false;
                 continue;
             }
             "PBSZ" => {
@@ -1460,6 +1452,41 @@ pub async fn serve_session<S>(
     }
 
     let _ = reader.into_inner().shutdown().await;
+}
+
+async fn accept_control_tls<S: AsyncRead + AsyncWrite + Unpin>(
+    acceptor: &TlsAcceptor,
+    stream: S,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    sessions: &SessionRegistry,
+    peer: SocketAddr,
+    phase: &str,
+) -> Option<ControlIo<S>> {
+    let result = tokio::select! {
+        biased;
+        // TLS owns the socket at this point. Dropping the handshake closes it
+        // without sending plaintext or counting an intentional close as a failure.
+        _ = cancel.cancelled() => return None,
+        result = tokio::time::timeout(timeout, acceptor.accept(stream)) => result,
+    };
+    match result {
+        Ok(Ok(stream)) => Some(ControlIo::Tls(Box::new(stream))),
+        Ok(Err(error)) => {
+            sessions
+                .control_tls_handshake_failures
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(%peer, %error, "FTPS {phase} handshake failed");
+            None
+        }
+        Err(_) => {
+            sessions
+                .control_tls_handshake_timeouts
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(%peer, "FTPS {phase} handshake timed out");
+            None
+        }
+    }
 }
 
 async fn open_data_channel<S: AsyncRead + AsyncWrite + Unpin>(
