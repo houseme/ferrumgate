@@ -327,7 +327,7 @@ async fn serve_http(
         tracing::debug!(%error, "HTTP connection closed");
         return;
     }
-    if let Some((tunnel, _permit)) = tunnel.into_inner() {
+    if let Some((tunnel, _permit, _backend_attempt)) = tunnel.into_inner() {
         if let Some(upgraded) = upgraded {
             upgraded.store(true, Ordering::Relaxed);
         }

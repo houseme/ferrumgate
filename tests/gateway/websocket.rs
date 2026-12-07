@@ -149,6 +149,66 @@ async fn directory_max_conns_holds_websocket_relay_until_disconnect() -> Result<
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn directory_least_conn_counts_websocket_until_close_or_disconnect() -> Result<()> {
+    use anyhow::Context as _;
+
+    let (primary, closed) = start_echo().await?;
+    let secondary = Origin::http("secondary").await?;
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "settings": {"enable": true},
+            "listeners": [{
+                "enable": true, "listenIp": "127.0.0.1", "port": 0,
+                "sites": [{
+                    "siteType": "proxy", "domains": ["app.test"], "lbPolicy": "least_conn",
+                    "targets": [primary.addr.to_string(), secondary.addr.to_string()]
+                }]
+            }]
+        }))?,
+    )?;
+    let gateway = Gateway::spawn_directory(directory).await?;
+    let (mut held, _) = websocket_client(connect(gateway.addr).await?, "/ws", false).await?;
+
+    for graceful in [true, false] {
+        assert_eq!(
+            timeout(DEADLINE, held.next()).await?.transpose()?,
+            Some(Message::text("ready"))
+        );
+        assert_eq!(
+            status(gateway.addr, "/ws", false).await?,
+            200,
+            "the held WebSocket should route the next request to the idle HTTP backend"
+        );
+        if graceful {
+            held.send(Message::Close(None)).await?;
+            assert_eq!(
+                timeout(DEADLINE, held.next()).await?.transpose()?,
+                Some(Message::Close(None))
+            );
+        }
+        drop(held);
+        timeout(DEADLINE, closed.notified()).await?;
+        held = timeout(DEADLINE, async {
+            loop {
+                match websocket_client(connect(gateway.addr).await?, "/ws", false).await {
+                    Ok((socket, _)) => return Ok::<_, anyhow::Error>(socket),
+                    Err(Error::Http(response)) if response.status() == 200 => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        })
+        .await
+        .context("a closed WebSocket should release its backend")??;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn validates_upgrades_and_relays_text_binary_ping_and_close() -> Result<()> {
     let (origin, _) = start_echo().await?;

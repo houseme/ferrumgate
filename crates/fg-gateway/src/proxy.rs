@@ -81,7 +81,7 @@ impl From<Either<DataBody, Empty<Bytes>>> for RequestBody {
 type OriginBody = Either<DataBody, UnsyncBoxBody<Bytes, BodyError>>;
 type ProxyBody = Either<OriginBody, LocalBody>;
 type Reply = Response<ProxyBody>;
-type UpgradedTunnel = (Tunnel, Option<Permit>);
+type UpgradedTunnel = (Tunnel, Option<Permit>, BackendAttempt);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Disconnect;
@@ -1305,7 +1305,7 @@ impl Proxy {
         };
 
         match outcome {
-            AttemptOutcome::Served(mut response, _)
+            AttemptOutcome::Served(mut response, attempt)
                 if response.status() == StatusCode::SWITCHING_PROTOCOLS =>
             {
                 let (Some(handshake), Some(tunnel)) = (handshake, tunnel) else {
@@ -1314,7 +1314,10 @@ impl Proxy {
                 let Ok(upgraded) = handshake.complete(&mut response) else {
                     return reply(StatusCode::BAD_GATEWAY);
                 };
-                if tunnel.set((upgraded, guards.rate_limit.take())).is_err() {
+                if tunnel
+                    .set((upgraded, guards.rate_limit.take(), attempt))
+                    .is_err()
+                {
                     return reply(StatusCode::BAD_GATEWAY);
                 }
                 if let Some(origin) = cors_origin.as_deref()
