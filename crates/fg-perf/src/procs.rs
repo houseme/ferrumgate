@@ -51,7 +51,7 @@ pub struct RawProc {
 pub type RawReader = Arc<dyn Fn(&ProcHandle) -> RawProc + Send + Sync>;
 
 /// One row of the `/api/perf/processes` response. `gone` marks a process
-/// within its disappearance grace (values are the last known ones).
+/// within its disappearance grace (values are the last measured ones).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcView {
@@ -76,9 +76,7 @@ struct Tracked {
     pid: Option<u32>,
     launch: Option<ProcLaunch>,
     generation: u64,
-    cpu: Option<f64>,
-    rss: Option<u64>,
-    sampled_at: Option<SystemTime>,
+    last_measurement: Option<(RawProc, SystemTime)>,
     gone_since: Option<SystemTime>,
 }
 
@@ -117,6 +115,7 @@ impl ProcTracker {
         let mut views = Vec::with_capacity(list.len());
         for handle in list {
             let raw = read(handle);
+            let sampled_at = (raw.cpu_percent.is_some() || raw.rss_bytes.is_some()).then_some(now);
             let tracked = self.tracked.entry(handle.key.clone()).or_default();
             if tracked.pid != handle.pid
                 || tracked.launch != handle.launch
@@ -125,14 +124,14 @@ impl ProcTracker {
             {
                 self.generation = self.generation.wrapping_add(1);
                 tracked.generation = self.generation;
+                tracked.last_measurement = None;
             }
             tracked.name = handle.name.clone();
             tracked.pid = handle.pid;
             tracked.launch = handle.launch;
-            tracked.cpu = raw.cpu_percent;
-            tracked.rss = raw.rss_bytes;
-            tracked.sampled_at =
-                (raw.cpu_percent.is_some() || raw.rss_bytes.is_some()).then_some(now);
+            if let Some(at) = sampled_at {
+                tracked.last_measurement = Some((raw, at));
+            }
             tracked.gone_since = None;
             views.push(ProcView {
                 key: handle.key.clone(),
@@ -141,7 +140,7 @@ impl ProcTracker {
                 cpu: raw.cpu_percent,
                 rss: raw.rss_bytes,
                 gone: false,
-                sampled_at: tracked.sampled_at,
+                sampled_at,
                 launch: tracked.launch,
                 generation: tracked.generation,
             });
@@ -155,14 +154,18 @@ impl ProcTracker {
             }
             let since = *tracked.gone_since.get_or_insert(now);
             if now.duration_since(since).unwrap_or_default() < grace {
+                // Only gone rows fall back to the last measured values.
+                let (raw, sampled_at) = tracked
+                    .last_measurement
+                    .map_or((RawProc::default(), None), |(raw, at)| (raw, Some(at)));
                 views.push(ProcView {
                     key: key.clone(),
                     name: tracked.name.clone(),
                     pid: tracked.pid,
-                    cpu: tracked.cpu,
-                    rss: tracked.rss,
+                    cpu: raw.cpu_percent,
+                    rss: raw.rss_bytes,
                     gone: true,
-                    sampled_at: tracked.sampled_at,
+                    sampled_at,
                     launch: tracked.launch,
                     generation: tracked.generation,
                 });
@@ -653,6 +656,9 @@ mod tests {
         // A short disappearance followed by a return keeps the row alive.
         let views = tracker.sample(&[], &read, at(10));
         assert!(views[0].gone);
+        assert_eq!(views[0].cpu, None);
+        assert_eq!(views[0].rss, None);
+        assert_eq!(views[0].sampled_at, None);
         let views = tracker.sample(&[handle("frp:main", Some(9))], &read, at(15));
         assert_eq!(views.len(), 1);
         assert!(!views[0].gone);
@@ -675,10 +681,15 @@ mod tests {
         assert_eq!(retained[0].generation, first[0].generation);
 
         process.launch.as_mut().unwrap().restarts += 1;
-        let restarted = tracker.sample(&[process], &read, at(3));
+        let restarted = tracker.sample(&[process], &reader(None, None), at(3));
         assert_eq!(restarted[0].pid, first[0].pid);
         assert!(!restarted[0].gone);
         assert_ne!(restarted[0].generation, first[0].generation);
+        let retained = tracker.sample(&[], &read, at(4));
+        assert!(retained[0].gone);
+        assert_eq!(retained[0].cpu, None);
+        assert_eq!(retained[0].rss, None);
+        assert_eq!(retained[0].sampled_at, None);
     }
     #[test]
     fn tracker_orders_registry_rows_then_gone() {

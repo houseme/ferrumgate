@@ -162,6 +162,7 @@ struct Harness {
     service: Arc<PerfService>,
     sysstat: Arc<StaticSysstat>,
     clock: Arc<AtomicU64>,
+    frp_reading: Arc<Mutex<Option<RawProc>>>,
     events: Arc<Mutex<Vec<Arc<Event>>>>,
     _sub: fg_core::events::Subscription,
     _dir: tempfile::TempDir,
@@ -188,6 +189,12 @@ async fn harness() -> Harness {
         cpu: Mutex::new(Some(95.0)),
         net: Mutex::new(Vec::new()),
     });
+    let frp_reading = Arc::new(Mutex::new(Some(RawProc {
+        cpu_percent: Some(1.0),
+        rss_bytes: Some(1024),
+    })));
+    let listed_frp = Arc::clone(&frp_reading);
+    let sampled_frp = Arc::clone(&frp_reading);
     let deps = Deps {
         sysstat: sysstat.clone(),
         config_mount: Some(dir.path().to_path_buf()),
@@ -208,27 +215,24 @@ async fn harness() -> Harness {
                 }],
             }]
         })),
-        managed_procs: Some(Arc::new(|| {
-            vec![
-                ProcHandle {
-                    key: "frp:main".to_owned(),
-                    name: "frpc".to_owned(),
-                    pid: Some(101),
-                    launch: None,
-                },
-                ProcHandle {
+        managed_procs: Some(Arc::new(move || {
+            let frp = listed_frp.lock().unwrap().is_some().then(|| ProcHandle {
+                key: "frp:main".to_owned(),
+                name: "frpc".to_owned(),
+                pid: Some(101),
+                launch: None,
+            });
+            frp.into_iter()
+                .chain([ProcHandle {
                     key: "tailscale:node1".to_owned(),
                     name: "tailscaled".to_owned(),
                     pid: Some(202),
                     launch: None,
-                },
-            ]
+                }])
+                .collect()
         })),
-        proc_reader: Arc::new(|handle| match handle.pid {
-            Some(101) => RawProc {
-                cpu_percent: Some(1.0),
-                rss_bytes: Some(1024),
-            },
+        proc_reader: Arc::new(move |handle| match handle.pid {
+            Some(101) => sampled_frp.lock().unwrap().unwrap_or_default(),
             Some(202) => RawProc {
                 cpu_percent: Some(3.0),
                 rss_bytes: Some(2048),
@@ -254,6 +258,7 @@ async fn harness() -> Harness {
         service,
         sysstat,
         clock,
+        frp_reading,
         events,
         _sub: sub,
         _dir: dir,
@@ -400,6 +405,47 @@ async fn overview_sites_processes_and_ranges() {
     assert_eq!(scoped["processes"][0]["key"], "frp:main");
     assert_eq!(scoped["totalCpu"], 1.0);
     assert_eq!(scoped["totalRss"], 1024);
+}
+
+#[tokio::test]
+async fn gone_process_retains_the_last_measurement_after_an_unavailable_sample() {
+    let h = harness().await;
+    let path = "/api/perf/processes?scope=frp";
+    h.service.sample_once().await;
+    let (status, initial) = h.send("GET", path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let initial = &initial["processes"][0];
+    assert_eq!(initial["sampleStatus"], "available");
+    assert!(initial["sampledAt"].is_string());
+
+    *h.frp_reading.lock().unwrap() = Some(RawProc::default());
+    h.clock.fetch_add(5, Ordering::SeqCst);
+    h.service.sample_once().await;
+    let (_, unavailable) = h.send("GET", path, None).await;
+    let unavailable = &unavailable["processes"][0];
+    assert_eq!(unavailable["sampleStatus"], "unavailable");
+    for field in ["cpu", "rss", "sampledAt"] {
+        assert_eq!(unavailable[field], Value::Null, "unavailable {field}");
+    }
+
+    *h.frp_reading.lock().unwrap() = None;
+    h.clock.fetch_add(5, Ordering::SeqCst);
+    h.service.sample_once().await;
+    let (_, gone) = h.send("GET", path, None).await;
+    let gone = &gone["processes"][0];
+    assert_eq!(gone["sampleStatus"], "gone");
+    for field in ["cpu", "rss", "sampledAt"] {
+        assert_eq!(gone[field], initial[field], "last measured {field}");
+    }
+    assert_eq!(gone["history"], unavailable["history"]);
+
+    h.clock
+        .fetch_add(limits::GONE_GRACE.as_secs(), Ordering::SeqCst);
+    h.service.sample_once().await;
+    let (_, expired) = h.send("GET", path, None).await;
+    assert_eq!(expired["processes"], json!([]));
+    assert_eq!(expired["totalCpu"], Value::Null);
+    assert_eq!(expired["totalRss"], Value::Null);
 }
 
 #[tokio::test]
