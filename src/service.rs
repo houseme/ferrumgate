@@ -41,7 +41,7 @@ enum ServiceAction {
         /// Check a specified descriptor instead of the installed file (Unix only).
         #[arg(long)]
         registration: Option<PathBuf>,
-        /// Also check the installed unit loaded by the manager (Linux systemd).
+        /// Also check the registration loaded by Linux systemd or macOS launchd.
         #[arg(long, conflicts_with = "registration")]
         loaded: bool,
         /// Print registration state and drift fields as JSON.

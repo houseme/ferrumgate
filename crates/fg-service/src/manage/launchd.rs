@@ -23,46 +23,63 @@ const NO_DOMAIN: i32 = 112;
 const NO_SERVICE: i32 = 113;
 
 #[cfg(any(target_os = "macos", test))]
+fn bounded_status(
+    runner: &impl CommandRunner,
+    target: &str,
+    user: bool,
+) -> Result<Option<CommandOutput>> {
+    const STATUS_MAX_BYTES: usize = 64 * 1024;
+    const STATUS_DEADLINE: Duration = Duration::from_secs(5);
+
+    ensure!(runner.has_command(LAUNCHCTL), "launchctl is unavailable");
+    let output = runner.run_bounded(
+        LAUNCHCTL,
+        &["print", target],
+        STATUS_MAX_BYTES,
+        STATUS_DEADLINE,
+    )?;
+    match output.status_code {
+        0 => Ok(Some(output)),
+        NO_SERVICE => Ok(None),
+        NO_DOMAIN if user => Ok(None),
+        code => anyhow::bail!("launchctl service status failed with exit status {code}"),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn status_json(
     runner: &impl CommandRunner,
     user_uid: Option<u32>,
     out: &mut dyn Write,
 ) -> Result<()> {
-    const STATUS_MAX_BYTES: usize = 64 * 1024;
-    const STATUS_DEADLINE: Duration = Duration::from_secs(5);
-
-    ensure!(runner.has_command(LAUNCHCTL), "launchctl is unavailable");
     let domain = user_uid.map_or_else(|| "system".to_owned(), |uid| format!("gui/{uid}"));
     let target = format!("{domain}/{LABEL}");
-    let output = runner.run_bounded(
-        LAUNCHCTL,
-        &["print", &target],
-        STATUS_MAX_BYTES,
-        STATUS_DEADLINE,
-    )?;
     // Registration comes from the exit status. Treat print's unstable text
     // as optional runtime evidence for the fixed target only.
-    let state = match output.status_code {
-        0 => serde_json::json!({
+    let state = match bounded_status(runner, &target, user_uid.is_some())? {
+        Some(output) => serde_json::json!({
             "state": "loaded",
             "runState": service_run_state(&output.stdout, &target),
         }),
-        NO_SERVICE => serde_json::json!({ "state": "inactive" }),
-        NO_DOMAIN if user_uid.is_some() => serde_json::json!({ "state": "inactive" }),
-        code => anyhow::bail!("launchctl service status failed with exit status {code}"),
+        None => serde_json::json!({ "state": "inactive" }),
     };
     writeln!(out, "{state}")?;
     Ok(())
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn service_run_state(stdout: &str, target: &str) -> &'static str {
+fn service_fields<'a>(stdout: &'a str, target: &str) -> Option<std::str::Lines<'a>> {
     let mut lines = stdout.lines();
-    if lines.next().and_then(|line| line.strip_suffix(" = {")) != Some(target)
-        || lines.next_back() != Some("}")
-    {
+    (lines.next().and_then(|line| line.strip_suffix(" = {")) == Some(target)
+        && lines.next_back() == Some("}"))
+    .then_some(lines)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn service_run_state(stdout: &str, target: &str) -> &'static str {
+    let Some(lines) = service_fields(stdout, target) else {
         return "unknown";
-    }
+    };
 
     let mut state = None;
     for line in lines.filter(|line| !line.is_empty()) {
@@ -82,6 +99,94 @@ fn service_run_state(stdout: &str, target: &str) -> &'static str {
         Some("not running") => "stopped",
         _ => "unknown",
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn check_loaded_registration(
+    runner: &impl CommandRunner,
+    plist: &Path,
+    user_uid: Option<u32>,
+    spec: &crate::unit::Spec,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let descriptor = launchd_plist(spec, &spec.config_dir.join("launchd.log"));
+    let disk_status = || super::registration_status(plist, descriptor.as_bytes());
+    let before = disk_status()?;
+    let domain = user_uid.map_or_else(|| "system".to_owned(), |uid| format!("gui/{uid}"));
+    let target = format!("{domain}/{LABEL}");
+    let loaded = bounded_status(runner, &target, user_uid.is_some())?;
+    let after = disk_status()?;
+    if before == "missing" && after == "missing" && loaded.is_none() {
+        return super::write_registration_check(out, "missing", &[], json);
+    }
+
+    let mut drift = Vec::with_capacity(4);
+    if before != "current" || after != "current" {
+        drift.push("descriptor");
+    }
+    if let Some(output) = loaded {
+        compare_loaded_registration(&output.stdout, &target, plist, spec, &mut drift)?;
+    } else {
+        drift.push("loadState");
+    }
+    let state = if drift.is_empty() {
+        "current"
+    } else {
+        "drifted"
+    };
+    super::write_registration_check(out, state, &drift, json)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn compare_loaded_registration(
+    stdout: &str,
+    target: &str,
+    plist: &Path,
+    spec: &crate::unit::Spec,
+    drift: &mut Vec<&'static str>,
+) -> Result<()> {
+    const INVALID: &str = "invalid launchd registration response";
+    let mut fields = service_fields(stdout, target).context(INVALID)?;
+    let mut path = None;
+    let mut program = None;
+    let mut arguments_match = None;
+    while let Some(line) = fields.next() {
+        if line.is_empty() {
+            continue;
+        }
+        let field = line.strip_prefix('\t').context(INVALID)?;
+        if let Some(value) = field.strip_prefix("path = ") {
+            ensure!(path.replace(Path::new(value)).is_none(), "{INVALID}");
+        } else if let Some(value) = field.strip_prefix("program = ") {
+            ensure!(program.replace(Path::new(value)).is_none(), "{INVALID}");
+        } else if field == "arguments = {" {
+            ensure!(arguments_match.is_none(), "{INVALID}");
+            let mut expected =
+                std::iter::once(spec.exe.to_string_lossy().into_owned()).chain(spec.args());
+            let mut matches = true;
+            loop {
+                let argument = fields.next().context(INVALID)?;
+                if argument == "\t}" {
+                    break;
+                }
+                let argument = argument.strip_prefix("\t\t").context(INVALID)?;
+                matches &= expected.next().as_deref() == Some(argument);
+            }
+            arguments_match = Some(matches && expected.next().is_none());
+        }
+    }
+
+    if path != Some(plist) {
+        drift.push("plistPath");
+    }
+    if program != Some(spec.exe.as_path()) {
+        drift.push("program");
+    }
+    if arguments_match != Some(true) {
+        drift.push("programArguments");
+    }
+    Ok(())
 }
 
 pub(crate) fn user_plist() -> Option<PathBuf> {

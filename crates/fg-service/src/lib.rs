@@ -316,9 +316,10 @@ pub fn check_registration_json(
     check_registration_with_format(config_dir, listen, user, registration, true, out)
 }
 
-/// Compare the installed Linux systemd descriptor and loaded registration with the install plan.
+/// Compare the installed Linux or macOS descriptor and loaded registration with the install plan.
 ///
-/// Writes fixed drift fields for an unexpected unit source, drop-ins or a pending daemon reload.
+/// Linux checks the unit source, drop-ins and pending daemon reload. macOS checks the plist
+/// source, executable and arguments in the selected system or user domain.
 /// # Errors
 /// Returns an error on unsupported platforms, invalid install arguments, or a failed read-only query.
 pub fn check_loaded_registration(
@@ -333,7 +334,7 @@ pub fn check_loaded_registration(
         let platform = Platform::detect();
         ensure!(
             platform == Platform::Linux,
-            "--loaded requires Linux systemd"
+            "--loaded requires Linux systemd or macOS launchd"
         );
         let spec = resolve_preview_spec(platform, config_dir, listen, user)?;
         manage::systemd::check_loaded_registration(
@@ -344,10 +345,30 @@ pub fn check_loaded_registration(
             out,
         )
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let spec = resolve_preview_spec(Platform::Darwin, config_dir, listen, user)?;
+        let (plist, uid) = if user {
+            let plist = manage::launchd::user_plist()
+                .context("an absolute HOME is required for the user launch agent")?;
+            let uid = runner::current_euid().context("determine the current user's ID")?;
+            (plist, Some(uid))
+        } else {
+            (PathBuf::from(manage::launchd::SYSTEM_PLIST), None)
+        };
+        manage::launchd::check_loaded_registration(
+            &runner::SystemRunner,
+            &plist,
+            uid,
+            &spec,
+            json,
+            out,
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (config_dir, listen, user, json, out);
-        anyhow::bail!("--loaded requires Linux systemd")
+        anyhow::bail!("--loaded requires Linux systemd or macOS launchd")
     }
 }
 

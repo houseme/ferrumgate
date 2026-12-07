@@ -78,14 +78,45 @@ fn service_cli_loaded_registration_rejects_custom_descriptors_and_unsupported_ho
     assert!(result.stdout.is_empty());
     assert!(!registration.exists());
 
-    if fg_service::unit::Platform::detect() != fg_service::unit::Platform::Linux {
+    use fg_service::unit::Platform;
+    if !matches!(Platform::detect(), Platform::Linux | Platform::Darwin) {
         let result = Command::new(executable)
             .args(["service", "check-registration", "--loaded", "--json"])
             .output()?;
         assert_eq!(result.status.code(), Some(1), "{result:?}");
         assert!(result.stdout.is_empty());
-        assert!(String::from_utf8(result.stderr)?.contains("--loaded requires Linux systemd"));
+        assert!(
+            String::from_utf8(result.stderr)?
+                .contains("--loaded requires Linux systemd or macOS launchd")
+        );
     }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn service_cli_checks_loaded_user_registration_without_writing() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let result = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .env("HOME", home.path())
+        .args([
+            "service",
+            "check-registration",
+            "--loaded",
+            "--user",
+            "--json",
+        ])
+        .output()?;
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stderr.is_empty(), "{result:?}");
+    let output: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+    if output["state"] == "missing" {
+        assert_eq!(output, serde_json::json!({"state": "missing", "drift": []}));
+    } else {
+        assert_eq!(output["state"], "drifted");
+        assert_eq!(output["drift"][0], "descriptor");
+    }
+    assert_eq!(std::fs::read_dir(home.path())?.count(), 0);
     Ok(())
 }
 

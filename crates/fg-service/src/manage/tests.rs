@@ -12,7 +12,7 @@ use anyhow::Result;
 use crate::{
     Action,
     runner::{CommandOutput, CommandRunner},
-    unit::LABEL,
+    unit::{LABEL, Spec, launchd_plist},
 };
 
 use super::{launchd, openwrt, systemd};
@@ -465,6 +465,127 @@ fn launchd_json_reports_unknown_for_unrecognized_process_evidence() -> Result<()
             serde_json::json!({"state": "loaded", "runState": "unknown"}),
         );
     }
+    Ok(())
+}
+
+#[test]
+fn launchd_loaded_registration_compares_effective_program_and_arguments() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let plist = dir
+        .path()
+        .join("Launch Agents")
+        .join(format!("{LABEL}.plist"));
+    let spec = Spec {
+        exe: dir.path().join("FerrumGate Binary/fgate"),
+        config_dir: dir.path().join("Application Support/FerrumGate"),
+        listen: Some("127.0.0.1:16681".into()),
+        user: true,
+        no_start: false,
+    };
+    let descriptor = launchd_plist(&spec, &spec.config_dir.join("launchd.log"));
+    let launch = |path: &Path, program: &Path, args: &[String]| {
+        let mut stdout = format!(
+            "gui/501/{LABEL} = {{\n\tpath = {}\n\tprogram = {}\n\targuments = {{\n",
+            path.display(),
+            program.display(),
+        );
+        for arg in args {
+            use std::fmt::Write as _;
+            writeln!(stdout, "\t\t{arg}").unwrap();
+        }
+        stdout.push_str("\t}\n\tenvironment = {\n\t\tpath = fixture-private\n\t}\n}\n");
+        CommandOutput::ok(stdout)
+    };
+    let args: Vec<_> = std::iter::once(spec.exe.to_str().unwrap().to_owned())
+        .chain(spec.args())
+        .collect();
+    let mut stale_args = args.clone();
+    *stale_args.last_mut().unwrap() = "127.0.0.1:19999".into();
+    let mut runner = Runner::new(
+        launchd::LAUNCHCTL,
+        [
+            CommandOutput::err(112, "fixture-private"),
+            launch(&plist, &spec.exe, &args),
+            launch(Path::new("/fixture-private.plist"), &spec.exe, &args),
+            launch(&plist, Path::new("/fixture-private"), &args),
+            launch(&plist, &spec.exe, &stale_args),
+            CommandOutput::err(113, "fixture-private"),
+        ],
+    );
+    runner.root = false;
+    let check = |state, drift: &[&str]| -> Result<()> {
+        let mut out = Vec::new();
+        launchd::check_loaded_registration(&runner, &plist, Some(501), &spec, true, &mut out)?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out)?,
+            serde_json::json!({"state": state, "drift": drift}),
+        );
+        Ok(())
+    };
+    check("missing", &[])?;
+    assert!(!plist.exists());
+    fs::create_dir(plist.parent().unwrap())?;
+    fs::write(&plist, &descriptor)?;
+    check("current", &[])?;
+    check("drifted", &["plistPath"])?;
+    check("drifted", &["program"])?;
+    check("drifted", &["programArguments"])?;
+    check("drifted", &["loadState"])?;
+    assert_eq!(fs::read_to_string(plist)?, descriptor);
+    assert!(!spec.config_dir.exists());
+    assert_eq!(
+        runner.calls.into_inner(),
+        vec![vec!["print".to_owned(), format!("gui/501/{LABEL}")]; 6]
+    );
+    Ok(())
+}
+
+#[test]
+fn launchd_loaded_registration_rejects_untrusted_manager_structure() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let plist = dir.path().join(format!("{LABEL}.plist"));
+    let spec = Spec {
+        exe: dir.path().join("fgate"),
+        config_dir: dir.path().join("config"),
+        listen: None,
+        user: false,
+        no_start: false,
+    };
+    let cases = [
+        (
+            CommandOutput::ok("system/fixture-private = {\n}\n"),
+            "invalid launchd registration response",
+        ),
+        (
+            CommandOutput::ok(format!(
+                "system/{LABEL} = {{\n\tpath = /correct.plist\n\tpath = /fixture-private\n}}\n"
+            )),
+            "invalid launchd registration response",
+        ),
+        (
+            CommandOutput::ok(format!(
+                "system/{LABEL} = {{\n\targuments = {{\n\t\tfixture-private\n}}\n"
+            )),
+            "invalid launchd registration response",
+        ),
+        (
+            CommandOutput::err(112, "fixture-private"),
+            "exit status 112",
+        ),
+        (CommandOutput::ok("x".repeat(64 * 1024 + 1)), "size limit"),
+    ];
+    for (reply, diagnostic) in cases {
+        let runner = Runner::new(launchd::LAUNCHCTL, [reply]);
+        let mut out = Vec::new();
+        let error =
+            launchd::check_loaded_registration(&runner, &plist, None, &spec, true, &mut out)
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains(diagnostic), "{error}");
+        assert!(!error.contains("fixture-private"));
+        assert!(out.is_empty());
+    }
+    assert!(!plist.exists());
     Ok(())
 }
 
