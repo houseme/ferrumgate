@@ -1075,6 +1075,69 @@ async fn cron_cancels_only_the_observed_local_http_execution() -> Result<()> {
     );
     assert_eq!(store.load_raw("cron")?, raw);
     assert_eq!(store.versions("cron")?.len(), changes);
+
+    // Each delete entry point must stop the admitted request for the task it removes.
+    let (code, removed_run) = request(admin, Method::POST, &admit, Some(&writer)).await?;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    let mut removed_upstream = timeout(DEADLINE, receive("/first")).await??;
+    let (code, surviving_run) = request(
+        admin,
+        Method::POST,
+        &format!("{sibling_path}/start"),
+        Some(&writer),
+    )
+    .await?;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    let mut surviving_upstream = timeout(DEADLINE, receive("/second")).await??;
+    let task_path = format!("{list}/{TASK}");
+
+    let mut drifted = original.clone();
+    drifted.tasks[1].remark = "external edit before deletion".into();
+    store.save("cron", &drifted)?;
+    assert_eq!(
+        request(admin, Method::DELETE, &task_path, Some(&writer))
+            .await?
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(status(&execution).await?.1["execution"], removed_run);
+    assert_eq!(status(&sibling_path).await?.1["execution"], surviving_run);
+    store.write_raw("cron", raw.as_deref().context("saved cron settings")?)?;
+
+    assert_eq!(
+        request(admin, Method::DELETE, &task_path, Some(&writer)).await?,
+        (StatusCode::OK, json!({"removed": 1}))
+    );
+    assert_eq!(
+        timeout(DEADLINE, removed_upstream.read(&mut [0]))
+            .await
+            .context("single deletion must close its upstream request")??,
+        0
+    );
+    assert_eq!(status(&execution).await?.0, StatusCode::NOT_FOUND);
+    assert_eq!(status(&sibling_path).await?.1["execution"], surviving_run);
+
+    assert_eq!(
+        request_with_body(
+            admin,
+            Method::POST,
+            "/api/cron/tasks-delete",
+            Some(&writer),
+            Bytes::from(json!({"keys": [SIBLING]}).to_string()),
+        )
+        .await?,
+        (StatusCode::OK, json!({"removed": 1}))
+    );
+    assert_eq!(
+        timeout(DEADLINE, surviving_upstream.read(&mut [0]))
+            .await
+            .context("batch deletion must close its upstream request")??,
+        0
+    );
+    assert_eq!(
+        request(admin, Method::GET, list, Some(&reader)).await?.1,
+        json!([])
+    );
     child.kill().await?;
     Ok(())
 }

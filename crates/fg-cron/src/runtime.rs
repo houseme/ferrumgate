@@ -140,6 +140,13 @@ struct RunControl {
     cancelled: AtomicBool,
 }
 
+impl RunControl {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.token.cancel();
+    }
+}
+
 /// Marks a task as running; releases only the matching execution on drop.
 struct RunningGuard {
     key: String,
@@ -389,15 +396,16 @@ impl Scheduler {
         {
             return false;
         }
-        run.cancelled.store(true, Ordering::Relaxed);
-        run.token.cancel();
+        run.cancel();
         true
     }
 
-    /// Drops a task's history and running flag (the task is gone).
+    /// Cancels a removed task's admitted execution and drops its history.
     pub fn forget(&self, key: &str) {
         let mut running = self.inner.running.lock().expect("running lock");
-        running.remove(key);
+        if let Some(run) = running.remove(key) {
+            run.cancel();
+        }
         self.inner
             .history
             .write()
@@ -826,9 +834,10 @@ mod tests {
 
         let old = start();
         scheduler.forget(&task.key);
+        assert!(old.control.token.is_cancelled());
         let new = start();
         let observed = scheduler.execution(&task.key, TaskKind::Http).unwrap();
-        old.finish(task.kind, successful_record());
+        assert!(old.finish(task.kind, successful_record()).cancelled);
         assert!(scheduler.history(&task.key).is_empty());
         assert_eq!(
             scheduler.execution(&task.key, TaskKind::Http).unwrap().id,
