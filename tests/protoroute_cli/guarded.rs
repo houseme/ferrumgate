@@ -585,6 +585,213 @@ async fn guarded_routing_recovers_a_partial_bind_and_confirms_a_live_generation(
     Ok(())
 }
 
+#[tokio::test]
+async fn dual_family_routing_removal_preserves_established_relays() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let admin_reservation = TcpListener::bind("127.0.0.1:0").await?;
+    let admin = admin_reservation.local_addr()?;
+    let (first_v4, first_v6) = reserve_dual_listener_port().await?;
+    let (second_v4, second_v6) = reserve_dual_listener_port().await?;
+    let removed = first_v4.local_addr()?.port();
+    let retained = second_v4.local_addr()?.port();
+    let backend = TcpListener::bind("127.0.0.1:0").await?;
+    let password = "Fixture-dual-routing$123";
+    store.save("ferrumgate", &json!({"listen": admin.to_string()}))?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator", "passwordHash": bcrypt::hash(password, 4)?,
+            "sessionSecret": "fixture-session-secret-for-dual-routing"
+        }),
+    )?;
+    store.save(
+        "protoroute",
+        &json!({"rules": [{
+            "key": "012345abcdef", "name": "dual family fixture", "enable": true,
+            "protocols": ["tcp4", "tcp6"], "listenPorts": format!("{removed},{retained}"),
+            "access": {"enable": true, "whitelist": ["127.0.0.1", "::1"]},
+            "routes": [{
+                "name": "HTTP fixture", "protocol": "http", "domains": ["fixture.test"],
+                "targetAddresses": ["127.0.0.1"], "targetPort": backend.local_addr()?.port()
+            }]
+        }]}),
+    )?;
+    let original = store
+        .load_raw("protoroute")?
+        .context("original routing bytes")?;
+    let (accounts, _) = fg_auth::AccountManager::open(store.clone(), None)?;
+    let session = accounts
+        .login("operator", password)?
+        .context("admin login")?;
+    let cookie = header::HeaderValue::from_str(&format!("gately_token={}", session.token))?;
+    drop((accounts, admin_reservation, first_v4, second_v4, second_v6));
+
+    let start = || -> Result<_> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
+            .args(["run", "-c"])
+            .arg(directory.path())
+            .env_remove("FERRUMGATE_APPLY_DIR")
+            .env_remove("FERRUMGATE_DEMO")
+            .env("FERRUMGATE_LOG_LEVEL", "info")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let logs = BufReader::new(child.stderr.take().context("fgate stderr")?).lines();
+        Ok((child, logs))
+    };
+    let request = |method, path: &str| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, admin.to_string())
+            .header(header::CONNECTION, "close")
+            .header(header::ORIGIN, format!("http://{admin}"))
+            .header(header::COOKIE, &cookie)
+    };
+    let revision = || async {
+        let (status, headers, _) = exchange(
+            admin,
+            request(Method::GET, RULE_ROUTES).body(Full::default())?,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        headers
+            .get("x-ferrumgate-config-revision")
+            .cloned()
+            .context("revision")
+    };
+    let remove = |port, expected: &header::HeaderValue| {
+        request(Method::DELETE, &format!("{APPEND}/{port}"))
+            .header("x-gately-confirm", "1")
+            .header(header::IF_MATCH, expected)
+            .body(Full::default())
+    };
+    let addresses = |port| {
+        [
+            SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+        ]
+    };
+    let relay = |address| {
+        let backend = &backend;
+        async move {
+            timeout(DEADLINE, async {
+                let mut client = loop {
+                    match TcpStream::connect(address).await {
+                        Ok(client) => break client,
+                        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                };
+                const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: fixture.test\r\n\r\n";
+                client.write_all(REQUEST).await?;
+                let (mut target, _) = backend.accept().await?;
+                let mut bytes = [0; REQUEST.len()];
+                target.read_exact(&mut bytes).await?;
+                assert_eq!(&bytes, REQUEST);
+                Ok::<_, anyhow::Error>((client, target))
+            })
+            .await
+            .with_context(|| format!("routing at {address} did not become usable"))?
+        }
+    };
+
+    let (mut child, mut logs) = start()?;
+    management_ready(&mut logs).await?;
+    drop(relay(addresses(removed)[0]).await?);
+    let initial_revision = revision().await?;
+    assert_eq!(
+        exchange(admin, remove(removed, &initial_revision)?)
+            .await?
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        store.load_raw("protoroute")?.as_deref(),
+        Some(original.as_slice())
+    );
+    drop(relay(addresses(removed)[0]).await?);
+    child.kill().await?;
+    drop(first_v6);
+
+    let (mut child, mut logs) = start()?;
+    management_ready(&mut logs).await?;
+    let [ipv4, ipv6] = addresses(removed);
+    let mut relays = [relay(ipv4).await?, relay(ipv6).await?];
+    let (status, headers, body) = exchange(admin, remove(removed, &initial_revision)?).await?;
+    assert_eq!((status, body), (StatusCode::OK, json!({"ok": true})));
+    assert_eq!(headers["x-ferrumgate-activation"], "live");
+    for address in [ipv4, ipv6] {
+        assert!(
+            timeout(DEADLINE, TcpStream::connect(address))
+                .await?
+                .is_err()
+        );
+    }
+    for (client, target) in &mut relays {
+        client.write_all(b"ping").await?;
+        let mut bytes = [0; 4];
+        timeout(DEADLINE, target.read_exact(&mut bytes)).await??;
+        assert_eq!(&bytes, b"ping");
+        target.write_all(b"pong").await?;
+        timeout(DEADLINE, client.read_exact(&mut bytes)).await??;
+        assert_eq!(&bytes, b"pong");
+    }
+    for address in addresses(retained) {
+        drop(relay(address).await?);
+    }
+    let (status, _, rules) =
+        exchange(admin, request(Method::GET, RULES).body(Full::default())?).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        rules[0]["listeners"],
+        json!([
+            {"protocol": "tcp4", "port": retained, "listening": true},
+            {"protocol": "tcp6", "port": retained, "listening": true}
+        ])
+    );
+    assert_eq!(
+        exchange(admin, remove(retained, &initial_revision)?)
+            .await?
+            .0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(
+        exchange(admin, remove(retained, &revision().await?)?)
+            .await?
+            .0,
+        StatusCode::CONFLICT
+    );
+    let saved: Value = serde_json::from_slice(
+        &store
+            .load_raw("protoroute")?
+            .context("saved routing bytes")?,
+    )?;
+    assert_eq!(saved["rules"][0]["listenPorts"], retained.to_string());
+    child.kill().await?;
+    Ok(())
+}
+
+async fn reserve_dual_listener_port() -> Result<(TcpListener, TcpListener)> {
+    for _ in 0..8 {
+        let ipv4 = TcpListener::bind("0.0.0.0:0").await?;
+        let ipv6 = tokio::net::TcpSocket::new_v6()?;
+        socket2::SockRef::from(&ipv6).set_only_v6(true)?;
+        let address =
+            SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, ipv4.local_addr()?.port()));
+        match ipv6.bind(address) {
+            Ok(()) => return Ok((ipv4, ipv6.listen(1)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    anyhow::bail!("could not reserve a TCP port on both protocol families")
+}
+
 async fn management_ready(logs: &mut Lines<impl AsyncBufRead + Unpin>) -> Result<bool> {
     timeout(DEADLINE, async {
         let mut rolled_back = false;

@@ -578,8 +578,8 @@ impl Manager {
         Ok(())
     }
 
-    /// Saves a matching configuration and stops accepting on one owned TCP
-    /// loopback socket. Established relays keep using their original routing.
+    /// Saves a matching configuration and stops accepting at one configured TCP port.
+    /// Established relays keep using their original routing.
     ///
     /// # Errors
     /// Returns the save error or rejects unrelated pending edits, an inactive
@@ -594,7 +594,7 @@ impl Manager {
         reject: impl Fn(anyhow::Error) -> E,
     ) -> std::result::Result<(), E> {
         let mut state = self.state.lock().await;
-        let (index, next, spec, runtime, net) = (|| {
+        let (index, next, spec, runtime) = (|| {
             anyhow::ensure!(
                 state.running && !self.relay_cancel.is_cancelled(),
                 "routing is not running"
@@ -618,20 +618,22 @@ impl Manager {
                 .active
                 .get(key)
                 .context("routing rule is not listening")?;
-            let &[net] = active.spec.protocols.as_slice() else {
-                anyhow::bail!("listener removal requires one protocol family");
-            };
+            let loopback = active.spec.protocols.len() == 1
+                && parse_listen_ip(&active.spec.listen_address).is_some_and(|ip| ip.is_loopback());
+            let separate_families = active.spec.protocols == [Net::Tcp4, Net::Tcp6]
+                && active.spec.listen_address.is_empty();
             anyhow::ensure!(
-                parse_listen_ip(&active.spec.listen_address).is_some_and(|ip| ip.is_loopback())
-                    && !active.spec.auto_firewall,
-                "listener removal requires an explicit loopback address without automatic firewall"
+                (loopback || separate_families) && !active.spec.auto_firewall,
+                "listener removal requires an explicit loopback or separate IPv4 and IPv6 listeners without automatic firewall"
             );
             anyhow::ensure!(
-                active
-                    .accept_tasks
-                    .get(&(port, net))
-                    .is_some_and(|listener| !listener.task.is_finished())
-                    && active.can_update(&state.config.rules[index], &state.config.settings),
+                active.can_update(&state.config.rules[index], &state.config.settings)
+                    && active.spec.protocols.iter().all(|&net| {
+                        active
+                            .accept_tasks
+                            .get(&(port, net))
+                            .is_some_and(|listener| !listener.task.is_finished())
+                    }),
                 "listener is not owned by this rule or existing listeners are not healthy"
             );
             let spec = ListenSpec::from_rule(next, &candidate.settings)?;
@@ -654,7 +656,7 @@ impl Manager {
                     .all(|&port| { old.default_port_for(port) == runtime.default_port_for(port) }),
                 "listener removal would change a remaining listener's fallback target"
             );
-            Ok((index, next.clone(), spec, Arc::new(runtime), net))
+            Ok((index, next.clone(), spec, Arc::new(runtime)))
         })()
         .map_err(&reject)?;
 
@@ -663,16 +665,22 @@ impl Manager {
             .get_mut(key)
             .context("routing rule stopped")
             .map_err(&reject)?;
-        let listener = active
+        let listeners: Vec<_> = active
             .accept_tasks
-            .get_mut(&(port, net))
-            .context("listener stopped")
-            .map_err(reject)?;
+            .iter_mut()
+            .filter_map(|(&(bound_port, _), listener)| (bound_port == port).then_some(listener))
+            .collect();
         save.await?;
 
-        listener.cancel.cancel();
-        let _ = (&mut listener.task).await;
-        active.accept_tasks.remove(&(port, net));
+        for listener in &listeners {
+            listener.cancel.cancel();
+        }
+        for listener in listeners {
+            let _ = (&mut listener.task).await;
+        }
+        active
+            .accept_tasks
+            .retain(|&(bound_port, _), _| bound_port != port);
         active.listeners.retain(|status| status.port != port);
         active
             .bound_ports
