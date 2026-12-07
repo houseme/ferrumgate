@@ -92,7 +92,7 @@ impl FakeHttp {
 
 /// Reads one HTTP request (head plus content-length body) from the
 /// stream.
-async fn read_request(stream: &mut TcpStream) -> Option<String> {
+pub(super) async fn read_request(stream: &mut TcpStream) -> Option<String> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {

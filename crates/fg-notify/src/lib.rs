@@ -80,7 +80,19 @@ struct DispatchState {
     dedup: match_rules::Dedup,
     pending: PendingQueue,
     pending_dirty: bool,
+    in_flight_channel: Option<String>,
     history: History,
+}
+
+/// Clears the overflow protection even if the backfill future is dropped.
+struct BackfillHead<'a>(&'a Mutex<DispatchState>);
+
+impl Drop for BackfillHead<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.in_flight_channel = None;
+        }
+    }
 }
 
 /// The dispatcher: matches events against the rules, renders and sends
@@ -118,6 +130,7 @@ impl Dispatcher {
                 dedup: match_rules::Dedup::default(),
                 pending,
                 pending_dirty,
+                in_flight_channel: None,
                 history: History::default(),
             }),
             pending_path,
@@ -453,7 +466,12 @@ impl Dispatcher {
             }
             return;
         }
-        let dropped = state.pending.push(
+        let DispatchState {
+            pending,
+            in_flight_channel,
+            ..
+        } = &mut *state;
+        let dropped = pending.push_with_in_flight(
             &channel.key,
             PendingMessage {
                 enqueued_at: SystemTime::now(),
@@ -461,14 +479,15 @@ impl Dispatcher {
                 title: message.title,
                 body: message.body,
             },
+            in_flight_channel.as_deref(),
         );
-        if let Some(_oldest) = dropped {
+        if let Some(oldest) = dropped {
             self.record(
                 &mut state,
                 &channel.key,
-                event_name,
-                Outcome::Dropped(attempt),
-                attempt,
+                &oldest.event,
+                Outcome::Dropped(0),
+                0,
                 Some("渠道积压已满，丢弃最早的一条".to_owned()),
             );
         }
@@ -591,11 +610,14 @@ impl Dispatcher {
                         }
                         let message = state.pending.take_due(&key, SystemTime::now())?;
                         let effective = self.effective_proxy(&live.settings, channel);
+                        // The head must stay in the checkpoint while its receipt is pending.
+                        state.in_flight_channel = Some(key.clone());
                         Some((channel.clone(), effective, message))
                     })
                 }) else {
                     break;
                 };
+                let _head = BackfillHead(&self.state);
                 let event_name = message.event.clone();
                 let result = self
                     .send_channel(&channel, &backfill_message(&message), &effective)

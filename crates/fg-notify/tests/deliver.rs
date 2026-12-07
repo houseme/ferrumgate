@@ -18,8 +18,9 @@ use fg_core::events::{Event, EventBus, Kind};
 use fg_core::module::Module as _;
 use fg_notify::{
     Channel, ChannelProxy, Deps, FileConfig, Module, PendingMessage, PendingQueue, Rule,
-    SettingsProxy, Silence,
+    SettingsProxy, Silence, model::limits::PENDING_CAP_PER_CHANNEL,
 };
+use tokio::{io::AsyncWriteExt, net::TcpListener, sync::oneshot};
 
 /// A webhook channel pointing at the given base URL.
 fn webhook_channel(key: &str, base: &str) -> Channel {
@@ -212,6 +213,117 @@ async fn webhook_backfill_persists_provider_hold_beyond_ordinary_backoff() {
     drain.send(true).expect("drain");
     handle.await.expect("join").expect("drained");
     server.stop();
+}
+
+#[tokio::test]
+async fn full_backlog_preserves_in_flight_head_and_its_provider_hold() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = ConfigStore::open(dir.path()).expect("store");
+    let pending_path = store
+        .data_dir("notify")
+        .expect("notify dir")
+        .join("pending.json");
+    let started = SystemTime::now();
+    let mut queue = PendingQueue::default();
+    for index in 0..PENDING_CAP_PER_CHANNEL {
+        queue.push(
+            "ch1",
+            PendingMessage {
+                enqueued_at: started,
+                event: "auth.failed".into(),
+                title: format!("queued-title-{index}"),
+                ..Default::default()
+            },
+        );
+    }
+    queue.save(&pending_path).expect("seed full backlog");
+
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind fake provider");
+    let endpoint = format!(
+        "http://{}",
+        listener.local_addr().expect("provider address")
+    );
+    let (head_started, observe_head) = oneshot::channel();
+    let (release_head, wait_for_overflow) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut head, _) = listener.accept().await.expect("accept backfill");
+        let request = common::read_request(&mut head)
+            .await
+            .expect("read backfill");
+        assert!(request.contains("queued-title-0"), "{request}");
+        head_started
+            .send(())
+            .expect("observed in-flight queue head");
+
+        let (mut live, _) = listener.accept().await.expect("accept live delivery");
+        let request = common::read_request(&mut live)
+            .await
+            .expect("read live delivery");
+        assert!(request.contains("live-overflow"), "{request}");
+        live.write_all(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("fail the live delivery");
+
+        wait_for_overflow.await.expect("live delivery queued");
+        head.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await.expect("return the backfill provider hold");
+    });
+
+    let events = EventBus::default();
+    let mut rule = auth_rule("rule1", &["ch1"]);
+    rule.template = "live-overflow".into();
+    let module = module_with(&store, &events, webhook_channel("ch1", &endpoint), rule);
+    let dispatcher = module.dispatcher();
+    let (drain, handle) = running(module).await;
+    tokio::time::timeout(Duration::from_secs(3), observe_head)
+        .await
+        .expect("backfill request deadline")
+        .expect("in-flight backfill request");
+    events.publish(Event::new(Kind::AuthFailed, "auth"));
+    common::wait_until(|| {
+        dispatcher
+            .history()
+            .iter()
+            .any(|record| record.outcome == fg_notify::Outcome::Pending)
+    })
+    .await;
+
+    let checkpoint = PendingQueue::load(&pending_path).expect("read overflow checkpoint");
+    let backlog = &checkpoint.channels["ch1"].messages;
+    assert_eq!(backlog.len(), PENDING_CAP_PER_CHANNEL);
+    assert_eq!(
+        backlog[0].title, "queued-title-0",
+        "keep the in-flight queue head"
+    );
+    assert_eq!(
+        backlog[1].title, "queued-title-2",
+        "drop the oldest eligible item"
+    );
+    assert_eq!(backlog.back().expect("new tail").body, "live-overflow");
+
+    release_head
+        .send(())
+        .expect("release backfill provider response");
+    server.await.expect("join fake provider");
+    common::wait_until(|| {
+        dispatcher
+            .history()
+            .iter()
+            .any(|record| record.error.as_deref() == Some("HTTP 返回 429"))
+    })
+    .await;
+    let checkpoint = PendingQueue::load(&pending_path).expect("read rate-limit checkpoint");
+    let provider_hold = checkpoint.channels["ch1"]
+        .provider_not_before
+        .expect("persisted provider hold");
+    assert!(provider_hold >= started + Duration::from_secs(120));
+    assert_eq!(checkpoint.channels["ch1"].messages, *backlog);
+    drain.send(true).expect("drain module");
+    handle.await.expect("join module").expect("drained");
 }
 
 #[tokio::test]

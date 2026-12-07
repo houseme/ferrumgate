@@ -191,9 +191,23 @@ impl PendingQueue {
     /// once the channel exceeds [`limits::PENDING_CAP_PER_CHANNEL`] and is
     /// returned for a failure record.
     pub fn push(&mut self, channel: &str, message: PendingMessage) -> Option<PendingMessage> {
+        self.push_with_in_flight(channel, message, None)
+    }
+
+    /// Evicts the oldest queued message whose delivery has not started.
+    pub(crate) fn push_with_in_flight(
+        &mut self,
+        channel: &str,
+        message: PendingMessage,
+        in_flight_channel: Option<&str>,
+    ) -> Option<PendingMessage> {
         let backlog = self.channels.entry(channel.to_owned()).or_default();
         let dropped = if backlog.messages.len() >= limits::PENDING_CAP_PER_CHANNEL {
-            backlog.messages.pop_front()
+            let oldest_waiting = usize::from(in_flight_channel == Some(channel));
+            let Some(dropped) = backlog.messages.remove(oldest_waiting) else {
+                return Some(message);
+            };
+            Some(dropped)
         } else {
             None
         };
