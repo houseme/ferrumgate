@@ -689,6 +689,17 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         );
         assert_eq!(upload["x-stream"], false);
         assert_eq!(upload["requestBody"]["required"], false);
+        let checksum = upload["parameters"]
+            .as_array()
+            .and_then(|parameters| {
+                parameters.iter().find(|parameter| {
+                    parameter["in"] == "header"
+                        && parameter["name"] == "x-ferrumgate-content-sha256"
+                })
+            })
+            .expect("local upload checksum header");
+        assert_eq!(checksum["required"], false);
+        assert!(upload["responses"]["422"].is_object());
         assert_eq!(
             upload["requestBody"]["content"]["application/octet-stream"]["schema"]["format"],
             "binary"

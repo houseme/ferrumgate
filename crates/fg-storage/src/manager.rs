@@ -1072,7 +1072,7 @@ fn local_file_revision(meta: &std::fs::Metadata) -> (u64, u64, u64, u64, i64, i6
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn encode_sha256(bytes: &[u8]) -> String {
+pub(crate) fn encode_sha256(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
 
     let mut encoded = String::with_capacity(64);

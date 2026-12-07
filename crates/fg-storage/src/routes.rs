@@ -27,6 +27,7 @@
 //! - `GET  /api/storage/files/{key}/webdav-stream?path=...&expectedSize=...&expectedRevision=...` (version-checked attachment with optional single HTTP range)
 //! - `POST /api/storage/files/{key}/sha256` (confined local regular file, read-only on disk)
 //! - `POST /api/storage/{mounts,files}/{key}/upload?path=...` (constant-memory streaming)
+//!   Directory-mode local uploads accept `X-FerrumGate-Content-SHA256` for verification before publication.
 //! - `POST /api/storage/{mounts,files}/{key}/mkdir`
 //! - `POST /api/storage/{mounts,files}/{key}/rename`
 //! - `POST /api/storage/files/{key}/copy` (create only, optional `expectedSha256`)
@@ -82,6 +83,8 @@ use crate::{
 
 const WEBDAV_FILE_RANGE: &str = "x-ferrumgate-file-range";
 const WEBDAV_FILE_REVISION: &str = "x-ferrumgate-file-revision";
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+const UPLOAD_SHA256: &str = "x-ferrumgate-content-sha256";
 // Covers the maximum number of names, JSON escaping and range parameters.
 const WEBDAV_PATH_BODY_LIMIT: u64 = 8192;
 const WEBDAV_STREAM_QUERY_LIMIT: usize = 8192;
@@ -618,10 +621,12 @@ pub(crate) fn mount_admin(
                     manager.snapshot().effective_max_upload_bytes(),
                     RouteModels::default()
                         .binary_request()
+                        .optional_header(UPLOAD_SHA256, "One lowercase hexadecimal SHA-256 of the complete upload body")
                         .response::<LocalUploadReceipt>()
-                        .response_status(StatusCode::CREATED),
-                    move |path: Result<Path<String>, PathRejection>, uri: Uri, body: Body| {
-                        managed_upload(upload, uploads, path, parse_path_query(&uri), body)
+                        .response_status(StatusCode::CREATED)
+                        .error_response(StatusCode::UNPROCESSABLE_ENTITY, "The staged bytes do not match the declared SHA-256"),
+                    move |path: Result<Path<String>, PathRejection>, uri: Uri, headers: HeaderMap, body: Body| {
+                        managed_upload(upload, uploads, path, parse_path_query(&uri), headers, body)
                     },
                 )
         };
@@ -1673,8 +1678,10 @@ async fn managed_upload(
     budget: Arc<Semaphore>,
     path: Result<Path<String>, PathRejection>,
     query: PathQuery,
+    headers: HeaderMap,
     body: Body,
 ) -> Response {
+    use sha2::{Digest, Sha256};
     use tokio::{io::AsyncReadExt, sync::mpsc};
 
     let key = match extract_key(path) {
@@ -1690,6 +1697,20 @@ async fn managed_upload(
         Ok(_) => return bad_request("upload path is required"),
         Err(error) => return fs_error_response(error),
     };
+    let mut declared_digests = headers.get_all(UPLOAD_SHA256).iter();
+    let expected_sha256 = match declared_digests.next() {
+        Some(value) => match value.to_str() {
+            Ok(digest) if valid_sha256(digest) && declared_digests.next().is_none() => {
+                Some(digest.to_owned())
+            }
+            _ => {
+                return bad_request(
+                    "x-ferrumgate-content-sha256 must contain one 64-character lowercase hexadecimal digest",
+                );
+            }
+        },
+        None => None,
+    };
     let Ok(permit) = budget.try_acquire_owned() else {
         return fg_admin::ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "local uploads are busy")
             .into_response();
@@ -1704,6 +1725,7 @@ async fn managed_upload(
     let mut writer = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut upload = manager.stage_local_upload(&key, &clean)?;
+        let mut verification = expected_sha256.map(|expected| (expected, Sha256::new()));
         let mut size = 0;
         while let Some(part) = chunks.blocking_recv() {
             match part {
@@ -1711,9 +1733,17 @@ async fn managed_upload(
                     upload
                         .write_all(&bytes)
                         .map_err(|error| FsError::Backend(error.to_string()))?;
+                    if let Some((_, hasher)) = &mut verification {
+                        hasher.update(&bytes);
+                    }
                     size += bytes.len() as u64;
                 }
                 Part::Commit => {
+                    if verification.is_some_and(|(expected, hasher)| {
+                        expected != crate::manager::encode_sha256(&hasher.finalize())
+                    }) {
+                        return Err(FsError::SourceChanged);
+                    }
                     upload
                         .publish()
                         .map_err(crate::manager::local_upload_error)?;
@@ -1757,6 +1787,11 @@ async fn managed_upload(
             }),
         )
             .into_response(),
+        Ok(Err(FsError::SourceChanged)) => fg_admin::ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "local storage upload SHA-256 does not match",
+        )
+        .into_response(),
         Ok(Err(error)) if !matches!(error, FsError::Backend(_)) => fs_error_response(error),
         _ => fg_admin::ApiError::new(StatusCode::BAD_GATEWAY, "local storage upload failed")
             .into_response(),

@@ -3507,7 +3507,7 @@ async fn check_managed_uploads(
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert!(!root.join("many/complete.bin").exists());
 
-    let mut upload = start_chunked_upload(admin, &upload_path, writer).await?;
+    let mut upload = start_chunked_upload(admin, &upload_path, writer, &[]).await?;
     wait_for_upload_staging(config, 1).await?;
     assert!(!root.join("many/complete.bin").exists());
     upload.write_all(b"6\r\nsecond\r\n0\r\n\r\n").await?;
@@ -3522,15 +3522,68 @@ async fn check_managed_uploads(
     );
     wait_for_upload_staging(config, 0).await?;
 
-    let aborted =
-        start_chunked_upload(admin, &format!("{UPLOAD}?path=aborted.bin"), writer).await?;
+    const FULL_SHA256: &str = "da83f63e1a473003712c18f5afc5a79044221943d1083c7c5a7ac7236d85e8d2";
+    for (file, ending, expected_status) in [
+        (
+            "verified.bin",
+            &b"6\r\nsecond\r\n0\r\n\r\n"[..],
+            StatusCode::CREATED,
+        ),
+        (
+            "mismatched.bin",
+            &b"0\r\n\r\n"[..],
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let path = format!("{UPLOAD}?path={file}");
+        let mut upload = start_chunked_upload(admin, &path, writer, &[FULL_SHA256]).await?;
+        wait_for_upload_staging(config, 1).await?;
+        let target = root.join(file);
+        assert!(
+            !target.exists(),
+            "{file} published before complete verification"
+        );
+        upload.write_all(ending).await?;
+        let mut response = Vec::new();
+        timeout(DEADLINE, upload.read_to_end(&mut response)).await??;
+        assert!(
+            response.starts_with(format!("HTTP/1.1 {} ", expected_status.as_u16()).as_bytes()),
+            "{file}: {}",
+            String::from_utf8_lossy(&response),
+        );
+        if expected_status == StatusCode::CREATED {
+            assert_eq!(std::fs::read(&target)?, b"firstsecond");
+        } else {
+            assert!(!target.exists(), "mismatch left a destination file");
+        }
+        wait_for_upload_staging(config, 0).await?;
+    }
+
+    for digest_headers in [&["invalid"][..], &[FULL_SHA256, FULL_SHA256][..]] {
+        let path = format!("{UPLOAD}?path=bad-digest.bin");
+        let mut upload = start_chunked_upload(admin, &path, writer, digest_headers).await?;
+        let mut response = [0; b"HTTP/1.1 400 ".len()];
+        timeout(DEADLINE, upload.read_exact(&mut response)).await??;
+        assert_eq!(&response, b"HTTP/1.1 400 ");
+        drop(upload);
+        assert!(!root.join("bad-digest.bin").exists());
+        wait_for_upload_staging(config, 0).await?;
+    }
+
+    let aborted = start_chunked_upload(
+        admin,
+        &format!("{UPLOAD}?path=aborted.bin"),
+        writer,
+        &[FULL_SHA256],
+    )
+    .await?;
     wait_for_upload_staging(config, 1).await?;
     drop(aborted);
     wait_for_upload_staging(config, 0).await?;
     assert!(!root.join("aborted.bin").exists());
 
     let path = format!("{UPLOAD}?path=oversized.bin");
-    let mut oversized = start_chunked_upload(admin, &path, writer).await?;
+    let mut oversized = start_chunked_upload(admin, &path, writer, &[]).await?;
     wait_for_upload_staging(config, 1).await?;
     // The first chunk contains five bytes. Send exactly one byte over the limit
     // and leave the stream open so that a 413 must precede the chunk terminator.
@@ -3548,7 +3601,7 @@ async fn check_managed_uploads(
     assert!(!root.join("oversized.bin").exists());
 
     let path = format!("{UPLOAD}?path=occupied.bin");
-    let mut pending = start_chunked_upload(admin, &path, writer).await?;
+    let mut pending = start_chunked_upload(admin, &path, writer, &[]).await?;
     wait_for_upload_staging(config, 1).await?;
     std::fs::write(root.join("occupied.bin"), "original")?;
     pending.write_all(b"0\r\n\r\n").await?;
@@ -3564,13 +3617,24 @@ async fn check_managed_uploads(
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-async fn start_chunked_upload(admin: SocketAddr, path: &str, writer: &str) -> Result<TcpStream> {
+async fn start_chunked_upload(
+    admin: SocketAddr,
+    path: &str,
+    writer: &str,
+    digests: &[&str],
+) -> Result<TcpStream> {
+    use std::fmt::Write as _;
     use tokio::io::AsyncWriteExt;
 
     let mut stream = TcpStream::connect(admin).await?;
-    stream.write_all(format!(
-        "POST {path} HTTP/1.1\r\nHost: {admin}\r\nAuthorization: Bearer {writer}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n"
-    ).as_bytes()).await?;
+    let mut request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {admin}\r\nAuthorization: Bearer {writer}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n"
+    );
+    for digest in digests {
+        write!(request, "X-FerrumGate-Content-SHA256: {digest}\r\n")?;
+    }
+    request.push_str("\r\n5\r\nfirst\r\n");
+    stream.write_all(request.as_bytes()).await?;
     Ok(stream)
 }
 
