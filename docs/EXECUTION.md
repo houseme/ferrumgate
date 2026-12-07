@@ -6348,3 +6348,5 @@ macOS arm64、Rust stable 1.100.1 上，锁定离线整仓通过 3,472 项，39 
 本机为 macOS arm64，使用 Rust stable 1.100.1。15 项管理 API 契约、473 项管理台宿主测试、Wasm 构建及严格 Clippy、全特性工作区严格 Clippy、严格 Rustdoc、格式和差异检查通过。单独运行的 22 项 Pebble 回环通过。
 
 锁定离线全仓初跑通过 3,475 项，40 项按既有环境条件忽略，1 项升级参数互斥回归失败。补齐 `--require-activated` 的显式互斥约束后，升级 CLI 套件 6 项通过，2 项打包环境用例继续按条件忽略。
+
+重跑锁定离线全仓通过 3,476 项，40 项按既有条件忽略。随后 GitHub 供应链门禁报告锁定的 `serde_json 1.0.154` 命中两条新公告。主工作区与管理台的锁文件均更新到 `1.0.157`。离线 `cargo deny` 与两份锁文件的 `cargo audit`、15 项管理 API 契约、6 项发布 CLI、473 项管理台宿主测试及 Wasm 严格 Clippy 均通过。[RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html) · [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html)
