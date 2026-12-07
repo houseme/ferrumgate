@@ -449,6 +449,37 @@ async fn gone_process_retains_the_last_measurement_after_an_unavailable_sample()
 }
 
 #[tokio::test]
+async fn managed_process_snapshot_uses_the_latest_sample_after_clock_rollback() {
+    let h = harness().await;
+    let path = "/api/perf/processes?scope=frp";
+    let (status, empty) = h.send("GET", path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(empty["sampledAt"], Value::Null);
+    assert_eq!(empty["sampleAgeMs"], Value::Null);
+
+    h.service.sample_once().await;
+    let (_, first) = h.send("GET", path, None).await;
+    let first_row = &first["processes"][0];
+    assert_eq!(first["sampledAt"], first_row["sampledAt"]);
+    assert_eq!(first_row["rss"], 1024);
+
+    h.clock.fetch_sub(60, Ordering::SeqCst);
+    *h.frp_reading.lock().unwrap() = Some(RawProc {
+        cpu_percent: Some(2.0),
+        rss_bytes: Some(4096),
+    });
+    h.service.sample_once().await;
+    let (status, latest) = h.send("GET", path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let latest_row = &latest["processes"][0];
+    assert_eq!(latest_row["rss"], 4096);
+    assert_ne!(first["sampledAt"], latest_row["sampledAt"]);
+    assert_eq!(latest["sampledAt"], latest_row["sampledAt"]);
+    assert!(latest["sampleAgeMs"].is_u64());
+    assert_eq!(latest_row["history"], first_row["history"]);
+}
+
+#[tokio::test]
 async fn overview_returns_only_the_requested_existing_series() {
     let h = harness().await;
     h.service.sample_once().await;

@@ -338,7 +338,7 @@ impl History {
             .collect()
     }
 
-    /// The newest sample (current snapshot for the sites/processes views).
+    /// The newest sample retained in wall-clock order for charts.
     pub fn last(&self) -> Option<&Sample> {
         self.short.back()
     }

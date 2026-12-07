@@ -282,7 +282,7 @@ struct PerfState {
     procs: ProcTracker,
     last_sites: Vec<SiteSnapshot>,
     last_procs: Vec<ProcView>,
-    last_sampled_at: Option<Instant>,
+    last_sampled_at: Option<(SystemTime, Instant)>,
     last_net: Option<NetBaseline>,
     rule_meta: BTreeMap<String, RuleMeta>,
     rules_total: usize,
@@ -502,7 +502,7 @@ impl PerfService {
             state.history.push(sample);
             state.last_sites = raw.sites;
             state.last_procs = proc_views;
-            state.last_sampled_at = Some(sampled_at);
+            state.last_sampled_at = Some((now, sampled_at));
 
             let readings = Readings {
                 host_cpu: raw.host.cpu_percent,
@@ -710,10 +710,12 @@ impl PerfService {
             });
         }
         ProcessesView {
-            sampled_at: state.history.last().map(|sample| rfc3339(sample.at)),
+            sampled_at: state
+                .last_sampled_at
+                .map(|(wall_time, _)| rfc3339(wall_time)),
             sample_age_ms: state
                 .last_sampled_at
-                .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)),
+                .map(|(_, at)| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)),
             processes,
             total_cpu,
             total_rss,
