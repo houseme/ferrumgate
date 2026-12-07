@@ -48,7 +48,7 @@
 //! | GET | `/api/notify/channels/{key}/delivery-summary` (managed API) | optional `limit` of 5, 10, or 20 (default 20) | counts and latest result, excluding test sends. Explicit limits are returned as `sampleLimit` |
 //! | GET | `/api/notify/pending` | — | `{"channels":[{key,count,waitSeconds,nextAttempt,messages}],"total":N}` (read identities may view) |
 //! | GET | `/api/notify/pending?summary=true` | — | `{"channels":[{key,name,count,nextAttempt,retryDelaySeconds?}],"total":N,"unconfiguredCount":M}` with the configured total and a count for unconfigured channels |
-//! | DELETE | `/api/notify/pending` | — | `{"ok":true,"cleared":N}` |
+//! | DELETE | `/api/notify/pending` | — | `{"ok":true,"cleared":N}` after checkpoint, `409` during backfill, or `503` on checkpoint failure |
 //! | GET | `/api/notify/pending/channels/{key}` (managed API) | — | metadata-only count and opaque revision for the channel |
 //! | POST | `/api/notify/pending/channels/{key}/discard` (managed API) | `{"revision":string}` | conditionally discard the observed backlog and checkpoint the change |
 //! | GET | `/api/notify/settings` | — | normalized `Settings` (custom proxy masked) |
@@ -569,10 +569,13 @@ pub(crate) fn mount_admin(
             "List pending notification deliveries",
             move |uri: Uri| pending_view(pending, uri),
         )
-        .route(
+        .modeled_route(
             Method::DELETE,
             "/api/notify/pending",
             "Clear pending notification deliveries",
+            RouteModels::default()
+                .error_response(StatusCode::CONFLICT, "A notification backfill attempt is in flight")
+                .error_response(StatusCode::SERVICE_UNAVAILABLE, "Notification queue checkpoint could not be saved"),
             move || pending_clear_view(clear),
         )
         .route(
@@ -2009,10 +2012,33 @@ async fn pending_view(state: Arc<RoutesState>, uri: Uri) -> Response {
         .into_response()
 }
 
-/// Drops every backlog entry.
-async fn pending_clear_view(state: Arc<RoutesState>) -> Response {
-    let cleared = state.dispatcher.clear_pending();
-    Json(json!({ "ok": true, "cleared": cleared })).into_response()
+/// Checkpoints the bulk discard before acknowledging it.
+async fn pending_clear_view(state: Arc<RoutesState>) -> Result<impl IntoResponse, ApiError> {
+    let cleared = tokio::task::spawn_blocking(move || {
+        let dispatcher = &state.dispatcher;
+        let _attempt = dispatcher.backfill_attempt.try_lock().map_err(|_| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "a notification backfill attempt is in flight",
+            )
+        })?;
+        dispatcher.clear_pending().map_err(|error| {
+            tracing::warn!(%error, "persisting notification bulk discard failed");
+            let message = match error {
+                SaveError::DirectorySync(_) => "notification backlog discard could not be synced",
+                _ => "notification backlog discard could not be saved",
+            };
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, message)
+        })
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "notification backlog discard failed",
+        )
+    })??;
+    Ok(Json(json!({ "ok": true, "cleared": cleared })))
 }
 
 #[derive(Deserialize)]
@@ -2324,6 +2350,94 @@ mod tests {
     use tokio::sync::RwLock;
 
     use super::*;
+
+    #[tokio::test]
+    async fn managed_pending_clear_waits_for_a_durable_discard() -> anyhow::Result<()> {
+        use std::time::{Duration, SystemTime};
+
+        const PATH: &str = "/api/notify/pending";
+        let directory = tempfile::tempdir()?;
+        let store = fg_config::ConfigStore::open(directory.path())?;
+        store.save("notify", &FileConfig::default())?;
+        let path = directory.path().join("notify/pending.json");
+        let now = SystemTime::now();
+        let deadline = now + Duration::from_secs(120);
+        let mut queue = crate::PendingQueue::default();
+        for key in ["ops", "audit"] {
+            queue.push(
+                key,
+                crate::PendingMessage {
+                    enqueued_at: now,
+                    event: "upstream.down".into(),
+                    title: "fixture title".into(),
+                    body: "fixture body".into(),
+                },
+            );
+            queue.on_failure(key, now);
+        }
+        queue.hold_for_provider("ops", deadline);
+        queue.save(&path)?;
+        let module = crate::Module::configured(store, Default::default(), Default::default())?
+            .expect("notification fixture configured");
+        let router = module
+            .mount_admin(ApiRouter::new(|headers| {
+                let scope = match headers.get("x-notify-test-id")?.to_str().ok()? {
+                    "reader" => "notify:read",
+                    "writer" => "notify:write",
+                    _ => return None,
+                };
+                Some(fg_admin::Principal::Token {
+                    scopes: vec![scope.into()],
+                })
+            }))
+            .finish()
+            .router;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let clear = |identity| send_request(addr, "DELETE", PATH, identity, None);
+        assert_eq!(clear("reader").await.0, StatusCode::FORBIDDEN);
+        {
+            let _attempt = module.dispatcher.backfill_attempt.lock().await;
+            assert_eq!(clear("writer").await.0, StatusCode::CONFLICT);
+            assert_eq!(module.dispatcher.pending_total(), 2);
+        }
+
+        let saved = path.with_extension("fixture");
+        std::fs::rename(&path, &saved)?;
+        std::fs::create_dir(&path)?;
+        assert_eq!(clear("writer").await.0, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, pending) = send_request(addr, "GET", PATH, "reader", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(pending["total"], 2);
+        assert!(module.dispatcher.history().is_empty());
+        std::fs::remove_dir(&path)?;
+        std::fs::rename(&saved, &path)?;
+        assert_eq!(crate::PendingQueue::load(&path)?, queue);
+
+        assert_eq!(
+            clear("writer").await,
+            (StatusCode::OK, json!({"ok": true, "cleared": 2})),
+        );
+        assert_eq!(module.dispatcher.pending_total(), 0);
+        assert_eq!(module.dispatcher.history().len(), 2);
+        let persisted = crate::PendingQueue::load(&path)?;
+        assert_eq!(persisted.channels.len(), 1);
+        assert_eq!(
+            persisted.channels["ops"],
+            ChannelBacklog {
+                provider_not_before: Some(deadline),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            clear("writer").await,
+            (StatusCode::OK, json!({"ok": true, "cleared": 0})),
+        );
+        assert_eq!(module.dispatcher.history().len(), 2);
+        server.abort();
+        Ok(())
+    }
 
     #[tokio::test]
     async fn managed_pending_discard_rechecks_and_checkpoints_one_channel() -> anyhow::Result<()> {

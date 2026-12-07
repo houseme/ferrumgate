@@ -778,25 +778,45 @@ impl Dispatcher {
         self.lock().pending.has_backlog(key)
     }
 
-    /// Drops every backlog entry ("放弃全部"), with failure records.
-    pub fn clear_pending(&self) -> usize {
+    /// Checkpoints an empty backlog and retains provider deadlines.
+    fn clear_pending(&self) -> Result<usize, deliver::SaveError> {
         let mut state = self.lock();
-        let cleared = state.pending.clear();
-        let count = cleared.len();
-        for (key, message) in cleared {
-            self.record(
-                &mut state,
-                &key,
-                &message.event,
-                Outcome::Dropped(0),
-                0,
-                Some("手动放弃全部待补推".to_owned()),
-            );
+        let count = state.pending.total();
+        if count == 0 && !state.pending_dirty {
+            return Ok(0);
         }
-        if count > 0 {
-            self.persist_pending(&mut state);
+
+        let mut candidate = PendingQueue::default();
+        for (key, backlog) in &state.pending.channels {
+            if let Some(deadline) = backlog.provider_not_before {
+                candidate.hold_for_provider(key, deadline);
+            }
         }
-        count
+        let saved = match candidate.save(&self.pending_path) {
+            Ok(()) => Ok(()),
+            // The rename has already published the candidate. Keep memory
+            // consistent and require another checkpoint before backfill.
+            Err(error @ deliver::SaveError::DirectorySync(_)) => Err(error),
+            Err(error) => return Err(error),
+        };
+        let previous = std::mem::replace(&mut state.pending, candidate);
+        state.pending_dirty = saved.is_err();
+        if state.pending_dirty {
+            self.kick.notify_one();
+        }
+        for (key, backlog) in previous.channels {
+            for message in backlog.messages {
+                self.record(
+                    &mut state,
+                    &key,
+                    &message.event,
+                    Outcome::Dropped(0),
+                    0,
+                    Some("手动放弃全部待补推".to_owned()),
+                );
+            }
+        }
+        saved.map(|()| count)
     }
 
     /// Drops one channel's backlog (its channel was deleted or disabled);

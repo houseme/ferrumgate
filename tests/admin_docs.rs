@@ -1363,6 +1363,10 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
         let recheck = &spec["paths"]["/api/backup/local/{name}/preflight/recheck"]["post"];
         let candidate_path = "/api/system/restore/candidate";
         if modules.contains(&"notify") {
+            let discard_all = &spec["paths"]["/api/notify/pending"]["delete"];
+            for status in ["200", "409", "503"] {
+                assert!(discard_all["responses"][status].is_object(), "{status}");
+            }
             let operation = &spec["paths"]["/api/notify/pending/channels/{key}/discard"]["post"];
             assert_eq!(operation["x-upload-max-bytes"], 1024);
             for status in ["409", "412", "503"] {
