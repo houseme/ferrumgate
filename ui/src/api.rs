@@ -805,6 +805,7 @@ pub(crate) async fn upload_storage_file<T: DeserializeOwned>(
     key: &str,
     file: web_sys::File,
     signal: web_sys::AbortSignal,
+    sha256: String,
 ) -> Result<T, Error> {
     if key.is_empty()
         || key.len() > 64
@@ -823,7 +824,7 @@ pub(crate) async fn upload_storage_file<T: DeserializeOwned>(
             file,
             signal,
             "application/octet-stream",
-            None,
+            Some(RequestHeader::StorageUploadSha256(sha256)),
         )),
         None,
     )
@@ -926,6 +927,7 @@ enum RequestHeader {
     ArtifactProof(String),
     BackupPassword(BackupPassword),
     ProtocolListenerPreview(String),
+    StorageUploadSha256(String),
     WebListenerPreview(String),
 }
 
@@ -1022,6 +1024,7 @@ async fn fetch(
             RequestHeader::ArtifactProof(value) => (ARTIFACT_PROOF, value),
             RequestHeader::BackupPassword(BackupPassword(value)) => (BACKUP_PASSWORD, value),
             RequestHeader::ProtocolListenerPreview(value) => (PROTOCOL_LISTENER_PREVIEW, value),
+            RequestHeader::StorageUploadSha256(value) => ("X-FerrumGate-Content-SHA256", value),
             RequestHeader::WebListenerPreview(value) => (WEB_LISTENER_PREVIEW, value),
         };
         headers.set(name, &value).map_err(|_| Error::BadResponse)?;

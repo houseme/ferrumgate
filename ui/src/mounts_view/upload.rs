@@ -1,7 +1,8 @@
 use leptos::{html, prelude::*};
 use serde::Deserialize;
-use wasm_bindgen_futures::spawn_local;
-use web_sys::{AbortController, File};
+use sha2::{Digest, Sha256};
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+use web_sys::{AbortController, AbortSignal, File, js_sys::Uint8Array};
 
 use super::{
     DirectoryCreation, MAX_BASENAME_BYTES, RootOperation, RootPanel, RootRead, api, api::Error,
@@ -9,9 +10,11 @@ use super::{
 };
 
 const MAX_EXACT_BROWSER_BYTES: f64 = 9_007_199_254_740_991.0;
+const HASH_CHUNK_BYTES: usize = 256 * 1024;
 
 pub(super) enum State {
     Idle,
+    Hashing,
     Pending,
     Complete,
     Failed(&'static str),
@@ -20,7 +23,7 @@ pub(super) enum State {
 
 impl State {
     pub(super) fn pending(&self) -> bool {
-        matches!(self, Self::Pending)
+        matches!(self, Self::Hashing | Self::Pending)
     }
 
     pub(super) fn needs_refresh(&self) -> bool {
@@ -29,6 +32,7 @@ impl State {
 
     pub(super) fn notice(&self) -> Option<&'static str> {
         match self {
+            Self::Hashing => Some("正在读取文件并计算 SHA-256…"),
             Self::Pending => Some("正在上传文件…"),
             Self::Complete => Some("文件已上传。"),
             Self::Failed(message) | Self::NeedsRefresh(message) => Some(message),
@@ -81,6 +85,7 @@ fn failure(error: Error) -> State {
         Error::Http(400) => State::Failed("文件名无效。"),
         Error::Http(409) => State::NeedsRefresh("同名条目已存在。请重新读取根目录清单。"),
         Error::Http(413) => State::Failed("文件超过服务器上传上限。"),
+        Error::Http(422) => State::Failed("文件校验失败。请重新选择文件。"),
         Error::Http(429 | 503) => State::Failed("服务繁忙。请重新选择文件并确认。"),
         Error::Http(401) => State::NeedsRefresh("会话已失效，请重新登录。"),
         Error::Http(403 | 404 | 501) => State::NeedsRefresh("当前无法上传。请重新读取根目录清单。"),
@@ -95,6 +100,26 @@ fn file_size(root: RootPanel, key: &str, file: &File) -> Result<u64, &'static st
             .ok_or("请重新读取支持上传的可写根目录清单。")?;
         validate_upload(read, key, &file.name(), file.size())
     })
+}
+
+async fn file_sha256(file: &File, size: u64, signal: &AbortSignal) -> Option<String> {
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0; (size.min(HASH_CHUNK_BYTES as u64)) as usize];
+    for start in (0..size).step_by(HASH_CHUNK_BYTES) {
+        if signal.aborted() {
+            return None;
+        }
+        let end = (start + HASH_CHUNK_BYTES as u64).min(size);
+        let chunk = file.slice_with_f64_and_f64(start as f64, end as f64).ok()?;
+        let bytes = Uint8Array::new(&JsFuture::from(chunk.array_buffer()).await.ok()?);
+        let len = (end - start) as usize;
+        if signal.aborted() || bytes.length() as usize != len {
+            return None;
+        }
+        bytes.copy_to(&mut buffer[..len]);
+        digest.update(&buffer[..len]);
+    }
+    (!signal.aborted()).then(|| format!("{:x}", digest.finalize()))
 }
 
 pub(super) fn view(
@@ -189,25 +214,40 @@ fn RootFileUpload(
         batch(|| {
             root.creation.set(DirectoryCreation::Editing(None));
             root.transfer.set(transfer::State::Editing(None));
-            root.upload.set(State::Pending);
+            root.upload.set(State::Hashing);
         });
         spawn_local(async move {
-            let result = api::upload_storage_file::<UploadResponse>(&key, file, signal.clone())
-                .await
-                .and_then(|result| result.confirm(&expected_name, expected_size));
-            let aborted = signal.aborted();
-            let _ = active.try_update_value(Option::take);
+            let sha256 = file_sha256(&file, expected_size, &signal).await;
+            let result = if let Some(sha256) = sha256
+                && !signal.aborted()
+                && active.try_with_value(Option::is_some) == Some(true)
+            {
+                let _ = root.upload.try_set(State::Pending);
+                Some(
+                    api::upload_storage_file::<UploadResponse>(&key, file, signal.clone(), sha256)
+                        .await
+                        .and_then(|result| result.confirm(&expected_name, expected_size)),
+                )
+            } else {
+                None
+            };
+            if active.try_update_value(Option::take).flatten().is_none() {
+                // The upload control was removed while a browser operation was pending.
+                return;
+            }
             let state = match result {
-                Ok(()) => {
+                Some(Ok(())) => {
                     if begin_root_read(root, &key, &mount_name, RootOperation::List) {
                         load_root(root, list_path, RootOperation::List, true).await;
                     }
                     State::Complete
                 }
-                Err(_) if aborted => {
+                Some(Err(_)) if signal.aborted() => {
                     State::NeedsRefresh("已取消上传请求。请重新读取根目录清单确认结果。")
                 }
-                Err(error) => failure(error),
+                Some(Err(error)) => failure(error),
+                None if signal.aborted() => State::Failed("已取消"),
+                None => State::Failed("无法读取文件。请重新选择文件。"),
             };
             batch(|| {
                 if state.needs_refresh() {
@@ -345,5 +385,13 @@ mod tests {
             assert!(failure(error).needs_refresh());
         }
         assert!(!failure(Error::Http(413)).needs_refresh());
+    }
+
+    #[test]
+    fn digest_preflight_locks_the_form_and_a_mismatch_allows_retry() {
+        assert!(State::Hashing.pending());
+        assert!(State::Pending.pending());
+        assert!(!State::Hashing.needs_refresh());
+        assert!(matches!(failure(Error::Http(422)), State::Failed(_)));
     }
 }
