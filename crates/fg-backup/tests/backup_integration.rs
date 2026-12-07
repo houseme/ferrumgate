@@ -17,8 +17,8 @@ use std::{
 
 use axum::Router;
 use fg_backup::{
-    BackupEntry, BackupManager, BackupTarget, Deps, KdfParams, MAGIC, Module, RestoreError,
-    RestoreOptions, Settings, crypto, limits, unpack_and_validate,
+    BackupEntry, BackupManager, BackupTarget, BackupTrigger, Deps, KdfParams, MAGIC, Module,
+    RestoreError, RestoreOptions, Settings, crypto, limits, unpack_and_validate,
 };
 use fg_config::ConfigStore;
 use fg_core::{
@@ -213,6 +213,58 @@ async fn admitted_manual_backup_owns_execution_without_a_waiter() {
         Err(fg_backup::ManagerError::Conflict(_))
     ));
     assert_eq!(manager.status().last_run, Some(result));
+}
+
+#[tokio::test]
+async fn recent_backup_runs_keep_distinct_outcomes_within_the_process_limit() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ConfigStore::open(directory.path()).unwrap();
+    seed_config_dir(&store);
+    let manager = BackupManager::load(
+        store.clone(),
+        Deps {
+            clock: Some(StepClock::new(fixed_time()).as_fn()),
+            ..Deps::default()
+        },
+    )
+    .unwrap();
+    assert!(manager.status().recent_runs.is_empty());
+
+    let first = manager.run_backup_now().await.unwrap();
+    // The frozen clock forces the same archive name. The original stays published.
+    assert!(manager.run_backup(BackupTrigger::Scheduled).await.is_err());
+    let status = manager.status();
+    assert_eq!(status.recent_runs.len(), 2);
+    assert_eq!(status.recent_runs[1], first);
+    let failed = &status.recent_runs[0];
+    assert_eq!(failed.run_id, status.last_run.unwrap().run_id);
+    assert_ne!(failed.run_id, first.run_id);
+    assert_eq!(failed.started_at, first.started_at);
+    assert_eq!(failed.trigger, BackupTrigger::Scheduled);
+    assert!(!failed.ok);
+    assert!(failed.entry.is_none());
+    assert_eq!(failed.error.as_deref(), Some("backup failed"));
+
+    for _ in 0..limits::MAX_RECENT_RUNS - 1 {
+        assert!(manager.run_backup_now().await.is_err());
+    }
+    let status = manager.status();
+    assert_eq!(status.recent_runs.len(), limits::MAX_RECENT_RUNS);
+    assert_eq!(status.recent_runs.last(), Some(failed));
+    assert_eq!(
+        status.recent_runs[0].run_id,
+        status.last_run.unwrap().run_id
+    );
+    assert!(
+        status
+            .recent_runs
+            .iter()
+            .all(|run| run.run_id != first.run_id)
+    );
+
+    let reloaded = BackupManager::load(store, Deps::default()).unwrap();
+    assert!(reloaded.status().recent_runs.is_empty());
+    assert_eq!(reloaded.list_backups().await.unwrap().len(), 1);
 }
 
 // ---------------------------------------------------------------------------

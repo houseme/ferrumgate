@@ -34,6 +34,7 @@ const CANDIDATE_RECHECK_PATH: &str = "/api/system/restore/candidate/recheck";
 const SETTINGS_PATH: &str = "/api/backup/settings";
 const RETENTION_PATH: &str = "/api/backup/retention-preview";
 const ASYNC_RUN_PATH: &str = "/api/backup/run-async";
+const BACKUP_STATUS_PATH: &str = "/api/backup/status";
 const PREFLIGHT_PASSWORD: &str = "fixture-encrypted-归档-password";
 const LEGACY_FIXTURE_PASSWORD: &str = "fixture-legacy-preflight";
 
@@ -105,7 +106,7 @@ async fn asynchronous_local_backup_reports_the_admitted_run_after_disconnect() -
     drop(tokens);
 
     let (mut child, address, _logs) = start_backup(directory.path(), &[]).await?;
-    let request = |method: Method, path: &str, token: Option<&str>| {
+    let request = |address: SocketAddr, method: Method, path: &str, token: Option<&str>| {
         let mut request = Request::builder()
             .method(method)
             .uri(path)
@@ -120,15 +121,24 @@ async fn asynchronous_local_backup_reports_the_admitted_run_after_disconnect() -
         (None, StatusCode::UNAUTHORIZED),
         (Some(reader.as_str()), StatusCode::FORBIDDEN),
     ] {
-        let (response, _) =
-            send_once(address, request(Method::POST, ASYNC_RUN_PATH, token)?).await?;
+        let (response, _) = send_once(
+            address,
+            request(address, Method::POST, ASYNC_RUN_PATH, token)?,
+        )
+        .await?;
         assert_eq!(response.status, code);
     }
+    let (response, _) = send_once(
+        address,
+        request(address, Method::GET, BACKUP_STATUS_PATH, None)?,
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
     assert!(!directory.path().join("backups").exists());
 
     let (response, bytes) = send_once(
         address,
-        request(Method::POST, ASYNC_RUN_PATH, Some(&writer))?,
+        request(address, Method::POST, ASYNC_RUN_PATH, Some(&writer))?,
     )
     .await?;
     assert_eq!(response.status, StatusCode::ACCEPTED);
@@ -141,16 +151,18 @@ async fn asynchronous_local_backup_reports_the_admitted_run_after_disconnect() -
         loop {
             let (response, bytes) = send_once(
                 address,
-                request(Method::GET, "/api/backup/status", Some(&reader))?,
+                request(address, Method::GET, BACKUP_STATUS_PATH, Some(&reader))?,
             )
             .await?;
             assert_eq!(response.status, StatusCode::OK);
+            assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
             let status: Value = serde_json::from_slice(&bytes)?;
             if status["running"] == true {
                 assert_eq!(status["activeRun"]["runId"], run_id);
                 assert_eq!(status["activeRun"]["startedAt"], receipt["startedAt"]);
             } else if status["lastRun"]["runId"] == run_id {
                 assert!(status["activeRun"].is_null());
+                assert_eq!(status["recentRuns"], json!([status["lastRun"]]));
                 break Ok::<_, anyhow::Error>(status["lastRun"].clone());
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -163,9 +175,50 @@ async fn asynchronous_local_backup_reports_the_admitted_run_after_disconnect() -
     let name = finished["entry"]["name"]
         .as_str()
         .context("published archive")?;
-    let archive = std::fs::read(directory.path().join("backups").join(name))?;
+    let backup_dir = directory.path().join("backups");
+    let archive = std::fs::read(backup_dir.join(name))?;
     unpack_and_validate(&archive)?;
-    stop_backup(&mut child).await
+
+    // Block a subsequent write without changing the original archive.
+    let held_dir = directory.path().join("held-backups");
+    std::fs::rename(&backup_dir, &held_dir)?;
+    std::fs::write(&backup_dir, b"blocking fixture")?;
+    let (response, _) = send_once(
+        address,
+        request(address, Method::POST, "/api/backup/run", Some(&writer))?,
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
+    let (response, bytes) = send_once(
+        address,
+        request(address, Method::GET, BACKUP_STATUS_PATH, Some(&reader))?,
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK);
+    let status: Value = serde_json::from_slice(&bytes)?;
+    let runs = status["recentRuns"].as_array().context("run history")?;
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0], status["lastRun"]);
+    assert_eq!(runs[0]["error"], "backup failed");
+    assert_ne!(runs[0]["runId"], run_id);
+    assert_eq!(runs[1], finished);
+
+    std::fs::remove_file(&backup_dir)?;
+    std::fs::rename(&held_dir, &backup_dir)?;
+    stop_backup(&mut child).await?;
+
+    let (mut restarted, address, _logs) = start_backup(directory.path(), &[]).await?;
+    let (response, bytes) = send_once(
+        address,
+        request(address, Method::GET, BACKUP_STATUS_PATH, Some(&reader))?,
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK);
+    let status: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(status["recentRuns"], json!([]));
+    assert!(status["lastRun"].is_null());
+    assert_eq!(std::fs::read(backup_dir.join(name))?, archive);
+    stop_backup(&mut restarted).await
 }
 
 #[tokio::test]

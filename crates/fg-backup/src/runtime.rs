@@ -1,7 +1,7 @@
 //! Backup runtime manager, storage dispatch, EventBus notifications, and scheduled background loop.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt, fs,
     io::Write,
     path::{Path, PathBuf},
@@ -186,6 +186,32 @@ struct RunningGuard {
 struct BackupRuns {
     active: Option<ActiveBackupRun>,
     last: Option<BackupRunResult>,
+    previous: VecDeque<BackupRunResult>,
+}
+
+impl BackupRuns {
+    fn record(&mut self, result: BackupRunResult) {
+        if let Some(previous) = self.last.replace(result) {
+            self.previous.push_front(redact_run_error(previous));
+            self.previous.truncate(limits::MAX_RECENT_RUNS - 1);
+        }
+    }
+
+    fn recent(&self) -> Vec<BackupRunResult> {
+        self.last
+            .iter()
+            .cloned()
+            .map(redact_run_error)
+            .chain(self.previous.iter().cloned())
+            .collect()
+    }
+}
+
+fn redact_run_error(mut result: BackupRunResult) -> BackupRunResult {
+    if result.error.is_some() {
+        result.error = Some("backup failed".into());
+    }
+    result
 }
 
 #[cfg(unix)]
@@ -429,7 +455,7 @@ impl BackupManager {
         Ok(masked)
     }
 
-    /// Returns the current backup status including next scheduled run and last run summary.
+    /// Returns the current backup status, next scheduled run and recent outcomes.
     pub fn status(&self) -> BackupStatus {
         let s = self.settings();
         let next_run = if s.enable && !self.cancel.is_cancelled() {
@@ -459,6 +485,7 @@ impl BackupManager {
             schedule: s.schedule.clone(),
             next_run_at: next_run.and_then(|at| at.format(&Rfc3339).ok()),
             last_run: runs.last.clone(),
+            recent_runs: runs.recent(),
         }
     }
 
@@ -603,7 +630,10 @@ impl BackupManager {
                     pruned,
                     error: None,
                 };
-                self.runs.lock().expect("backup runs lock poisoned").last = Some(result.clone());
+                self.runs
+                    .lock()
+                    .expect("backup runs lock poisoned")
+                    .record(result.clone());
                 self.emit_done_event(&entry, pruned, *trigger);
                 Ok(result)
             }
@@ -620,7 +650,10 @@ impl BackupManager {
                     pruned: 0,
                     error: Some(err_msg.clone()),
                 };
-                self.runs.lock().expect("backup runs lock poisoned").last = Some(result);
+                self.runs
+                    .lock()
+                    .expect("backup runs lock poisoned")
+                    .record(result);
                 self.emit_failed_event(guard.settings.target, *trigger, &err_msg);
                 Err(err)
             }

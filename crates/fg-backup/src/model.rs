@@ -32,6 +32,8 @@ pub mod limits {
     pub const MAX_KEEP_COUNT: u32 = 365;
     /// Maximum entries inspected in the local backup directory per listing or pruning pass.
     pub const MAX_LOCAL_DIRECTORY_ENTRIES: usize = 4096;
+    /// Maximum completed executions shown in the current process's backup status.
+    pub const MAX_RECENT_RUNS: usize = 32;
     /// Maximum allowed retention age in days (`0` disables age-based pruning).
     pub const MAX_KEEP_DAYS: u32 = 3650;
     /// Maximum encryption password length in bytes.
@@ -342,4 +344,8 @@ pub struct BackupStatus {
     /// The armed scheduler deadline in UTC. Standalone managers can forecast it before starting.
     pub next_run_at: Option<String>,
     pub last_run: Option<BackupRunResult>,
+    /// Recent manual and scheduled outcomes in completion order, newest first.
+    /// History starts empty on process startup and exposes only generic failure text.
+    #[serde(default)]
+    pub recent_runs: Vec<BackupRunResult>,
 }
