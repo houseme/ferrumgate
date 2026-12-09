@@ -332,7 +332,7 @@ jobs:
           cache: false
       # Pin the audit tools and cache their separate advisory databases.
       - name: Install cargo-deny 0.22.2 and cargo-audit 0.23.0 (pinned)
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-deny@0.22.2,cargo-audit@0.23.0
       - name: Cache advisory databases
