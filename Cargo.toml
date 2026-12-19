@@ -101,7 +101,7 @@ aes-gcm = "0.11"
 anyhow = "1"
 arc-swap = "1"
 # AWS-LC supplies rustls crypto and the workspace's digest, HMAC, and RNG calls.
-aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
 base64 = "0.23"
 bcrypt = "0.19"
@@ -118,14 +118,14 @@ hex = "0.4"
 hickory-proto = "0.26"
 hmac = "0.13"
 hickory-resolver = { version = "0.26.4", default-features = false, features = ["tokio"] }
-if-addrs = "0.15"
+if-addrs = "0.16"
 http-body = "1"
 http-body-util = "0.1"
-httpdate = "1.0.3"
+httpdate = "1.0.4"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "aws-lc-rs", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
-instant-acme = { version = "0.8", default-features = false, features = ["hyper-rustls", "rcgen", "aws-lc-rs"] }
+instant-acme = { version = "0.8", default-features = false, features = ["hyper-rustls", "aws-lc-rs"] }
 ipnet = "2"
 jiff-tzdb = "1"
 libc = "0.2"
@@ -142,8 +142,13 @@ regex = "1"
 rsa = "0.10"
 scrypt = "0.12"
 # WP-61 web terminal: async SSH client/server (keys module merged since 0.50).
-# AWS-LC backend to match the workspace's rustls choice.
-russh = { version = "0.65", default-features = false, features = ["aws-lc-rs", "rsa", "flate2"] }
+# russh 0.66 gates the previous negotiation defaults and encrypted keys separately.
+russh = { version = "0.66", default-features = false, features = [
+    "aws-lc-rs", "flate2",
+    "cipher-aes-ctr", "cipher-aes-gcm",
+    "kex-dh", "kex-mlkem",
+    "key-ecdsa", "key-rsa", "key-encryption",
+] }
 # WP-61 web terminal: SFTP client for ssh_push and remote file management.
 russh-sftp = "4"
 rpassword = "7"
@@ -173,7 +178,7 @@ webauthn-authenticator-rs = { version = "0.6", default-features = false, feature
 webauthn-rs = { version = "0.6", default-features = false }
 webpki-roots = "1"
 x509-parser = "0.18"
-zip = { version = "9.9", default-features = false, features = ["deflate"] }
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
 
 [package]
 name = "ferrumgate"

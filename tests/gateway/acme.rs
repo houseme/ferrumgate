@@ -1182,6 +1182,7 @@ challenge_listen = "{challenge}"
     let mut gateway = Gateway::spawn(&with_binding).await?;
     gateway.wait_log("ACME certificate installed").await?;
     let initial = presented_certificate(gateway.addr, root.clone()).await?;
+    assert_eq!(certificate_curve(&initial)?, "1.2.840.10045.3.1.7");
     let account = std::fs::read(state.join("account.json"))?;
     if eab {
         assert!(!String::from_utf8_lossy(&account).contains(EAB_KEY));
@@ -1221,6 +1222,7 @@ challenge_listen = "{challenge}"
     renewed.wait_log("ACME certificate installed").await?;
     let updated = presented_certificate(renewed.addr, root.clone()).await?;
     assert_ne!(updated, initial);
+    assert_eq!(certificate_curve(&updated)?, "1.2.840.10045.3.1.7");
     assert_eq!(std::fs::read(state.join("account.json"))?, account);
     if switch_profile {
         use x509_parser::prelude::{FromDer, X509Certificate};
@@ -1570,7 +1572,8 @@ fn install_near_expiry_fixture_for(path: &Path, domain: &str) -> Result<()> {
     let mut params = rcgen::CertificateParams::new(vec![domain.to_owned()])?;
     params.not_before = now - time::Duration::days(2);
     params.not_after = now + time::Duration::hours(1);
-    let key = rcgen::KeyPair::generate()?;
+    // Exercise expiry without also triggering renewal for a curve change.
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
     let cert = params.self_signed(&key)?;
     std::fs::write(path, format!("{}\n{}", cert.pem(), key.serialize_pem()))?;
     Ok(())
@@ -2200,7 +2203,7 @@ async fn prepare_order_finalization(
     let key = if saved["leaf_key"] == "P384" {
         rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)?
     } else {
-        rcgen::KeyPair::generate()?
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?
     };
     let domains: Vec<String> = serde_json::from_value(saved["domains"].clone())?;
     let mut params = rcgen::CertificateParams::new(domains)?;

@@ -6409,3 +6409,21 @@ macOS arm64、Rust stable 1.100.1 上，管理台 479 项宿主测试、Wasm 构
 macOS arm64、Rust stable 1.100.1 上，锁定离线全仓通过 3,499 项，0 失败，40 项按条件忽略。监听追加候选改为具名字段后，4 项实际 `fgate` 路由回环复验通过。全特性严格 Clippy、严格 Rustdoc、管理 API 契约、格式和差异检查通过。481 项管理台宿主测试、Wasm 构建和严格 Clippy、22 项 Pebble 签发回环及离线依赖审核通过。
 
 本机 macOS arm64 使用 Rust stable 1.100.1。管理台 481 项宿主测试、Wasm 构建及严格 Clippy 通过。真实 Chrome 和本机 `fgate` 回环确认逐目标状态为「核对通过／等待重试」，在管理员请求部署复核及回读后，两项目标均通过，落盘证书链字节一致。
+
+### 2026-12-19 根工作区依赖升级
+
+在 macOS arm64、Rust stable 1.100.1 上依次执行 `cargo update --verbose && cargo upgrade --verbose && cargo upgrade --verbose --incompatible`。五项直接依赖调整了版本要求，锁定为 `aws-lc-rs 1.20.0`、`httpdate 1.0.4`、`if-addrs 0.16.0`、`russh 0.66.2` 和 `zip 9.10.0`。独立的 `ui` 工作区保持不变。
+
+`if-addrs` 的网卡测试使用合成 MAC 地址，精确核对管理接口仍只输出原有字段。`russh` 将多项能力拆为可选特性，根清单显式保留原有的 AES-CTR、AES-GCM、DH、ML-KEM、ECDSA、RSA 及加密私钥支持。新增 SSH 回环用例以固定的 ECDSA 主机指纹校验服务器，使用口令保护的 Ed25519 私钥登录。
+
+`rcgen 0.14.12` 的 `KeyPair::generate()` 和 `instant-acme 0.8.6` 的 `Order::finalize()` 均默认生成 P-384 密钥。升级后，Pebble 复现了 TOML 模式初次签发曲线改变，HTTP-01 和 DNS-01 恢复测试也因模拟的密钥与订单记录不符而重建订单。网关现按配置生成并提交 CSR，保留默认 P-256 和目录配置指定的 P-384。恢复测试按订单记录生成密钥，续期测试固定临期证书曲线，分别核对首发和续期后的证书。
+
+首次默认编译配置全量测试通过 3,488 项，12 项失败，40 项忽略。失败包括超时、端口占用和一次服务查询系统错误。新增 SSH 测试改用项目默认认证期限，默认编译配置下 20 项 SSH 集成及 35 项服务单测复验通过。备份预检和管理登录仍出现超时。以下复跑仅在命令行优化四个依赖，保留原有测试期限和口令处理参数。
+
+```bash
+RUST_TEST_THREADS=2 cargo test --workspace --locked --offline --no-fail-fast --jobs 6 \
+  --config profile.test.package.bcrypt.opt-level=3 --config profile.test.package.blowfish.opt-level=3 \
+  --config profile.test.package.scrypt.opt-level=3 --config profile.test.package.salsa20.opt-level=3
+```
+
+复跑退出码为 0，3,500 项通过，0 失败，40 项默认忽略。其中 22 项 Pebble 回环另行串行执行，全部通过。已核对锁定的一层依赖树。格式、差异、工作区全目标严格 Clippy、无默认特性、全特性、仅启用 `mod-webterminal` 或 `mod-nettools` 的构建检查均通过。离线 `cargo deny` 和 `cargo audit` 通过，后者报告经 `openidconnect` 引入的 `chrono 0.4.46` 停止维护，沿用现有审计策略。

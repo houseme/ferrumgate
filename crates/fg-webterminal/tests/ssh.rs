@@ -1386,6 +1386,43 @@ async fn ssh_password_and_key_auth() {
     assert!(connected.host_key_outcome.updated_key().is_some());
 }
 
+#[tokio::test]
+async fn ssh_accepts_an_encrypted_client_key_with_a_pinned_ecdsa_host() {
+    let mut rng = russh::keys::key::safe_rng();
+    let host = PrivateKey::random(
+        &mut rng,
+        Algorithm::Ecdsa {
+            curve: russh::keys::EcdsaCurve::NistP256,
+        },
+    )
+    .unwrap();
+    let pin = HostKeyObservation::from_public_key(host.public_key()).as_record();
+    let client = ed25519_key_from_seed(78);
+    let srv = start_ssh_server(
+        vec![host],
+        "alice",
+        "unused",
+        Some(client.public_key().clone()),
+    )
+    .await;
+    let mut conn = make_ssh_conn(srv.port, "");
+    // Allow the normal authentication budget for decrypting the OpenSSH key.
+    conn.connect_timeout = fg_webterminal::model::limits::CONNECT_TIMEOUT_DEFAULT;
+    conn.host_key = Some(pin);
+    conn.auth.kind = AuthKind::Key;
+    conn.auth.passphrase = "fixture-passphrase".into();
+    conn.auth.pasted = client
+        .encrypt(&mut rng, &conn.auth.passphrase)
+        .unwrap()
+        .to_openssh(LineEnding::LF)
+        .unwrap()
+        .to_string();
+
+    let target = SshTarget::resolve(&conn, &[]).unwrap();
+    let connected = ssh::connect_ssh(&target, true).await.unwrap();
+    assert_eq!(connected.host_key_outcome, HostKeyOutcome::Matched);
+}
+
 #[test]
 fn ssh_connect_timeout_default_15s() {
     let conn = Connection::default();

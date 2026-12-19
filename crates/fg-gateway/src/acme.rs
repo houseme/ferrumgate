@@ -1605,17 +1605,11 @@ impl AcmeConfig {
                     "ACME configuration changed before finalization"
                 );
             }
-            let key = match self.leaf_key {
-                LeafKey::P256 => order.finalize().await?,
-                LeafKey::P384 => {
-                    let material = StoredFinalization::prepare(&self.domains, self.leaf_key)?;
-                    order
-                        .finalize_csr(&material.csr_der(self.leaf_key)?)
-                        .await?;
-                    material.private_key
-                }
-            };
-            (key, order.poll_certificate(&policy).await?)
+            let material = StoredFinalization::prepare(&self.domains, self.leaf_key)?;
+            order
+                .finalize_csr(&material.csr_der(self.leaf_key)?)
+                .await?;
+            (material.private_key, order.poll_certificate(&policy).await?)
         };
         let bundle = match self.profile.as_deref() {
             Some(profile) => format!("{PROFILE_MARKER}{profile}\n{}\n{key}", chain.trim_end()),

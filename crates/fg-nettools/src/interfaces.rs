@@ -111,6 +111,7 @@ mod tests {
             index: Some(1),
             oper_status: IfOperStatus::Up,
             is_p2p: false,
+            mac_addr: Some(if_addrs::MacAddr([0x02, 0, 0, 0, 0, 1])),
             #[cfg(windows)]
             adapter_name: "fixture-private-adapter".to_owned(),
         }
