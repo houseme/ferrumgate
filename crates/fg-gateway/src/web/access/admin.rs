@@ -220,7 +220,8 @@ async fn links_create(state: std::sync::Arc<AccessAdminState>, body: Bytes) -> h
         link.token = token() + &token();
     }
     let mut settings = read_settings(&state.config_dir);
-    if settings.share_links.iter().any(|link| link.key == link.key) {
+    let key = link.key.clone();
+    if settings.share_links.iter().any(|link| link.key == key) {
         return error(StatusCode::CONFLICT, "分享链接 key 已存在");
     }
     settings.share_links.push(link);
