@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 arc-swap.workspace = true
 ipnet = { workspace = true, features = ["serde"] }
+maxminddb.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true

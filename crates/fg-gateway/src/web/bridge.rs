@@ -356,10 +356,22 @@ fn compile_wp23_options(
         oauth_users: site.oauth_users.clone(),
         forward_auth: compile_forward_auth(site, label, errors),
         trust_auth_users: site.trust_auth_users,
-        // WP-26 access: the fields live on the site model (WP-22 shape
-        // carries accessAllow/accessDeny); list keys and rules wire in
+        // WP-26 access: the country filter compiles from the site's
+        // countryMode/countries; the IP-list keys and path rules wire in
         // when the site model gains the ipLists/rules sections.
-        access: None,
+        access: Some(crate::web::access::AccessDecision {
+            source_rule: None,
+            deny_mode: crate::web::access::DenyMode::Forbid403,
+            deny_entries: Vec::new(),
+            whitelist: false,
+            list_entries: Vec::new(),
+            country_mode: match site.country_mode.as_str() {
+                "allow" => Some(crate::web::access::CountryMode::Allow),
+                "deny" => Some(crate::web::access::CountryMode::Deny),
+                _ => None,
+            },
+            countries: site.countries.clone(),
+        }),
         path_rules: Vec::new(),
     }
 }

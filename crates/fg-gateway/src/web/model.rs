@@ -365,6 +365,12 @@ pub struct Site {
     /// (`provider:*` admits any account of that provider); aliases such as
     /// the GitHub numeric id or the OIDC sub match too.
     pub oauth_users: Vec<String>,
+    /// WP-26 country filtering: "" = off, "allow" = the listed countries
+    /// may access, "deny" = they may not. ISO codes; private addresses
+    /// always pass; deny admits addresses the database cannot resolve.
+    pub country_mode: String,
+    /// The ISO country codes the mode applies to.
+    pub countries: Vec<String>,
     /// Optional plain-text heading and description for this site's login form.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login_branding: Option<LoginBranding>,
@@ -487,6 +493,8 @@ impl Default for Site {
             shared_users: false,
             login_style: String::new(),
             oauth_users: Vec::new(),
+            country_mode: String::new(),
+            countries: Vec::new(),
             login_branding: None,
             forward_auth: None,
             trust_auth_users: false,

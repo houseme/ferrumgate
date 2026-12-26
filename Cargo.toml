@@ -129,6 +129,7 @@ instant-acme = { version = "0.8", default-features = false, features = ["hyper-r
 ipnet = "2"
 jiff-tzdb = "1"
 libc = "0.2"
+maxminddb = "0.26"
 md-5 = "0.11"
 mime = "0.3"
 mime_guess = "2"

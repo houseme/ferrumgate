@@ -8,6 +8,7 @@ pub mod banlist;
 pub mod bind;
 pub mod client_addr;
 pub mod fwopen;
+pub mod geoip;
 pub mod ip_list;
 pub mod ip_list_feed;
 pub mod openports;

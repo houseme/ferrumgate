@@ -269,6 +269,9 @@ pub(crate) struct Proxy {
     /// The process-wide table is attached only for opted-in directory Web service.
     ban_table: Option<Arc<fg_net::banlist::BanTable>>,
     list_registry: Arc<fg_net::ip_list::Registry>,
+    /// WP-26: the opened GeoIP database the country filter queries;
+    /// None (no database) disables the filter entirely.
+    geoip: Option<Arc<fg_net::geoip::GeoIp>>,
     oidc: Option<Arc<OidcProvider>>,
     oidc_tls_port: bool,
     #[cfg(feature = "waf")]
@@ -314,6 +317,7 @@ impl Proxy {
             authenticator: Arc::new(Authenticator::new(&[], Vec::new())),
             ban_table: None,
             list_registry: Arc::new(fg_net::ip_list::Registry::new()),
+            geoip: None,
             oidc: None,
             oidc_tls_port: false,
             #[cfg(feature = "waf")]
@@ -355,6 +359,13 @@ impl Proxy {
         ban_table: Option<Arc<fg_net::banlist::BanTable>>,
     ) -> Self {
         self.ban_table = ban_table;
+        self
+    }
+
+    /// Attaches the opened GeoIP database (WP-26 country filtering).
+    #[allow(dead_code)]
+    pub(crate) fn with_geoip(mut self, geoip: Arc<fg_net::geoip::GeoIp>) -> Self {
+        self.geoip = Some(geoip);
         self
     }
 
@@ -721,7 +732,9 @@ impl Proxy {
                     // Knock admission wires with the knock gate (WP-54);
                     // absent gates admit everyone.
                     true,
-                    &|_ip| None,
+                    &|ip: std::net::IpAddr| {
+                        self.geoip.as_ref().and_then(|geo| geo.country(ip))
+                    },
                     &contains,
                 ) {
                     tracing::debug!(?reason, %host, "access decision denied");
