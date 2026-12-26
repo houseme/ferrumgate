@@ -38,6 +38,11 @@ pub struct Settings {
     pub auth_secret: String,
     /// WP-24: shared authentication users (`authUsers`).
     pub auth_users: Vec<AuthUserSite>,
+    /// WP-26: subscription IP lists — downloaded, cached, and queried by
+    /// the access rules through the registry.
+    pub ip_lists: Vec<IpListSite>,
+    /// WP-26: temporary share links (`?_gs=token`).
+    pub share_links: Vec<ShareLinkSite>,
     /// WP-24: single-sign-on parent domains.
     pub sso_domains: Vec<String>,
     /// WP-24: automatic ban seconds after repeated auth failures
@@ -53,6 +58,34 @@ pub struct Settings {
     pub oidc: Option<super::oidc::model::OidcSettings>,
 }
 
+/// One subscription IP list (WP-26): downloaded, cached next to the
+/// config, refreshed every `refreshHours` (0 = the 24h default).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct IpListSite {
+    pub key: String,
+    pub name: String,
+    pub enable: bool,
+    pub url: String,
+    pub refresh_hours: u32,
+    pub remark: String,
+}
+
+/// One temporary share link (WP-26): `?_gs=token` exchanges for a
+/// session capped at 24h and the link's own expiry.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShareLinkSite {
+    pub key: String,
+    pub name: String,
+    pub token: String,
+    pub expires_at: Option<std::time::SystemTime>,
+    /// 0 = unlimited.
+    pub max_uses: u32,
+    /// Non-empty restricts the session to this prefix.
+    pub path_prefix: String,
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -61,6 +94,8 @@ impl Default for Settings {
             response_header_timeout_ms: 30_000,
             auth_secret: String::new(),
             auth_users: Vec::new(),
+            ip_lists: Vec::new(),
+            share_links: Vec::new(),
             sso_domains: Vec::new(),
             auto_ban_seconds: 0,
             self_service_password: false,
@@ -901,6 +936,8 @@ mod tests {
                 response_header_timeout_ms: 45_000,
                 auth_secret: String::new(),
                 auth_users: Vec::new(),
+                ip_lists: Vec::new(),
+                share_links: Vec::new(),
                 sso_domains: Vec::new(),
                 auto_ban_seconds: 0,
                 self_service_password: false,

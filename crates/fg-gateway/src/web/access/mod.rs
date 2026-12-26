@@ -7,6 +7,7 @@
 
 pub mod path_rules;
 pub mod share_link;
+pub mod admin;
 pub mod knock;
 
 use std::net::IpAddr;
