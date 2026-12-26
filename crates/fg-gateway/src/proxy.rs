@@ -894,7 +894,7 @@ impl Proxy {
                     let login_post = request.method() == Method::POST
                         && matches!(
                             target.path().strip_prefix(auth::AUTH_PATH),
-                            Some("" | "/" | "/password")
+                            Some("" | "/" | "/password" | "/passkey/login/begin" | "/passkey/login/finish" | "/passkey/register/begin" | "/passkey/register/finish" | "/passkey/remove")
                         );
                     let (parts, incoming) = request.into_parts();
                     if login_post {

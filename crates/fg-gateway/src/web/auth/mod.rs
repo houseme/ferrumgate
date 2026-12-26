@@ -11,6 +11,7 @@ pub mod basic;
 pub mod forward_auth;
 pub mod login_page;
 pub mod oauth;
+pub mod passkey;
 pub mod password;
 pub mod reserve;
 pub mod scope;
@@ -69,6 +70,9 @@ pub struct Authenticator {
     cooldown: password::Cooldown,
     /// WP-24: the self-service switch (`selfServicePassword`).
     self_service: bool,
+    /// WP-25: the shared-user passkey manager (None = passkey login
+    /// disabled for this generation).
+    passkeys: Option<std::sync::Arc<passkey::SharedPasskeys>>,
 }
 
 impl Authenticator {
@@ -90,6 +94,7 @@ impl Authenticator {
             password_overrides: std::sync::Mutex::new(std::collections::HashMap::new()),
             cooldown: password::Cooldown::default(),
             self_service: false,
+            passkeys: None,
         }
     }
 
@@ -107,6 +112,20 @@ impl Authenticator {
     pub fn with_self_service(mut self, enabled: bool) -> Self {
         self.self_service = enabled;
         self
+    }
+
+    /// Attaches the shared-user passkey manager (WP-25 `passkeyLogin`).
+    pub fn with_passkeys(
+        mut self,
+        passkeys: std::sync::Arc<passkey::SharedPasskeys>,
+    ) -> Self {
+        self.passkeys = Some(passkeys);
+        self
+    }
+
+    /// The passkey manager, when configured.
+    pub fn passkeys(&self) -> Option<&std::sync::Arc<passkey::SharedPasskeys>> {
+        self.passkeys.as_ref()
     }
 
     /// The event bus this authenticator publishes on.
@@ -285,6 +304,17 @@ impl Authenticator {
             // password (the page posts username + current + twice new +
             // code); the dispatcher runs this inside the bcrypt pool.
             ("POST", "/password") => self.handle_password_change(site, cx),
+            // WP-25 passkey endpoints — JSON request/response, the
+            // dispatcher wraps them in the bcrypt pool like the login.
+            ("POST", "/passkey/login/begin") => self.passkey_login_begin(cx),
+            ("POST", "/passkey/login/finish") => self.passkey_login_finish(site, cx),
+            ("POST", "/passkey/register/begin") => {
+                self.passkey_register_begin(cx)
+            }
+            ("POST", "/passkey/register/finish") => {
+                self.passkey_register_finish(cx)
+            }
+            ("POST", "/passkey/remove") => self.passkey_remove(cx),
             // WP-25: the third-party flow — start issues the signed
             // state + PKCE and redirects to the provider, callback
             // exchanges the code and issues a 2-minute ticket back to
@@ -628,6 +658,196 @@ impl Authenticator {
             false,
             cx.host,
             "/",
+        )
+    }
+
+    /// Passkey JSON helpers: the endpoints exchange small JSON bodies.
+    /// The challenge responses go back as JSON; the login finish sets
+    /// the site session cookie on success (the passkey IS the
+    /// credential — no password round-trip).
+    fn passkey_json_reply(status: u16, value: serde_json::Value) -> AuthPathReply {
+        AuthPathReply::Handled {
+            status,
+            content_type: "application/json",
+            body: value.to_string(),
+            location: String::new(),
+            set_cookies: Vec::new(),
+        }
+    }
+
+    fn passkey_login_begin(&self, cx: AuthCx<'_>) -> AuthPathReply {
+        let Some(passkeys) = &self.passkeys else {
+            return Self::passkey_json_reply(404, serde_json::json!({"error": "passkey disabled"}));
+        };
+        let Ok(form) = serde_json::from_slice::<serde_json::Value>(cx.body) else {
+            return Self::passkey_json_reply(400, serde_json::json!({"error": "bad body"}));
+        };
+        let Some(username) = form["username"].as_str() else {
+            return Self::passkey_json_reply(400, serde_json::json!({"error": "username required"}));
+        };
+        match passkeys.begin_login(username) {
+            Ok(challenge) => Self::passkey_json_reply(
+                200,
+                serde_json::to_value(challenge).unwrap_or_else(|_| serde_json::json!({})),
+            ),
+            Err(error) => Self::passkey_json_reply(
+                400,
+                serde_json::json!({"error": error.to_string()}),
+            ),
+        }
+    }
+
+    fn passkey_login_finish(&self, site: &AuthSite<'_>, cx: AuthCx<'_>) -> AuthPathReply {
+        let Some(passkeys) = &self.passkeys else {
+            return Self::passkey_json_reply(404, serde_json::json!({"error": "passkey disabled"}));
+        };
+        let Ok(form) = serde_json::from_slice::<serde_json::Value>(cx.body) else {
+            return Self::passkey_json_reply(400, serde_json::json!({"error": "bad body"}));
+        };
+        let (Some(username), Some(challenge)) = (
+            form["username"].as_str(),
+            form["challenge"].as_str(),
+        ) else {
+            return Self::passkey_json_reply(400, serde_json::json!({"error": "username + challenge required"}));
+        };
+        let Ok(proof) = serde_json::from_value::<webauthn_rs::prelude::PublicKeyCredential>(
+            form["proof"].clone(),
+        ) else {
+            return Self::passkey_json_reply(400, serde_json::json!({"error": "proof not parseable"}));
+        };
+        // A failed proof counts toward the login failure reserve (same
+        // limiter as passwords).
+        let outcome = passkeys.finish_login(username, challenge, &proof);
+        if outcome.is_err() {
+            self.reserve.record_failure(cx.source, std::time::Instant::now());
+            return Self::passkey_json_reply(401, serde_json::json!({"error": "verification failed"}));
+        }
+        // The proof verified: issue a site session for the shared user.
+        let session = session::issue(
+            &self.secret,
+            username,
+            cx.host,
+            session::Scope::Site,
+            "",
+            std::time::SystemTime::now(),
+        );
+        let cookie = (
+            site.cookie_name.to_owned(),
+            format!(
+                "{}={session}; Path=/; HttpOnly; Max-Age={}",
+                site.cookie_name,
+                crate::web::auth::SESSION_TTL
+            ),
+        );
+        let mut reply = Self::passkey_json_reply(200, serde_json::json!({"status": "ok"}));
+        if let AuthPathReply::Handled { set_cookies, .. } = &mut reply {
+            set_cookies.push(cookie);
+        }
+        reply
+    }
+
+    /// Registration requires the password (and TOTP when enabled) to
+    /// verify first — §3.3: 先验证用户名与密码.
+    fn passkey_verify_owner(
+        &self,
+        source: std::net::IpAddr,
+        body: &serde_json::Value,
+    ) -> Result<String, AuthPathReply> {
+        let Some(username) = body["username"].as_str() else {
+            return Err(Self::passkey_json_reply(400, serde_json::json!({"error": "username required"})));
+        };
+        let Some(password) = body["password"].as_str() else {
+            return Err(Self::passkey_json_reply(400, serde_json::json!({"error": "password required"})));
+        };
+        let Some(user) = self.shared.iter().find(|user| user.name == username) else {
+            self.reserve.record_failure(source, std::time::Instant::now());
+            return Err(Self::passkey_json_reply(401, serde_json::json!({"error": "verification failed"})));
+        };
+        let current_ok = bcrypt::verify(password, &user.password).unwrap_or(false);
+        let totp_ok = !user.has_totp()
+            || self.verify_totp(&user.totp_secret, body["code"].as_str().unwrap_or(""), unix_seconds_now());
+        if !current_ok || !totp_ok {
+            self.reserve.record_failure(source, std::time::Instant::now());
+            return Err(Self::passkey_json_reply(401, serde_json::json!({"error": "verification failed"})));
+        }
+        Ok(username.to_owned())
+    }
+
+    fn passkey_register_begin(&self, cx: AuthCx<'_>) -> AuthPathReply {
+        let Some(passkeys) = &self.passkeys else {
+            return Self::passkey_json_reply(404, serde_json::json!({"error": "passkey disabled"}));
+        };
+        let Ok(form) = serde_json::from_slice::<serde_json::Value>(cx.body) else {
+            return Self::passkey_json_reply(400, serde_json::json!({"error": "bad body"}));
+        };
+        let username = match self.passkey_verify_owner(cx.source, &form) {
+            Ok(name) => name,
+            Err(reply) => return reply,
+        };
+        match passkeys.begin_registration(&username, &[]) {
+            Ok(challenge) => Self::passkey_json_reply(
+                200,
+                serde_json::to_value(challenge).unwrap_or_else(|_| serde_json::json!({})),
+            ),
+            Err(error) => Self::passkey_json_reply(
+                400,
+                serde_json::json!({"error": error.to_string()}),
+            ),
+        }
+    }
+
+    fn passkey_register_finish(&self, cx: AuthCx<'_>) -> AuthPathReply {
+        let Some(passkeys) = &self.passkeys else {
+            return Self::passkey_json_reply(404, serde_json::json!({"error": "passkey disabled"}));
+        };
+        let Ok(form) = serde_json::from_slice::<serde_json::Value>(cx.body) else {
+            return Self::passkey_json_reply(400, serde_json::json!({"error": "bad body"}));
+        };
+        let username = match self.passkey_verify_owner(cx.source, &form) {
+            Ok(name) => name,
+            Err(reply) => return reply,
+        };
+        let (Some(challenge), Ok(proof)) = (
+            form["challenge"].as_str(),
+            serde_json::from_value::<webauthn_rs::prelude::RegisterPublicKeyCredential>(
+                form["proof"].clone(),
+            ),
+        ) else {
+            return Self::passkey_json_reply(400, serde_json::json!({"error": "challenge + proof required"}));
+        };
+        match passkeys.finish_registration(&username, challenge, &proof) {
+            Ok(()) => Self::passkey_json_reply(200, serde_json::json!({"status": "ok"})),
+            Err(error) => Self::passkey_json_reply(
+                400,
+                serde_json::json!({"error": error.to_string()}),
+            ),
+        }
+    }
+
+    fn passkey_remove(&self, cx: AuthCx<'_>) -> AuthPathReply {
+        let Some(passkeys) = &self.passkeys else {
+            return Self::passkey_json_reply(404, serde_json::json!({"error": "passkey disabled"}));
+        };
+        let Ok(form) = serde_json::from_slice::<serde_json::Value>(cx.body) else {
+            return Self::passkey_json_reply(400, serde_json::json!({"error": "bad body"}));
+        };
+        let username = match self.passkey_verify_owner(cx.source, &form) {
+            Ok(name) => name,
+            Err(reply) => return reply,
+        };
+        let removed = match form["credential_id"].as_array() {
+            Some(bytes) => {
+                let id: Vec<u8> = bytes
+                    .iter()
+                    .filter_map(|b| b.as_u64().map(|v| v as u8))
+                    .collect();
+                passkeys.remove(&username, &id)
+            }
+            None => false,
+        };
+        Self::passkey_json_reply(
+            if removed { 200 } else { 404 },
+            serde_json::json!({"status": removed}),
         )
     }
 

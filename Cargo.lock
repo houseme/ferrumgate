@@ -1721,6 +1721,8 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
+ "url",
+ "webauthn-rs",
  "webpki-roots",
  "x509-parser",
 ]
