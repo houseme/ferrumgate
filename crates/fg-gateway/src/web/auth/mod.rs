@@ -73,6 +73,9 @@ pub struct Authenticator {
     /// WP-25: the shared-user passkey manager (None = passkey login
     /// disabled for this generation).
     passkeys: Option<std::sync::Arc<passkey::SharedPasskeys>>,
+    /// WP-24/25: where ssl.json lives; set for directory-mode sites so
+    /// self-service changes persist durably.
+    config_dir: Option<std::path::PathBuf>,
 }
 
 impl Authenticator {
@@ -95,6 +98,7 @@ impl Authenticator {
             cooldown: password::Cooldown::default(),
             self_service: false,
             passkeys: None,
+            config_dir: None,
         }
     }
 
@@ -121,6 +125,65 @@ impl Authenticator {
     ) -> Self {
         self.passkeys = Some(passkeys);
         self
+    }
+
+    /// Points the durable persistence at the configuration directory
+    /// (self-service password changes and passkey registrations write
+    /// back into ssl.json).
+    pub fn with_config_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.config_dir = Some(dir);
+        self
+    }
+
+    /// Persists the runtime shared-user state (password overrides and
+    /// passkey credentials) into ssl.json — 0600, atomic replace. A
+    /// missing config dir (TOML path / tests) skips the write.
+    pub fn persist_shared_changes(&self) {
+        let Some(dir) = &self.config_dir else {
+            return;
+        };
+        let overrides = self.password_overrides.lock().expect("password overrides");
+        // The shared users (authUsers) live in the webservice module
+        // settings — webservice.json, not ssl.json.
+        let path = dir.join("webservice.json");
+        let write = |config: crate::web::model::FileConfig| {
+            let bytes = serde_json::to_string_pretty(&config)?;
+            let temp = path.with_extension("json.tmp");
+            std::fs::write(&temp, bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+            }
+            std::fs::rename(&temp, &path)?;
+            Ok::<(), anyhow::Error>(())
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let Ok(mut config) = serde_json::from_slice::<crate::web::model::FileConfig>(&bytes)
+        else {
+            return;
+        };
+        let mut changed = false;
+        for entry in &mut config.settings.auth_users {
+            if let Some(hash) = overrides.get(&entry.name) {
+                if entry.password != *hash {
+                    entry.password.clone_from(hash);
+                    changed = true;
+                }
+            }
+            if let Some(passkeys) = &self.passkeys {
+                let exported = passkeys.export(&entry.name);
+                if !exported.is_empty() && entry.passkeys != exported {
+                    entry.passkeys = exported;
+                    changed = true;
+                }
+            }
+        }
+        if changed && write(config).is_err() {
+            tracing::warn!("webservice.json 自助修改写回失败；运行时状态保持有效");
+        }
     }
 
     /// The passkey manager, when configured.
@@ -649,8 +712,9 @@ impl Authenticator {
         self.password_overrides
             .lock()
             .expect("password overrides")
-            .insert(user.name.clone(), new_hash);
+            .insert(user.name.clone(), new_hash.clone());
         self.cooldown.mark_changed(&user.name, std::time::Instant::now());
+        self.persist_shared_changes();
         tracing::info!(user = %user.name, source = %cx.source, "self-service password changed");
         login_page::page_reply(
             &page,

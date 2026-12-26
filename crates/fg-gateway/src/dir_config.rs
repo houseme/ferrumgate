@@ -8,6 +8,7 @@ use std::{io::ErrorKind, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use fg_core::events::EventBus;
+use url::Url;
 use serde::Deserialize;
 use tokio::{fs, io::AsyncReadExt};
 
@@ -294,9 +295,47 @@ async fn load_inner(
                 .map(|key| aws_lc_rs::hmac::sign(key, listener.key.as_bytes()));
             let secret = tag.as_ref().map_or(auth_secret, AsRef::as_ref);
             let users = auth_users(settings);
-            Arc::new(match web_auth_events {
+            // WP-25: the passkey RP derives from the first SSO domain
+            // (sites under it share the parent-domain RP) or the
+            // listener's own host.
+            let passkeys = (settings.passkey_login)
+                .then(|| {
+                    // RP host: the first SSO domain, else the listener's
+                    // first concrete site domain (wildcards stripped).
+                    let rp_host = settings.sso_domains.first().cloned().unwrap_or_else(|| {
+                        listener
+                            .sites
+                            .iter()
+                            .filter(|site| site.enable)
+                            .flat_map(|site| &site.domains)
+                            .map(|domain| domain.trim_start_matches("*.").to_owned())
+                            .find(|domain| !domain.contains('*'))
+                            .unwrap_or_else(|| "localhost".to_owned())
+                    });
+                    let scheme = if listener.tls { "https" } else { "http" };
+                    Url::parse(&format!("{scheme}://{rp_host}/")).ok().and_then(|origin| {
+                        crate::web::auth::passkey::SharedPasskeys::new(&origin)
+                            .map(|manager| {
+                                for user in &settings.auth_users {
+                                    if !user.passkeys.is_empty() {
+                                        manager.import(&user.name, &user.passkeys);
+                                    }
+                                }
+                                std::sync::Arc::new(manager)
+                            })
+                            .ok()
+                    })
+                })
+                .flatten();
+            let inner = match web_auth_events {
                 Some(events) => Authenticator::with_events(secret, users, events.clone()),
                 None => Authenticator::new(secret, users),
+            }
+            .with_config_dir(dir.to_path_buf())
+            .with_self_service(settings.self_service_password);
+            Arc::new(match passkeys {
+                Some(manager) => inner.with_passkeys(manager),
+                None => inner,
             })
         });
         web.push(WebConfig {

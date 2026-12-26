@@ -341,3 +341,110 @@ fn hotp(secret: &[u8], counter: u64) -> String {
         | digest[offset + 3] as u32;
     format!("{:06}", value % 1_000_000)
 }
+
+#[tokio::test]
+async fn self_service_change_persists_into_webservice_json() -> Result<()> {
+    // The config dir holds webservice.json with the shared user; the
+    // authenticator carries the dir so the change writes back durably.
+    let dir = tempfile::tempdir()?;
+    let user = crate::web::model::AuthUserSite {
+        name: "alice".to_owned(),
+        password: bcrypt::hash("old-pass", 4).expect("hash"),
+        ..crate::web::model::AuthUserSite::default()
+    };
+    let settings = crate::web::model::Settings {
+        enable: true,
+        auth_users: vec![user],
+        self_service_password: true,
+        ..crate::web::model::Settings::default()
+    };
+    let config = crate::web::model::FileConfig {
+        settings: settings.clone(),
+        ..crate::web::model::FileConfig::default()
+    };
+    std::fs::write(
+        dir.path().join("webservice.json"),
+        serde_json::to_string_pretty(&config)?,
+    )?;
+    let user = crate::web::model::AuthUserSite {
+        name: "alice".to_owned(),
+        password: bcrypt::hash("old-pass", 4).expect("hash"),
+        ..crate::web::model::AuthUserSite::default()
+    };
+    let settings = crate::web::model::Settings {
+        enable: true,
+        auth_users: vec![user],
+        self_service_password: true,
+        ..crate::web::model::Settings::default()
+    };
+    let backend = TcpListener::bind("127.0.0.1:0").await?;
+    let backend_addr = backend.local_addr()?;
+    drop(backend);
+    let site = Site {
+        key: "persist".to_owned(),
+        enable: true,
+        domains: vec!["app.test".to_owned()],
+        site_type: "proxy".to_owned(),
+        targets: vec![format!("http://{backend_addr}")],
+        web_auth: true,
+        shared_users: true,
+        ..Site::default()
+    };
+    let listener = crate::web::model::Listener {
+        key: "persist".to_owned(),
+        enable: true,
+        sites: vec![site],
+        ..crate::web::model::Listener::default()
+    };
+    let routes = crate::web::compile_routes(&listener)
+        .await
+        .map_err(|errors| anyhow::anyhow!("site compile failed: {errors:?}"))?;
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    // The snapshot carries the shared users (what dir_config builds from
+    // the webservice settings).
+    let shared: Vec<crate::web::auth::shared::AuthUser> = settings
+        .auth_users
+        .iter()
+        .map(|user| crate::web::auth::shared::AuthUser {
+            id: user.id.clone(),
+            name: user.name.clone(),
+            password: user.password.clone(),
+            totp_secret: user.totp_secret.clone(),
+            remark: String::new(),
+            email: user.email.clone(),
+            display_name: user.display_name.clone(),
+            groups: user.groups.clone(),
+        })
+        .collect();
+    let authenticator = Authenticator::new(b"pw-secret", shared)
+        .with_config_dir(dir.path().to_path_buf())
+        .with_self_service(true);
+    let gateway = spawn_frontend(
+        Proxy::new(routes, &Settings::default(), tls)
+            .with_authenticator(Arc::new(authenticator)),
+    )
+    .await?;
+    let (status, _) = post_form(
+        gateway,
+        "/__gately_auth/password",
+        "username=alice&password=old-pass&new_password=brand-new-pass&confirm=brand-new-pass",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    // The change persisted into webservice.json: the stored hash now
+    // verifies the new password.
+    let persisted =
+        std::fs::read_to_string(dir.path().join("webservice.json"))?;
+    let value: serde_json::Value = serde_json::from_str(&persisted)?;
+    let stored = value["settings"]["authUsers"][0]["password"]
+        .as_str()
+        .expect("hash stored");
+    assert!(bcrypt::verify("brand-new-pass", stored).unwrap_or(false));
+    assert!(!bcrypt::verify("old-pass", stored).unwrap_or(false));
+    Ok(())
+}

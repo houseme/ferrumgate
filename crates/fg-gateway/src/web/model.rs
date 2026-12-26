@@ -43,6 +43,12 @@ pub struct Settings {
     /// WP-24: automatic ban seconds after repeated auth failures
     /// (0 = rate-limit only).
     pub auto_ban_seconds: u32,
+    /// WP-24: the self-service password page (/__gately_auth/password)
+    /// is available to shared users.
+    pub self_service_password: bool,
+    /// WP-25: passkey login is enabled for shared users (the RP origin
+    /// derives from the SSO domain or the listener host).
+    pub passkey_login: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oidc: Option<super::oidc::model::OidcSettings>,
 }
@@ -57,6 +63,8 @@ impl Default for Settings {
             auth_users: Vec::new(),
             sso_domains: Vec::new(),
             auto_ban_seconds: 0,
+            self_service_password: false,
+            passkey_login: false,
             oidc: None,
         }
     }
@@ -84,6 +92,9 @@ pub struct AuthUserSite {
     pub display_name: String,
     #[serde(default)]
     pub groups: Vec<String>,
+    /// WP-25: serialized WebAuthn credentials (webauthn-rs Passkey JSON)
+    /// written back on self-service registration/removal.
+    pub passkeys: Vec<serde_json::Value>,
     pub remark: String,
 }
 
@@ -892,6 +903,8 @@ mod tests {
                 auth_users: Vec::new(),
                 sso_domains: Vec::new(),
                 auto_ban_seconds: 0,
+                self_service_password: false,
+                passkey_login: false,
                 oidc: None,
             },
             listeners: vec![

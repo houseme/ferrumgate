@@ -270,6 +270,36 @@ impl SharedPasskeys {
         before != creds.len()
     }
 
+    /// The serialized credentials of a user for durable persistence
+    /// (ssl.json's authUsers passkeys array).
+    pub fn export(&self, user: &str) -> Vec<serde_json::Value> {
+        let table = self.credentials.lock().expect("passkey store");
+        table
+            .get(user)
+            .map(|creds| {
+                creds
+                    .iter()
+                    .filter_map(|stored| serde_json::to_value(&stored.credential).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Restores persisted credentials (startup or settings save path).
+    pub fn import(&self, user: &str, values: &[serde_json::Value]) {
+        let mut table = self.credentials.lock().expect("passkey store");
+        let creds = table.entry(user.to_owned()).or_default();
+        for value in values {
+            if let Ok(credential) = serde_json::from_value::<Passkey>(value.clone())
+                && creds
+                    .iter()
+                    .all(|stored| stored.credential.cred_id() != credential.cred_id())
+            {
+                creds.push(Stored { credential });
+            }
+        }
+    }
+
     /// Drops every credential of a user (password or TOTP changed by an
     /// administrator).
     pub fn remove_all(&self, user: &str) -> usize {
