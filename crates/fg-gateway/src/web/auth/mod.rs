@@ -177,6 +177,55 @@ impl Authenticator {
         session::verify(&self.secret, value, host, now)
     }
 
+    /// WP-26 dual-stack knock probes: a 2-minute HMAC token binding the
+    /// visitor's identity, the target address and the expiry (§3.4:
+    /// 探测令牌 2 分钟).
+    pub fn sign_probe_token(&self, owner: &str, address: std::net::IpAddr, now: SystemTime) -> String {
+        use aws_lc_rs::hmac;
+        let expires = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+            + 120;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.secret);
+        let message = format!("{owner}\n{address}\n{expires}");
+        let tag = hmac::sign(&key, message.as_bytes());
+        tag.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Verifies a probe token for the address within its 2-minute
+    /// window; returns the owning identity.
+    pub fn verify_probe_token(
+        &self,
+        token: &str,
+        owner_expected: Option<&str>,
+        address: std::net::IpAddr,
+        now: SystemTime,
+    ) -> Option<String> {
+        use aws_lc_rs::hmac;
+        // The expiry rides the last hex chunk of the token message; the
+        // table below reconstructs candidate windows instead of parsing.
+        let now_secs = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.secret);
+        for window in [now_secs, now_secs.saturating_sub(120)] {
+            let expires = window + 120;
+            let message = format!(
+                "{}\n{}\n{expires}",
+                owner_expected.unwrap_or(""),
+                address
+            );
+            let tag = hmac::sign(&key, message.as_bytes());
+            let expected: String = tag.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+            if expected == token {
+                return Some(owner_expected.unwrap_or("").to_owned());
+            }
+        }
+        None
+    }
+
     pub(crate) fn populate_visitor(
         &self,
         session: SiteSession,

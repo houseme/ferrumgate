@@ -272,6 +272,9 @@ pub(crate) struct Proxy {
     /// WP-26: the opened GeoIP database the country filter queries;
     /// None (no database) disables the filter entirely.
     geoip: Option<Arc<fg_net::geoip::GeoIp>>,
+    /// WP-26: the knock grants registered by authenticated visitors
+    /// (entry page / automatic renewal); None admits everyone.
+    knock_grants: Option<Arc<crate::web::access::knock::KnockGrants>>,
     oidc: Option<Arc<OidcProvider>>,
     oidc_tls_port: bool,
     #[cfg(feature = "waf")]
@@ -318,6 +321,7 @@ impl Proxy {
             ban_table: None,
             list_registry: Arc::new(fg_net::ip_list::Registry::new()),
             geoip: None,
+            knock_grants: None,
             oidc: None,
             oidc_tls_port: false,
             #[cfg(feature = "waf")]
@@ -366,6 +370,16 @@ impl Proxy {
     #[allow(dead_code)]
     pub(crate) fn with_geoip(mut self, geoip: Arc<fg_net::geoip::GeoIp>) -> Self {
         self.geoip = Some(geoip);
+        self
+    }
+
+    /// Attaches the knock grants table (WP-26 敲门准入).
+    #[allow(dead_code)]
+    pub(crate) fn with_knock_grants(
+        mut self,
+        grants: Arc<crate::web::access::knock::KnockGrants>,
+    ) -> Self {
+        self.knock_grants = Some(grants);
         self
     }
 
@@ -729,9 +743,18 @@ impl Proxy {
                     decision,
                     &options.path_rules,
                     target.path(),
-                    // Knock admission wires with the knock gate (WP-54);
-                    // absent gates admit everyone.
-                    true,
+                    // Knock admission: a site referencing a rule admits
+                    // addresses with an unexpired grant; absent tables
+                    // admit everyone (§3.3: no gates, no barrier).
+                    decision
+                        .knock
+                        .as_ref()
+                        .and_then(|rule| {
+                            self.knock_grants
+                                .as_ref()
+                                .map(|grants| grants.open(rule, peer.ip(), std::time::SystemTime::now()))
+                        })
+                        .unwrap_or(true),
                     &|ip: std::net::IpAddr| {
                         self.geoip.as_ref().and_then(|geo| geo.country(ip))
                     },
@@ -832,6 +855,41 @@ impl Proxy {
             // visitor's original headers. Every auth branch answers with
             // its own response; unconfigured sites never enter here.
             if options.web_auth || options.basic_auth {
+                // WP-26: the knock entry page (/__gately_knock) — a
+                // logged-in visitor manages the grants for this site's
+                // knock rule; unauthenticated visitors redirect to the
+                // login. The probe endpoint registers the other address
+                // family (a signed 2-minute token).
+                if let Some(rule) = options
+                    .access
+                    .as_ref()
+                    .and_then(|decision| decision.knock.clone())
+                    .filter(|_| target.path().starts_with("/__gately_knock"))
+                {
+                    let Some(session) = cookie_value(request.headers(), &options.cookie_name)
+                        .and_then(|value| {
+                            self.authenticator
+                                .verify_session(value, &host, std::time::SystemTime::now())
+                        })
+                    else {
+                        let next = auth::login_page::encode_next(target.as_str());
+                        return auth_reply(auth::login_page::redirect_reply(
+                            &format!("{}?next={next}", auth::AUTH_PATH),
+                            Vec::new(),
+                        ));
+                    };
+                    return knock_page(
+                        &self.knock_grants,
+                        &rule,
+                        &session.u,
+                        peer.ip(),
+                        &host,
+                        request.method().as_str(),
+                        target.path(),
+                        target.query().unwrap_or(""),
+                        &self.authenticator,
+                    );
+                }
                 if target.path().starts_with(auth::AUTH_PATH) {
                     let login_post = request.method() == Method::POST
                         && matches!(
@@ -1908,6 +1966,107 @@ fn forward_auth_reply(outcome: auth::forward_auth::SubRequestOutcome) -> Reply {
 /// Shapes an authenticator reply into a response: unknown reserved-path
 /// requests fall back to the plain 404; handled replies carry the
 /// status, content type, body, redirect target and every Set-Cookie.
+/// The knock entry page (WP-26): shows the visitor's live grants for
+/// the site's rule, revokes a bucket or everything, and serves the
+/// dual-stack probe endpoint. GET renders; POST with `revoke=probe` /
+/// `revoke=all` revokes; GET /probe?address=&token= registers the
+/// probed address when the signed token is fresh.
+#[allow(clippy::too_many_arguments)]
+fn knock_page(
+    grants: &Option<Arc<crate::web::access::knock::KnockGrants>>,
+    rule: &str,
+    owner: &str,
+    peer: std::net::IpAddr,
+    host: &str,
+    method: &str,
+    path: &str,
+    query: &str,
+    authenticator: &Authenticator,
+) -> Reply {
+    let Some(grants) = grants else {
+        // No table attached (TOML path): admission is open; the entry
+        // page has nothing to manage.
+        return reply(StatusCode::NOT_FOUND);
+    };
+    let now = std::time::SystemTime::now();
+    let param = |name: &str| {
+        query
+            .split('&')
+            .find_map(|pair| pair.split_once('=').filter(|(key, _)| *key == name))
+            .map(|(_, value)| {
+                auth::login_page::decode_percent(value, true)
+            })
+    };
+    // Dual-stack probe: a signed 2-minute token registers the probed
+    // address for the same owner.
+    if path.ends_with("/probe") && method == "GET" {
+        let (Some(token), Some(address)) = (param("token"), param("address")) else {
+            return reply(StatusCode::BAD_REQUEST);
+        };
+        let Ok(address) = address.parse::<std::net::IpAddr>() else {
+            return reply(StatusCode::BAD_REQUEST);
+        };
+        if authenticator
+            .verify_probe_token(&token, Some(owner), address, now)
+            .is_none()
+        {
+            return reply(StatusCode::FORBIDDEN);
+        }
+        // 360 minutes, the default; the /64 prefix normalizes v6.
+        grants.register(rule, address, owner, 360, 64, now);
+        return reply(StatusCode::OK);
+    }
+    if method == "POST" {
+        let revoke = param("revoke");
+        match revoke.as_deref() {
+            Some("all") => {
+                grants.revoke_all_for_user(owner);
+            }
+            Some("probe") => {
+                grants.revoke(rule, peer, owner, 64);
+            }
+            _ => {}
+        }
+        return auth_reply(auth::login_page::redirect_reply(
+            "/__gately_knock",
+            Vec::new(),
+        ));
+    }
+    // The page: the visitor's live grants for this rule + revoke forms.
+    let listed = grants.list(rule, Some(owner), now);
+    let mut body = String::from(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">",
+    );
+    body.push_str("<title>敲门口</title></head><body><h1>已放行的地址</h1><ul>");
+    for grant in &listed {
+        body.push_str(&format!(
+            "<li>{} /{} — 到期 {}</li>",
+            grant.bucket,
+            grant.prefix,
+            grant
+                .expires
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        ));
+    }
+    if listed.is_empty() {
+        body.push_str("<li>暂无</li>");
+    }
+    body.push_str("</ul>");
+    body.push_str(
+        r#"<form method="post" action="/__gately_knock">"
+            "<button name="revoke" value="probe">撤销当前地址</button>"
+            "<button name="revoke" value="all">撤销全部</button>"
+            "</form></body></html>"#,
+    );
+    let mut response: Reply = Response::new(Either::Right(Either::Left(Full::new(
+        Bytes::from(body),
+    ))));
+    *response.status_mut() = StatusCode::OK;
+    response
+}
+
 fn auth_reply(outcome: AuthPathReply) -> Reply {
     match outcome {
         AuthPathReply::NotFound => reply(StatusCode::NOT_FOUND),

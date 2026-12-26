@@ -360,6 +360,9 @@ fn compile_wp23_options(
         // countryMode/countries; the IP-list keys and path rules wire in
         // when the site model gains the ipLists/rules sections.
         access: Some(crate::web::access::AccessDecision {
+            // WP-26: the knock rule key; the grants table lives on the
+            // proxy (attached with the ban table for directory sites).
+            knock: (!site.knock_rule.is_empty()).then(|| site.knock_rule.clone()),
             source_rule: None,
             deny_mode: crate::web::access::DenyMode::Forbid403,
             deny_entries: Vec::new(),

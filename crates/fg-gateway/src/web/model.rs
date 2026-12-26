@@ -371,6 +371,10 @@ pub struct Site {
     pub country_mode: String,
     /// The ISO country codes the mode applies to.
     pub countries: Vec<String>,
+    /// WP-26: the knock rule key this site requires admission from
+    /// (empty = no knock). Authenticated visitors can register grants
+    /// for it through the entry page.
+    pub knock_rule: String,
     /// Optional plain-text heading and description for this site's login form.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login_branding: Option<LoginBranding>,
@@ -495,6 +499,7 @@ impl Default for Site {
             oauth_users: Vec::new(),
             country_mode: String::new(),
             countries: Vec::new(),
+            knock_rule: String::new(),
             login_branding: None,
             forward_auth: None,
             trust_auth_users: false,

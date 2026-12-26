@@ -7,6 +7,7 @@
 
 pub mod path_rules;
 pub mod share_link;
+pub mod knock;
 
 use std::net::IpAddr;
 
@@ -48,6 +49,9 @@ pub struct AccessDecision {
     /// disables the filter.
     pub country_mode: Option<CountryMode>,
     pub countries: Vec<String>,
+    /// The knock rule key the site requires admission from (None = no
+    /// knock); the dispatcher computes `knock_ok` from the grants table.
+    pub knock: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,6 +172,7 @@ mod tests {
             deny_entries: Vec::new(),
             whitelist,
             list_entries: list_entries.into_iter().map(str::to_owned).collect(),
+            knock: None,
             country_mode: None,
             countries: Vec::new(),
         }
