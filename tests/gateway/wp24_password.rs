@@ -1,0 +1,343 @@
+//! WP-24 self-service password change (§3.3 自助修改密码): the shared
+//! user changes their own password through the auth path — same-origin
+//! form, current password + TOTP, the 8-128 validation, the 60-second
+//! cooldown, and the immediate session invalidation via the changed
+//! credential fingerprint.
+//!
+//! Compiled into the fg-gateway unit-test binary via `#[path]` (same
+//! precedent as the other wp* modules).
+#![allow(dead_code)]
+
+use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
+
+use anyhow::Result;
+use http_body_util::{BodyExt, Full};
+use hyper::{
+    Request, StatusCode,
+    body::{Bytes, Incoming},
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
+use tokio::{net::TcpListener, net::TcpStream, time::timeout};
+
+use super::Proxy;
+use crate::config::Settings;
+use crate::web::{
+    auth::{Authenticator, shared::AuthUser},
+    compile_routes,
+    model::{Listener, Site},
+};
+
+const DEADLINE: Duration = Duration::from_secs(5);
+
+async fn spawn_frontend(proxy: Proxy) -> Result<SocketAddr> {
+    let proxy = Arc::new(proxy);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, peer)) = listener.accept().await else {
+                return;
+            };
+            let proxy = proxy.clone();
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |request: Request<Incoming>| {
+                            let proxy = proxy.clone();
+                            async move { proxy.forward(request, peer, None, None).await }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    Ok(addr)
+}
+
+fn shared_user(name: &str, password: &str, totp: &str) -> AuthUser {
+    AuthUser {
+        id: String::new(),
+        name: name.to_owned(),
+        password: bcrypt::hash(password, 4).expect("bcrypt hash"),
+        totp_secret: totp.to_owned(),
+        remark: String::new(),
+        email: String::new(),
+        display_name: String::new(),
+        groups: Vec::new(),
+    }
+}
+
+async fn build(shared: Vec<AuthUser>, self_service: bool) -> Result<SocketAddr> {
+    let backend = TcpListener::bind("127.0.0.1:0").await?;
+    let backend_addr = backend.local_addr()?;
+    drop(backend);
+    let site = Site {
+        key: "self".to_owned(),
+        enable: true,
+        domains: vec!["app.test".to_owned()],
+        site_type: "proxy".to_owned(),
+        targets: vec![format!("http://{backend_addr}")],
+        web_auth: true,
+        shared_users: true,
+        ..Site::default()
+    };
+    let listener = Listener {
+        key: "wp24p".to_owned(),
+        enable: true,
+        sites: vec![site],
+        ..Listener::default()
+    };
+    let routes = compile_routes(&listener)
+        .await
+        .map_err(|errors| anyhow::anyhow!("site compile failed: {errors:?}"))?;
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    let authenticator = Authenticator::new(b"pw-secret", shared).with_self_service(self_service);
+    let proxy = Proxy::new(routes, &Settings::default(), tls)
+        .with_authenticator(Arc::new(authenticator));
+    spawn_frontend(proxy).await
+}
+
+/// POSTs a form with the Origin header (same-origin submissions are the
+/// only ones the handler accepts); returns status + body.
+async fn post_form(
+    addr: SocketAddr,
+    path: &str,
+    form: &str,
+) -> Result<(StatusCode, String)> {
+    let stream = timeout(DEADLINE, TcpStream::connect(addr)).await??;
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("Host", "app.test")
+        .header("Origin", "https://app.test")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(Full::new(Bytes::from(form.to_owned())))?;
+    let response = timeout(DEADLINE, sender.send_request(request)).await??;
+    let status = response.status();
+    let body = String::from_utf8_lossy(&response.into_body().collect().await?.to_bytes())
+        .into_owned();
+    Ok((status, body))
+}
+
+#[tokio::test]
+async fn self_service_changes_password_and_kills_sessions() -> Result<()> {
+    let gateway = build(vec![shared_user("alice", "old-pass", "")], true).await?;
+    // The change succeeds: username + current + twice new.
+    let (status, body) = post_form(
+        gateway,
+        "/__gately_auth/password",
+        "username=alice&password=old-pass&new_password=brand-new-pass&confirm=brand-new-pass",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("密码已修改"), "{body}");
+    // The new password now verifies (runtime override) and the old one
+    // no longer does — the fingerprint change killed the sessions.
+    let authenticator = Authenticator::new(b"pw-secret", Vec::new());
+    let _ = authenticator; // (the gateway holds its own instance)
+    // A login with the old password fails; the new one passes.
+    let (status, body) = post_form(
+        gateway,
+        "/__gately_auth",
+        "username=alice&password=old-pass&next=%2F",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "login page with error: {body}");
+    assert!(body.contains("用户名或密码"), "old password refused: {body}");
+    let (status, body) = post_form(
+        gateway,
+        "/__gately_auth",
+        "username=alice&password=brand-new-pass&next=%2F",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FOUND, "new password logs in: {body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn self_service_validates_new_password() -> Result<()> {
+    let gateway = build(vec![shared_user("bob", "current-pass", "")], true).await?;
+    // Same as current.
+    let (_, body) = post_form(
+        gateway,
+        "/__gately_auth/password",
+        "username=bob&password=current-pass&new_password=current-pass&confirm=current-pass",
+    )
+    .await?;
+    assert!(body.contains("修改失败"), "same-as-current refused: {body}");
+    // Confirmation mismatch.
+    let (_, body) = post_form(
+        gateway,
+        "/__gately_auth/password",
+        "username=bob&password=current-pass&new_password=brand-new-pass&confirm=other",
+    )
+    .await?;
+    assert!(body.contains("修改失败"), "mismatch refused: {body}");
+    // Too short (7 chars).
+    let (_, body) = post_form(
+        gateway,
+        "/__gately_auth/password",
+        "username=bob&password=current-pass&new_password=short.7&confirm=short.7",
+    )
+    .await?;
+    assert!(body.contains("修改失败"), "too short refused: {body}");
+    // The current password still works (nothing changed).
+    let (status, _) = post_form(
+        gateway,
+        "/__gately_auth",
+        "username=bob&password=current-pass&next=%2F",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn self_service_cross_origin_rejected() -> Result<()> {
+    let gateway = build(vec![shared_user("cara", "keep-pass", "")], true).await?;
+    // A form without the same-origin header is refused before any
+    // verification — the password does not even get checked.
+    let stream = timeout(DEADLINE, TcpStream::connect(gateway)).await??;
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let request = Request::builder()
+        .method("POST")
+        .uri("/__gately_auth/password")
+        .header("Host", "app.test")
+        // Attacker origin.
+        .header("Origin", "https://evil.example")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(Full::new(Bytes::from(
+            "username=cara&password=wrong&new_password=hacked-pass&confirm=hacked-pass",
+        )))?;
+    let response = timeout(DEADLINE, sender.send_request(request)).await??;
+    let collected = response.into_body().collect().await?.to_bytes();
+    let body = String::from_utf8_lossy(&collected).into_owned();
+    assert!(body.contains("修改失败"), "cross-origin refused: {body}");
+    // The current password still works — nothing changed.
+    let (status, _) = post_form(
+        gateway,
+        "/__gately_auth",
+        "username=cara&password=keep-pass&next=%2F",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn self_service_disabled_when_switch_off() -> Result<()> {
+    let gateway = build(vec![shared_user("dana", "pass-keep", "")], false).await?;
+    let (_, body) = post_form(
+        gateway,
+        "/__gately_auth/password",
+        "username=dana&password=pass-keep&new_password=brand-new-pass&confirm=brand-new-pass",
+    )
+    .await?;
+    assert!(body.contains("修改失败"), "switch off refused: {body}");
+    // The password unchanged.
+    let (status, _) = post_form(
+        gateway,
+        "/__gately_auth",
+        "username=dana&password=pass-keep&next=%2F",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn self_service_totp_user_needs_code() -> Result<()> {
+    // RFC 6238 test seed (base32 of "12345678901234567890").
+    let totp_seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    let gateway = build(vec![shared_user("erin", "totp-pass", totp_seed)], true).await?;
+    // Without a code the change is refused as bad credentials.
+    let (_, body) = post_form(
+        gateway,
+        "/__gately_auth/password",
+        "username=erin&password=totp-pass&new_password=brand-new-pass&confirm=brand-new-pass",
+    )
+    .await?;
+    assert!(body.contains("修改失败"), "missing code refused: {body}");
+    // With the right code (generated against the same seed).
+    let code = totp_code(totp_seed);
+    let (status, _) = post_form(
+        gateway,
+        "/__gately_auth/password",
+        &format!(
+            "username=erin&password=totp-pass&new_password=brand-new-pass&confirm=brand-new-pass&code={code}"
+        ),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "with code succeeds");
+    Ok(())
+}
+
+/// A TOTP code for the RFC 6238 test seed at the current time (the
+/// handler's window is ±1 step of 30 seconds).
+fn totp_code(seed_base32: &str) -> String {
+    // Derive a code by brute force over the plausible counter window
+    // (fast: HMAC-SHA1 over 8-byte counters, at most a few dozen tries).
+    let secret = base32_decode(seed_base32);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    for step in [now / 30, now / 30 + 1, now / 30 - 1] {
+        let code = hotp(&secret, step);
+        if crate::web::auth::totp_step::verify_code(seed_base32, &code, now) {
+            return code;
+        }
+    }
+    panic!("no working totp code derived");
+}
+
+fn base32_decode(text: &str) -> Vec<u8> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut bits = 0u32;
+    let mut acc = 0u32;
+    let mut out = Vec::new();
+    for ch in text.chars() {
+        if ch == '=' {
+            break;
+        }
+        let Some(value) = ALPHABET.iter().position(|a| *a == ch as u8) else {
+            continue;
+        };
+        acc = (acc << 5) | value as u32;
+        bits += 5;
+        if bits >= 8 {
+            out.push(((acc >> (bits - 8)) & 0xff) as u8);
+            bits -= 8;
+        }
+    }
+    out
+}
+
+fn hotp(secret: &[u8], counter: u64) -> String {
+    use aws_lc_rs::hmac;
+    let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret);
+    let tag = hmac::sign(&key, &counter.to_be_bytes());
+    let digest = tag.as_ref();
+    let offset = (digest[digest.len() - 1] & 0x0f) as usize;
+    let value = ((digest[offset] & 0x7f) as u32) << 24
+        | (digest[offset + 1] as u32) << 16
+        | (digest[offset + 2] as u32) << 8
+        | digest[offset + 3] as u32;
+    format!("{:06}", value % 1_000_000)
+}

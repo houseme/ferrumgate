@@ -821,7 +821,10 @@ impl Proxy {
             if options.web_auth || options.basic_auth {
                 if target.path().starts_with(auth::AUTH_PATH) {
                     let login_post = request.method() == Method::POST
-                        && matches!(target.path().strip_prefix(auth::AUTH_PATH), Some("" | "/"));
+                        && matches!(
+                            target.path().strip_prefix(auth::AUTH_PATH),
+                            Some("" | "/" | "/password")
+                        );
                     let (parts, incoming) = request.into_parts();
                     if login_post {
                         let bytes = auth_form_body(incoming).await;
@@ -2579,3 +2582,11 @@ mod wp26_access;
 #[cfg(test)]
 #[path = "../../../tests/gateway/wp25_oauth.rs"]
 mod wp25_oauth;
+
+// WP-24 tail: the self-service password change — same-origin form,
+// validation, the 60-second cooldown, TOTP for enabled users and the
+// immediate session invalidation via the changed fingerprint
+// (`tests/gateway/wp24_password.rs`).
+#[cfg(test)]
+#[path = "../../../tests/gateway/wp24_password.rs"]
+mod wp24_password;

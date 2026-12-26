@@ -57,8 +57,18 @@ pub struct Authenticator {
     providers: Vec<crate::web::auth::oauth::OAuthProvider>,
     /// WP-25: the 2-minute login tickets issued at the OAuth callback.
     tickets: crate::web::auth::oauth::flow::Tickets,
-    /// WP-25: the live PKCE verifiers, keyed by the signed state.
+    // WP-25: the live PKCE verifiers, keyed by the signed state.
     pkce: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// WP-24 self-service password changes: runtime overrides applied on
+    /// top of the generation's shared-user snapshot (name => new bcrypt
+    /// hash). The durable save is the settings path's concern; the
+    /// runtime effect -- the credential fingerprint changing, so existing
+    /// sessions die -- is immediate.
+    password_overrides: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// WP-24: the 60-second per-user change cooldown.
+    cooldown: password::Cooldown,
+    /// WP-24: the self-service switch (`selfServicePassword`).
+    self_service: bool,
 }
 
 impl Authenticator {
@@ -77,6 +87,9 @@ impl Authenticator {
             providers: Vec::new(),
             tickets: crate::web::auth::oauth::flow::Tickets::new(),
             pkce: std::sync::Mutex::new(std::collections::HashMap::new()),
+            password_overrides: std::sync::Mutex::new(std::collections::HashMap::new()),
+            cooldown: password::Cooldown::default(),
+            self_service: false,
         }
     }
 
@@ -86,6 +99,13 @@ impl Authenticator {
         providers: Vec<crate::web::auth::oauth::OAuthProvider>,
     ) -> Self {
         self.providers = providers;
+        self
+    }
+
+    /// Enables the self-service password page (WP-24's
+    /// `selfServicePassword` setting).
+    pub fn with_self_service(mut self, enabled: bool) -> Self {
+        self.self_service = enabled;
         self
     }
 
@@ -212,6 +232,10 @@ impl Authenticator {
             }
             ("POST", "" | "/") => self.handle_login(site, &page, cx),
             ("POST", "/logout") => login_page::logout_reply(site.cookie_name),
+            // WP-24 self-service: the shared user changes their own
+            // password (the page posts username + current + twice new +
+            // code); the dispatcher runs this inside the bcrypt pool.
+            ("POST", "/password") => self.handle_password_change(site, cx),
             // WP-25: the third-party flow — start issues the signed
             // state + PKCE and redirects to the provider, callback
             // exchanges the code and issues a 2-minute ticket back to
@@ -481,6 +505,114 @@ impl Authenticator {
         site.shared_users && self.shared.iter().any(AuthUser::has_totp)
     }
 
+    /// The self-service password change (WP-24 §3.3「自助修改密码」):
+    /// the shared user posts their username, current password, twice the
+    /// new one, and — for TOTP-enabled users — the verification code.
+    /// Wrong current credentials share the login rate limiter and the
+    /// auto-ban source; the 60-second cooldown blocks rapid re-change;
+    /// the new hash changes the credential fingerprint, so the user's
+    /// existing sessions die immediately. Page failures stay generic —
+    /// the detailed reason only reaches the log.
+    pub fn handle_password_change(&self, site: &AuthSite<'_>, cx: AuthCx<'_>) -> AuthPathReply {
+        let page = LoginPage {
+            style: site.login_style.to_owned(),
+            ..LoginPage::default()
+        };
+        let generic = |reason: &str| {
+            tracing::warn!(reason, "self-service password change refused");
+            login_page::page_reply(&page, Some("修改失败，请联系管理员"), false, cx.host, "/")
+        };
+        if !self.self_service {
+            return generic("self-service disabled");
+        }
+        // Same-origin form check (§3.3: 其他网站代为提交的表单被拒绝).
+        let same_host = login_page::origin_host(cx.origin)
+            .is_some_and(|host| host.eq_ignore_ascii_case(cx.host));
+        if !same_host {
+            return generic("cross-origin form");
+        }
+        let form = login_page::parse_login_form(cx.body);
+        let now = std::time::SystemTime::now();
+        // Shared user only; site users are managed per site, not
+        // self-service.
+        let Some(user) = self.shared.iter().find(|user| user.name == form.username) else {
+            // Unknown users cost one bcrypt verification too (timing),
+            // then share the login failure counter.
+            let _ = bcrypt::verify(&form.password, "$2b$04$eICVqSzojhQCO3YgsQyCneQZ9nyXKk1MfhH5IUuNdyUqKCmMfvtZ2");
+            self.reserve.record_failure(cx.source, std::time::Instant::now());
+            return generic("unknown user");
+        };
+        let totp_ok = !user.has_totp()
+            || self.verify_totp(&user.totp_secret, &form.code, unix_seconds_now());
+        let current_ok = bcrypt::verify(&form.password, &user.password).unwrap_or(false);
+        if !totp_ok || !current_ok {
+            self.reserve.record_failure(cx.source, std::time::Instant::now());
+            return generic("current credentials rejected");
+        }
+        if let Err(error) =
+            password::validate_change(true, &form.password, &form.new_password, &form.confirm)
+        {
+            return generic(&error.to_string());
+        }
+        if !self.cooldown.can_change(&user.name, std::time::Instant::now()) {
+            return generic("修改过于频繁，请稍后再试");
+        }
+        // The change itself is the runtime override below (the durable
+        // save rides the settings path); `apply` on a copy would be a
+        // silent no-op here.
+        // Runtime override: the effective hash changes now, so the
+        // fingerprint of every existing session for this user no longer
+        // matches — they are all invalid on their next request.
+        let Ok(new_hash) = bcrypt::hash(&form.new_password, bcrypt::DEFAULT_COST) else {
+            tracing::warn!("self-service rehash failed");
+            return generic("rehash failed");
+        };
+        self.password_overrides
+            .lock()
+            .expect("password overrides")
+            .insert(user.name.clone(), new_hash);
+        self.cooldown.mark_changed(&user.name, std::time::Instant::now());
+        tracing::info!(user = %user.name, source = %cx.source, "self-service password changed");
+        login_page::page_reply(
+            &page,
+            Some("密码已修改，请重新登录"),
+            false,
+            cx.host,
+            "/",
+        )
+    }
+
+    /// The effective bcrypt hash for a shared user, honoring the runtime
+    /// overrides from self-service changes (verification sites call this
+    /// instead of reading the snapshot's hash directly).
+    pub fn effective_shared_password(&self, name: &str) -> Option<String> {
+        let overrides = self.password_overrides.lock().expect("password overrides");
+        overrides
+            .get(name)
+            .cloned()
+            .or_else(|| self.shared.iter().find(|user| user.name == name).map(|u| u.password.clone()))
+    }
+
+    /// Runs `work` against the shared-user list with the runtime
+    /// password overrides applied (self-service changes take effect for
+    /// verification immediately, before the durable save).
+    fn with_password_overrides<T>(
+        &self,
+        work: impl FnOnce(&[AuthUser]) -> T,
+    ) -> T {
+        let overrides = self.password_overrides.lock().expect("password overrides");
+        if overrides.is_empty() {
+            return work(&self.shared);
+        }
+        let mut effective = self.shared.clone();
+        for user in &mut effective {
+            if let Some(hash) = overrides.get(&user.name) {
+                user.password.clone_from(hash);
+            }
+        }
+        work(&effective)
+    }
+
     /// The login POST: same-origin check, `next` restriction, then the
     /// credential lookup — site users and shared users; a TOTP shared
     /// user with the right password moves to the verification-code step
@@ -634,15 +766,21 @@ impl Authenticator {
             return LoginHit::SiteUser;
         }
         if site.shared_users
-            && let Some(user) = check_password(&self.shared, username, password)
+            && let Some(user) =
+                self.with_password_overrides(|shared| check_password(shared, username, password))
         {
             return LoginHit::Shared(user);
         }
         if site.shared_users {
-            let totp_user = self.shared.iter().find(|user| {
-                user.name == username
-                    && bcrypt::verify(password, &user.password).unwrap_or(false)
-                    && user.has_totp()
+            let totp_user = self.with_password_overrides(|shared| {
+                shared
+                    .iter()
+                    .find(|user| {
+                        user.name == username
+                            && bcrypt::verify(password, &user.password).unwrap_or(false)
+                            && user.has_totp()
+                    })
+                    .cloned()
             });
             if let Some(user) = totp_user {
                 return LoginHit::Code(user.name.clone());

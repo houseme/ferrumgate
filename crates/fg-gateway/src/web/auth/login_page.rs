@@ -324,6 +324,9 @@ pub struct LoginForm {
     pub username: String,
     pub password: String,
     pub code: String,
+    /// WP-24 self-service: the new password and its confirmation.
+    pub new_password: String,
+    pub confirm: String,
 }
 
 /// Parses an `application/x-www-form-urlencoded` body into the login
@@ -342,6 +345,8 @@ pub fn parse_login_form(body: &[u8]) -> LoginForm {
             "username" => form.username = value,
             "password" => form.password = value,
             "code" => form.code = value,
+            "new_password" => form.new_password = value,
+            "confirm" => form.confirm = value,
             _ => {}
         }
     }
