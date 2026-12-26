@@ -218,7 +218,6 @@ impl Authenticator {
             // the origin. The finish leg redeems the ticket at the
             // origin site (its own auth-path request).
             ("GET", "/oauth/start") => self.oauth_start(cx),
-            ("GET", "/oauth/callback") => self.oauth_callback(cx),
             _ => AuthPathReply::NotFound,
         }
     }
@@ -232,7 +231,7 @@ impl Authenticator {
             cx.query
                 .split('&')
                 .find_map(|pair| pair.split_once('=').filter(|(key, _)| *key == name))
-                .map(|(_, value)| value.to_owned())
+                .map(|(_, value)| login_page::decode_percent(value, false))
         };
         let Some(provider_key) = param("provider") else {
             return login_page::page_reply(
@@ -280,11 +279,11 @@ impl Authenticator {
         login_page::redirect_reply(&url, Vec::from([nonce_cookie]))
     }
 
-    /// `GET /oauth/callback`: verifies the state signature and nonce
-    /// consistency, exchanges the code, matches the allow list and
-    /// issues the ticket back to the origin. The async exchange runs in
-    /// the caller; this synchronous half handles everything before it.
-    fn oauth_callback(&self, cx: AuthCx<'_>) -> AuthPathReply {
+    /// The synchronous pre-check half of the callback (state signature,
+    /// nonce consumption) kept for reference; the async
+    /// [`Authenticator::oauth_callback_exchange`] is the live entry.
+    #[allow(dead_code)]
+    fn oauth_callback_precheck(&self, cx: AuthCx<'_>) -> AuthPathReply {
         let param = |name: &str| {
             cx.query
                 .split('&')
@@ -328,10 +327,151 @@ impl Authenticator {
             );
         }
         let _ = code;
-        // The async token/identity exchange happens in the wiring layer
-        // (it needs the HTTP client); here we acknowledge the verified
-        // callback with the page that explains the hand-off.
+        // The async token/identity exchange continues in
+        // [`Authenticator::oauth_callback_exchange`] (it awaits the
+        // provider HTTP calls); the dispatcher routes the callback there.
         login_page::page_reply(&LoginPage::default(), None, false, cx.host, &state.next)
+    }
+
+    /// The callback's async half: exchange the code for a token, fetch
+    /// the account identity, match the site's allow list, and issue a
+    /// 2-minute ticket that sends the browser back to the origin the
+    /// login started from (§3.3 第三方登录 3-4). Failures land on the
+    /// login page with a generic reason — the allow-list decision never
+    /// leaks which part refused.
+    pub async fn oauth_callback_exchange(
+        &self,
+        site: &AuthSite<'_>,
+        cx: AuthCx<'_>,
+    ) -> AuthPathReply {
+        let param = |name: &str| {
+            cx.query
+                .split('&')
+                .find_map(|pair| pair.split_once('=').filter(|(key, _)| *key == name))
+                .map(|(_, value)| login_page::decode_percent(value, false))
+        };
+        let page = LoginPage {
+            style: site.login_style.to_owned(),
+            ..LoginPage::default()
+        };
+        let Some(state_value) = param("state") else {
+            return login_page::page_reply(&page, Some("回调参数缺失"), false, cx.host, "/");
+        };
+        // The PKCE verifier is consumed together with the verification:
+        // a replayed callback has no entry.
+        let verifier = self
+            .pkce
+            .lock()
+            .expect("pkce table")
+            .remove(&state_value);
+        let Some(state) = crate::web::auth::oauth::state::verify_state(&self.secret, &state_value)
+        else {
+            return login_page::page_reply(&page, Some("回调签名无效"), false, cx.host, "/");
+        };
+        let Some(verifier) = verifier else {
+            return login_page::page_reply(&page, Some("回调已过期或重放"), false, cx.host, "/");
+        };
+        let Some(code) = param("code") else {
+            return login_page::page_reply(&page, Some("回调参数缺失"), false, cx.host, "/");
+        };
+        let Some(provider) = self.providers.iter().find(|p| p.key == state.provider) else {
+            return login_page::page_reply(&page, Some("未知的第三方登录"), false, cx.host, "/");
+        };
+        let redirect_uri = format!("https://{}{AUTH_PATH}/oauth/callback", cx.host);
+        let deny = |reason: &str| {
+            tracing::warn!(provider = %provider.key, reason, "oauth callback refused");
+            login_page::page_reply(&page, Some("第三方登录未通过"), false, cx.host, "/")
+        };
+        let token = match crate::web::auth::oauth::flow::exchange_token(
+            provider,
+            &code,
+            &redirect_uri,
+            Some(&verifier),
+        )
+        .await
+        {
+            Ok(token) => token,
+            Err(error) => return deny(&error),
+        };
+        let (primary, aliases) =
+            match crate::web::auth::oauth::flow::fetch_identity(provider, &token).await {
+                Ok(identity) => identity,
+                Err(error) => return deny(&error),
+            };
+        let mut ids = Vec::with_capacity(aliases.len() + 1);
+        ids.push(primary.clone());
+        ids.extend(aliases);
+        let allow: Vec<_> = site
+            .oauth_users
+            .iter()
+            .filter_map(|line| crate::web::auth::oauth::parse_allow_entry(line))
+            .collect();
+        if !crate::web::auth::oauth::identity_matches(&allow, &provider.key, &ids) {
+            return deny("allow list");
+        }
+        // Ticket bound to the origin; the origin site's /oauth/finish
+        // redeems it for a site session.
+        let ticket = self.tickets.issue(&format!("{}:{primary}", provider.key), &state.origin, SystemTime::now());
+        let target = format!(
+            "{}{AUTH_PATH}/oauth/finish?ticket={ticket}&next={}",
+            state.origin.trim_end_matches('/'),
+            login_page::encode_next(&state.next),
+        );
+        login_page::redirect_reply(&target, Vec::new())
+    }
+
+    /// `GET /oauth/finish` at the origin site: redeems the 2-minute
+    /// ticket (bound to this host) for a site session, then continues to
+    /// the remembered `next`. Visitors admitted this way carry a
+    /// third-party identity — they are authenticated for path rules but
+    /// not trusted for the WAF (WP-25 信任语义).
+    pub fn oauth_finish(&self, site: &AuthSite<'_>, cx: AuthCx<'_>) -> AuthPathReply {
+        let param = |name: &str| {
+            cx.query
+                .split('&')
+                .find_map(|pair| pair.split_once('=').filter(|(key, _)| *key == name))
+                .map(|(_, value)| value.to_owned())
+        };
+        let next = param("next").unwrap_or_else(|| "/".to_owned());
+        let Some(ticket) = param("ticket") else {
+            return login_page::page_reply(
+                &LoginPage {
+                    style: site.login_style.to_owned(),
+                    ..LoginPage::default()
+                },
+                Some("登录票据缺失"),
+                false,
+                cx.host,
+                "/",
+            );
+        };
+        let Some(identity) = self.tickets.redeem(&ticket, &format!("https://{}", cx.host), SystemTime::now())
+        else {
+            return login_page::page_reply(
+                &LoginPage {
+                    style: site.login_style.to_owned(),
+                    ..LoginPage::default()
+                },
+                Some("登录票据无效或已过期"),
+                false,
+                cx.host,
+                "/",
+            );
+        };
+        let value = crate::web::auth::session::issue(
+            &self.secret,
+            &identity,
+            cx.host,
+            crate::web::auth::session::Scope::Site,
+            "",
+            SystemTime::now(),
+        );
+        let cookie = format!(
+            "{}={value}; Path=/; HttpOnly; Max-Age={}",
+            site.cookie_name,
+            crate::web::auth::SESSION_TTL
+        );
+        login_page::redirect_reply(&next, Vec::from([(String::new(), cookie)]))
     }
 
     /// Whether the shared-user pool makes the verification-code box part
@@ -554,6 +694,8 @@ pub struct AuthSite<'a> {
     pub login_style: &'a str,
     pub login_branding: Option<&'a login_page::LoginBranding>,
     pub cookie_name: &'a str,
+    /// WP-25: the third-party allow list entries.
+    pub oauth_users: &'a [String],
 }
 
 /// The per-request authentication context (WP-24 batch 3): borrowed

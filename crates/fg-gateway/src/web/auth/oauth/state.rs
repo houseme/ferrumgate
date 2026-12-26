@@ -81,6 +81,8 @@ fn hex_value(byte: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
+    // injected debug test below
+
     use super::*;
 
     const SECRET: &[u8] = b"oauth-state-signing-secret";
@@ -194,4 +196,36 @@ mod tests {
         // The current version passes.
         assert!(verify_state(SECRET, &sign_state(SECRET, &sample())).is_some());
     }
+}
+#[test]
+fn debug_state_roundtrip_with_encoded_dot() {
+    use crate::web::auth::oauth::state::{sign_state, verify_state, OAuthState};
+    use crate::web::auth::login_page::decode_percent;
+    let secret = b"oauth-secret";
+    let state = OAuthState {
+        provider: "github".to_owned(),
+        origin: "https://app.test".to_owned(),
+        scope: String::new(),
+        next: "/dash".to_owned(),
+        nonce: "6825c17da8506f267b63cd6a898aede".to_owned(),
+        v: 1,
+    };
+    let signed = sign_state(secret, &state);
+    println!("signed: {signed}");
+    // Percent-encode like the authorize URL does (NON_ALPHANUMERIC).
+    let encoded: String = signed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_string()
+            } else {
+                format!("%{:02X}", c as u32)
+            }
+        })
+        .collect();
+    println!("encoded: {encoded}");
+    let decoded = decode_percent(&encoded, false);
+    println!("decoded: {decoded}");
+    assert_eq!(decoded, signed, "percent round-trip");
+    assert!(verify_state(secret, &decoded).is_some(), "verify after decode");
 }

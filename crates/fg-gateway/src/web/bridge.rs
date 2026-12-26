@@ -312,9 +312,13 @@ fn compile_wp23_options(
     if site.basic_auth && site.users.is_empty() {
         errors.push(format!("site {label}: basicAuth 需要至少一个用户（users）"));
     }
-    if site.web_auth && site.users.is_empty() && !site.shared_users {
+    if site.web_auth
+        && site.users.is_empty()
+        && !site.shared_users
+        && site.oauth_users.is_empty()
+    {
         errors.push(format!(
-            "site {label}: webAuth 需要至少一个用户（users）或开启共享用户（sharedUsers）"
+            "site {label}: webAuth 需要至少一个用户（users）、开启共享用户（sharedUsers）或第三方登录允许列表（oauthUsers）"
         ));
     }
     crate::config::SiteProxyOptions {
@@ -349,6 +353,7 @@ fn compile_wp23_options(
         login_style: site.login_style.clone(),
         login_branding: site.login_branding.clone().map(Arc::new),
         cookie_name: crate::web::auth::session::cookie_name("main", &site.key),
+        oauth_users: site.oauth_users.clone(),
         forward_auth: compile_forward_auth(site, label, errors),
         trust_auth_users: site.trust_auth_users,
         // WP-26 access: the fields live on the site model (WP-22 shape

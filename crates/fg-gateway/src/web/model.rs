@@ -361,6 +361,10 @@ pub struct Site {
     pub shared_users: bool,
     /// Login page style override (loginStyle).
     pub login_style: String,
+    /// WP-25: third-party login allow list `provider:identity` lines
+    /// (`provider:*` admits any account of that provider); aliases such as
+    /// the GitHub numeric id or the OIDC sub match too.
+    pub oauth_users: Vec<String>,
     /// Optional plain-text heading and description for this site's login form.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login_branding: Option<LoginBranding>,
@@ -482,6 +486,7 @@ impl Default for Site {
             users: Vec::new(),
             shared_users: false,
             login_style: String::new(),
+            oauth_users: Vec::new(),
             login_branding: None,
             forward_auth: None,
             trust_auth_users: false,

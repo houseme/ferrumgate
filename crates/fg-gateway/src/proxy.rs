@@ -831,6 +831,7 @@ impl Proxy {
                         let login_style = options.login_style.clone();
                         let login_branding = options.login_branding.clone();
                         let cookie_name = options.cookie_name.clone();
+                        let oauth_users = options.oauth_users.clone();
                         let host = host.into_owned();
                         return match password_job(move || {
                             let site = AuthSite {
@@ -839,6 +840,7 @@ impl Proxy {
                                 login_style: &login_style,
                                 login_branding: login_branding.as_deref(),
                                 cookie_name: &cookie_name,
+                                oauth_users: &oauth_users,
                             };
                             authenticator
                                 .handle_auth_path(&site, auth_cx(&parts, &host, peer.ip(), &bytes))
@@ -855,8 +857,22 @@ impl Proxy {
                         login_style: &options.login_style,
                         login_branding: options.login_branding.as_deref(),
                         cookie_name: &options.cookie_name,
+                        oauth_users: &options.oauth_users,
                     };
                     let cx = auth_cx(&parts, &host, peer.ip(), &[]);
+                    // WP-25: the OAuth callback awaits the provider
+                    // exchange (token + identity) before any reply; the
+                    // finish leg and everything else stay synchronous.
+                    if cx.method == "GET" && cx.path.ends_with("/oauth/callback") {
+                        return auth_reply(
+                            self.authenticator
+                                .oauth_callback_exchange(&site, cx)
+                                .await,
+                        );
+                    }
+                    if cx.method == "GET" && cx.path.ends_with("/oauth/finish") {
+                        return auth_reply(self.authenticator.oauth_finish(&site, cx));
+                    }
                     return auth_reply(self.authenticator.handle_auth_path(&site, cx));
                 }
                 if let Some(response) = self
@@ -2555,3 +2571,11 @@ mod wp25_ext;
 #[cfg(test)]
 #[path = "../../../tests/gateway/wp26_access.rs"]
 mod wp26_access;
+
+// WP-25 batch 3: the OAuth three-stage flow end-to-end — mock provider,
+// signed state + PKCE start, callback exchange with the allow list, and
+// the ticket finish leg issuing the site session
+// (`tests/gateway/wp25_oauth.rs`).
+#[cfg(test)]
+#[path = "../../../tests/gateway/wp25_oauth.rs"]
+mod wp25_oauth;

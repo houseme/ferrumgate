@@ -413,7 +413,7 @@ pub fn encode_next(target: &str) -> String {
 
 /// Percent-decodes one component. `plus_as_space` follows the form
 /// encoding (`+` = space) for bodies; query values keep their `+`.
-fn decode_percent(value: &str, plus_as_space: bool) -> String {
+pub(crate) fn decode_percent(value: &str, plus_as_space: bool) -> String {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;

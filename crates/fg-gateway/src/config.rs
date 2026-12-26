@@ -186,6 +186,8 @@ pub(crate) struct SiteProxyOptions {
     /// (`gately_site_<hash>`), compiled by the webservice bridge. Empty
     /// on the TOML path (no web auth there).
     pub cookie_name: String,
+    /// WP-25: the third-party login allow list (provider:identity).
+    pub oauth_users: Vec<String>,
     /// WP-25: forward authentication — a bodyless sub-request per
     /// authenticated request; the visitor's 401 answers come straight
     /// from the auth service. None = not configured.
@@ -231,6 +233,7 @@ impl Default for SiteProxyOptions {
             login_style: String::new(),
             login_branding: None,
             cookie_name: String::new(),
+            oauth_users: Vec::new(),
             forward_auth: None,
             trust_auth_users: false,
             access: None,
