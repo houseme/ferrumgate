@@ -40,6 +40,7 @@ type HttpsClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 pub struct OutboundHttp {
     client: HttpsClient,
     timeout: Duration,
+    body_cap: usize,
 }
 
 impl OutboundHttp {
@@ -56,7 +57,17 @@ impl OutboundHttp {
         let client = Client::builder(TokioExecutor::new())
             .retry_canceled_requests(false)
             .build(https);
-        Ok(Self { client, timeout })
+        Ok(Self {
+            client,
+            timeout,
+            body_cap: MAX_BODY_BYTES,
+        })
+    }
+
+    /// 响应体上限不同的客户端（WP-26 GeoIP 数据库下载最大 257 MiB）。
+    pub fn with_body_cap(mut self, cap: usize) -> Self {
+        self.body_cap = cap;
+        self
     }
 
     /// 地址族受限的出站客户端（WP-32 签发网络）：`ipv6_only` 把本机绑定到
@@ -79,7 +90,11 @@ impl OutboundHttp {
         let client = Client::builder(TokioExecutor::new())
             .retry_canceled_requests(false)
             .build(https);
-        Ok(Self { client, timeout })
+        Ok(Self {
+            client,
+            timeout,
+            body_cap: MAX_BODY_BYTES,
+        })
     }
 
     /// Reuses the same connector and connection pool with a per-request deadline.
@@ -90,6 +105,7 @@ impl OutboundHttp {
         Arc::new(Self {
             client: self.client.clone(),
             timeout,
+            body_cap: self.body_cap,
         })
     }
 
@@ -127,7 +143,7 @@ impl OutboundHttp {
                 .get("retry-after")
                 .and_then(parse_retry_after);
             response_headers = Some((status, retry_after));
-            Limited::new(response.into_body(), MAX_BODY_BYTES)
+            Limited::new(response.into_body(), self.body_cap)
                 .collect()
                 .await
                 .map(|body| body.to_bytes())

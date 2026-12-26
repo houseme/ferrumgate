@@ -100,6 +100,9 @@ impl Generation {
                 if let Some(registry) = guard.web_ip_lists.clone() {
                     proxy = proxy.with_list_registry(registry);
                 }
+                if let Some(geoip) = guard.web_geoip.clone() {
+                    proxy = proxy.with_geoip_holder(geoip);
+                }
                 #[cfg(feature = "waf")]
                 {
                     proxy.waf = guard.waf.clone();
@@ -231,6 +234,9 @@ pub struct GuardOptions {
     /// WP-26 ipLists: the shared subscription registry every generation
     /// reads; the refresh loop fills it (None = no feeds configured).
     pub web_ip_lists: Option<Arc<fg_net::ip_list::Registry>>,
+    /// WP-26 GeoIP: the shared database holder (None = the feature is
+    /// off; an absent file simply leaves it empty).
+    pub web_geoip: Option<Arc<fg_net::geoip::GeoIpHolder>>,
     pub observe_web_auth_failures: bool,
     #[cfg(feature = "waf")]
     pub waf: Option<Arc<crate::WafRuntime>>,
@@ -250,6 +256,9 @@ pub struct ManagementReady {
     /// WP-26 ipLists: the live subscription registry the refresh loops
     /// fill; the management API's manual refresh shares it.
     pub web_ip_lists: Option<Arc<fg_net::ip_list::Registry>>,
+    /// WP-26 GeoIP: the live database holder — the import endpoints
+    /// swap it and the data plane reads it per request.
+    pub web_geoip: Option<Arc<fg_net::geoip::GeoIpHolder>>,
 }
 
 /// DNS certificate lookup in the current directory configuration generation.
@@ -519,6 +528,7 @@ async fn serve_management_only_until(
             portforward_bans_active: false,
             web_bans_active: false,
             web_ip_lists: None,
+            web_geoip: None,
         })
         .is_err()
     {
@@ -653,6 +663,18 @@ async fn serve_gateway(
         .web_bans
         .filter(|_| directory_config && http_addr.is_some());
     let web_bans_active = guard.web_bans.is_some();
+    // WP-26 GeoIP: one holder serves every generation; the file beside
+    // the config primes it, the import endpoints swap it.
+    let geoip_holder = Arc::new(fg_net::geoip::GeoIpHolder::new());
+    if let Some(config_dir) = &config.config_dir
+        && geoip_holder
+            .load(&config_dir.join("geoip.mmdb"))
+            .is_ok()
+    {
+        tracing::info!("geoip database loaded");
+    }
+    guard.web_geoip = Some(geoip_holder);
+
     // WP-26 ipLists: one shared registry serves every generation; the
     // caches prime it for the restart case, the loop keeps it current.
     if let Some(config_dir) = config.config_dir.clone()
@@ -911,6 +933,7 @@ async fn serve_gateway(
             portforward_bans_active,
             web_bans_active,
             web_ip_lists: guard.web_ip_lists.clone(),
+            web_geoip: guard.web_geoip.clone(),
         });
     }
 

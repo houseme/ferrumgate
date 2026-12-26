@@ -272,7 +272,9 @@ pub(crate) struct Proxy {
     list_registry: Arc<fg_net::ip_list::Registry>,
     /// WP-26: the opened GeoIP database the country filter queries;
     /// None (no database) disables the filter entirely.
-    geoip: Option<Arc<fg_net::geoip::GeoIp>>,
+    /// WP-26 GeoIP: the shared database holder — the management import
+    /// swaps it live, every access decision reads a snapshot.
+    geoip: Option<Arc<fg_net::geoip::GeoIpHolder>>,
     /// WP-26: the knock grants registered by authenticated visitors
     /// (entry page / automatic renewal); None admits everyone.
     knock_grants: Option<Arc<crate::web::access::knock::KnockGrants>>,
@@ -369,7 +371,10 @@ impl Proxy {
 
     /// Attaches the opened GeoIP database (WP-26 country filtering).
     #[allow(dead_code)]
-    pub(crate) fn with_geoip(mut self, geoip: Arc<fg_net::geoip::GeoIp>) -> Self {
+    pub(crate) fn with_geoip_holder(
+        mut self,
+        geoip: Arc<fg_net::geoip::GeoIpHolder>,
+    ) -> Self {
         self.geoip = Some(geoip);
         self
     }
@@ -764,7 +769,10 @@ impl Proxy {
                         })
                         .unwrap_or(true),
                     &|ip: std::net::IpAddr| {
-                        self.geoip.as_ref().and_then(|geo| geo.country(ip))
+                        self.geoip
+                            .as_ref()
+                            .and_then(|holder| holder.get())
+                            .and_then(|geo| geo.country(ip))
                     },
                     &contains,
                 ) {

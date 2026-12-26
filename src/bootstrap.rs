@@ -647,6 +647,7 @@ fn mount_directory_routes(
     direct_admin: Option<(Arc<SettingsState>, Arc<AccountManager>)>,
     portforward_readings: portforward_admin::RuntimeReadings,
     ip_lists: Option<std::sync::Arc<fg_net::ip_list::Registry>>,
+    geoip: Option<std::sync::Arc<fg_net::geoip::GeoIpHolder>>,
 ) -> ApiRouter {
     let router = nginx_import::mount(router, store.clone());
     let router = web_admin::mount(
@@ -655,6 +656,82 @@ fn mount_directory_routes(
         preview_key,
         guarded_data_plane.clone(),
     );
+    // WP-26 GeoIP: status/upload/download/delete plus the public
+    // lookup; the holder is the gateway's live one so an import takes
+    // effect immediately.
+    let geoip_admin = std::sync::Arc::new(
+        fg_gateway::web::access::geoip::GeoIpAdminState {
+            config_dir: store.dir().to_path_buf(),
+            holder: geoip,
+        },
+    );
+    let (geoip_status, geoip_remove, geoip_upload, geoip_download, geoip_lookup) = (
+        geoip_admin.clone(),
+        geoip_admin.clone(),
+        geoip_admin.clone(),
+        geoip_admin.clone(),
+        geoip_admin,
+    );
+    let router = router
+        .route(
+            Method::GET,
+            "/api/webservice/geoip",
+            "Show the imported GeoIP database state",
+            move || async move {
+                fg_gateway::web::access::geoip::geoip_status(geoip_status).await
+            },
+        )
+        .route(
+            Method::DELETE,
+            "/api/webservice/geoip",
+            "Remove the imported GeoIP database",
+            move || async move {
+                fg_gateway::web::access::geoip::geoip_remove(geoip_remove).await
+            },
+        )
+        .route(
+            Method::POST,
+            "/api/webservice/geoip/download",
+            "Import a GeoIP database from a URL",
+            move |body: Bytes| async move {
+                fg_gateway::web::access::geoip::geoip_download(geoip_download, body).await
+            },
+        )
+        .route(
+            Method::GET,
+            "/api/geoip/lookup",
+            "Look an IP up in the local GeoIP database",
+            move |request: axum::extract::Request| async move {
+                let query = request
+                    .uri()
+                    .query()
+                    .map(str::to_owned);
+                fg_gateway::web::access::geoip::geoip_lookup(geoip_lookup, query).await
+            },
+        );
+    let router = router.upload_route(
+        Method::POST,
+        "/api/webservice/geoip/upload",
+        "Import a GeoIP database (.mmdb, .gz, .tar.gz)",
+        fg_gateway::web::access::geoip::MAX_UPLOAD_BYTES as u64,
+        move |request: axum::extract::Request| async move {
+            let bytes = http_body_util::BodyExt::collect(request.into_body()).await;
+            match bytes {
+                Ok(collected) => {
+                    fg_gateway::web::access::geoip::geoip_upload(
+                        geoip_upload,
+                        collected.to_bytes(),
+                    )
+                    .await
+                }
+                Err(_) => axum::response::IntoResponse::into_response((
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({"error": "上传内容读取失败"})),
+                )),
+            }
+        },
+    );
+
     // WP-26 access management: the ip-list and share-link CRUD; the
     // registry is the gateway's live one so a manual refresh lands
     // immediately. The routes go through ApiRouter::route so the API's
@@ -672,6 +749,13 @@ fn mount_directory_routes(
         access_admin.clone(),
         access_admin.clone(),
     );
+    let (lists_enable, lists_copy, lists_order, lists_batch_enable, lists_batch_delete) = (
+        access_admin.clone(),
+        access_admin.clone(),
+        access_admin.clone(),
+        access_admin.clone(),
+        access_admin.clone(),
+    );
     let (links_all, links_create, links_replace, links_remove) = (
         access_admin.clone(),
         access_admin.clone(),
@@ -681,7 +765,7 @@ fn mount_directory_routes(
     let router = router
         .route(
             Method::GET,
-            "/api/webservice/ip-lists",
+            "/api/webservice/iplists",
             "List the subscription ip lists",
             move || async move {
                 fg_gateway::web::access::admin::lists_all(lists_all).await
@@ -689,7 +773,7 @@ fn mount_directory_routes(
         )
         .route(
             Method::POST,
-            "/api/webservice/ip-lists",
+            "/api/webservice/iplists",
             "Create a subscription ip list",
             move |body: Bytes| async move {
                 fg_gateway::web::access::admin::lists_create(lists_create, body).await
@@ -697,7 +781,7 @@ fn mount_directory_routes(
         )
         .route(
             Method::PUT,
-            "/api/webservice/ip-lists/{key}",
+            "/api/webservice/iplists/{key}",
             "Replace a subscription ip list",
             move |path: axum::extract::Path<String>, body: Bytes| async move {
                 fg_gateway::web::access::admin::lists_replace(lists_replace, path, body).await
@@ -705,7 +789,7 @@ fn mount_directory_routes(
         )
         .route(
             Method::DELETE,
-            "/api/webservice/ip-lists/{key}",
+            "/api/webservice/iplists/{key}",
             "Remove a subscription ip list",
             move |path: axum::extract::Path<String>| async move {
                 fg_gateway::web::access::admin::lists_remove(lists_remove, path).await
@@ -713,10 +797,52 @@ fn mount_directory_routes(
         )
         .route(
             Method::POST,
-            "/api/webservice/ip-lists/{key}/refresh",
+            "/api/webservice/iplists/{key}/refresh",
             "Download one subscription ip list immediately",
             move |path: axum::extract::Path<String>| async move {
                 fg_gateway::web::access::admin::lists_refresh(lists_refresh, path).await
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/webservice/iplists/{key}/enable",
+            "Stage a subscription ip list activation",
+            move |path: axum::extract::Path<String>, body: Bytes| async move {
+                fg_gateway::web::access::admin::lists_enable(lists_enable, path, body).await
+            },
+        )
+        .route(
+            Method::POST,
+            "/api/webservice/iplists/{key}/copy",
+            "Copy a subscription ip list as a disabled entry",
+            move |path: axum::extract::Path<String>| async move {
+                fg_gateway::web::access::admin::lists_copy(lists_copy, path).await
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/webservice/iplists-order",
+            "Order subscription ip list entries",
+            move |body: Bytes| async move {
+                fg_gateway::web::access::admin::lists_order(lists_order, body).await
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/webservice/iplists-enable",
+            "Stage subscription ip list activation in bulk",
+            move |body: Bytes| async move {
+                fg_gateway::web::access::admin::lists_batch_enable(lists_batch_enable, body)
+                    .await
+            },
+        )
+        .route(
+            Method::POST,
+            "/api/webservice/iplists-delete",
+            "Delete subscription ip lists in bulk",
+            move |body: Bytes| async move {
+                fg_gateway::web::access::admin::lists_batch_delete(lists_batch_delete, body)
+                    .await
             },
         )
         .route(
@@ -886,8 +1012,17 @@ pub(crate) fn export_api_docs(
         )
         .with_settings(settings.clone(), accounts.clone(), None);
     let router = mount_restart_route(router, RestartTrigger::default());
-    let router =
-        mount_directory_routes(router, &store, None, None, None, None, Default::default(), None);
+    let router = mount_directory_routes(
+        router,
+        &store,
+        None,
+        None,
+        None,
+        None,
+        Default::default(),
+        None,
+        None,
+    );
     let router = mount_api_docs_modules(router, &store, &settings, modules)?;
     let router = fg_admin::update::mount_cached_state(
         router,
@@ -1345,6 +1480,7 @@ impl ManagementService {
                     startup_listeners: ready.portforward_startup_listeners,
                 },
                 ready.web_ip_lists.clone(),
+                ready.web_geoip.clone(),
             )
         } else {
             router

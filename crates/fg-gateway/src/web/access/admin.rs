@@ -47,7 +47,7 @@ fn persist_config(dir: &std::path::Path, config: &crate::web::model::FileConfig)
     std::fs::rename(&temp, &path).map_err(|error| error.to_string())
 }
 
-fn reply(status: StatusCode, body: Value) -> hyper::Response<axum::body::Body> {
+pub(crate) fn reply(status: StatusCode, body: Value) -> hyper::Response<axum::body::Body> {
     let mut response = hyper::Response::new(axum::body::Body::from(body.to_string()));
     *response.status_mut() = status;
     response
@@ -56,7 +56,7 @@ fn reply(status: StatusCode, body: Value) -> hyper::Response<axum::body::Body> {
     response
 }
 
-fn error(status: StatusCode, message: &str) -> hyper::Response<axum::body::Body> {
+pub(crate) fn error(status: StatusCode, message: &str) -> hyper::Response<axum::body::Body> {
     reply(status, json!({ "error": message }))
 }
 
@@ -193,6 +193,163 @@ pub async fn lists_refresh(state: std::sync::Arc<AccessAdminState>, path: Path<S
             },
         }),
     )
+}
+
+/// `PUT /iplists/{key}/enable` — body `{"enable": bool}`.
+pub async fn lists_enable(
+    state: std::sync::Arc<AccessAdminState>,
+    path: Path<String>,
+    body: Bytes,
+) -> hyper::Response<axum::body::Body> {
+    let Ok(request) = serde_json::from_slice::<EnableRequest>(&body) else {
+        return error(StatusCode::BAD_REQUEST, "启用请求格式无效");
+    };
+    let mut config = read_config(&state.config_dir);
+    let Some(entry) = config
+        .settings
+        .ip_lists
+        .iter_mut()
+        .find(|list| list.key == path.as_str())
+    else {
+        return error(StatusCode::NOT_FOUND, "订阅列表不存在");
+    };
+    entry.enable = request.enable;
+    match persist_config(&state.config_dir, &config) {
+        Ok(()) => reply(StatusCode::OK, json!({"ok": true})),
+        Err(text) => error(StatusCode::INTERNAL_SERVER_ERROR, &text),
+    }
+}
+
+/// `POST /iplists/{key}/copy` — duplicates the entry as a disabled
+/// copy with a fresh key.
+pub async fn lists_copy(
+    state: std::sync::Arc<AccessAdminState>,
+    path: Path<String>,
+) -> hyper::Response<axum::body::Body> {
+    let mut config = read_config(&state.config_dir);
+    let index = config
+        .settings
+        .ip_lists
+        .iter()
+        .position(|list| list.key == path.as_str());
+    let Some(index) = index else {
+        return error(StatusCode::NOT_FOUND, "订阅列表不存在");
+    };
+    let mut copy = config.settings.ip_lists[index].clone();
+    copy.key = format!("{}-copy-{}", copy.key, &token()[..6]);
+    copy.name = format!("{} (副本)", copy.name);
+    copy.enable = false;
+    config.settings.ip_lists.insert(index + 1, copy);
+    match persist_config(&state.config_dir, &config) {
+        Ok(()) => reply(StatusCode::CREATED, json!({"ok": true})),
+        Err(text) => error(StatusCode::INTERNAL_SERVER_ERROR, &text),
+    }
+}
+
+/// `PUT /iplists-order` — body `{"keys": [...]}`; keys not mentioned
+/// keep their relative order behind the reordered ones.
+pub async fn lists_order(
+    state: std::sync::Arc<AccessAdminState>,
+    body: Bytes,
+) -> hyper::Response<axum::body::Body> {
+    let Ok(request) = serde_json::from_slice::<OrderRequest>(&body) else {
+        return error(StatusCode::BAD_REQUEST, "排序请求格式无效");
+    };
+    let mut config = read_config(&state.config_dir);
+    let lists = &mut config.settings.ip_lists;
+    let mut ordered = Vec::with_capacity(lists.len());
+    for key in &request.keys {
+        let Some(position) = lists.iter().position(|list| &list.key == key) else {
+            return error(StatusCode::NOT_FOUND, &format!("订阅列表 {key:?} 不存在"));
+        };
+        ordered.push(lists.remove(position));
+    }
+    // 未提及的条目按原相对顺序排在提及项之后。
+    ordered.append(lists);
+    *lists = ordered;
+    match persist_config(&state.config_dir, &config) {
+        Ok(()) => reply(StatusCode::OK, json!({"ok": true})),
+        Err(text) => error(StatusCode::INTERNAL_SERVER_ERROR, &text),
+    }
+}
+
+/// `PUT /iplists-enable` — batch enable/disable.
+pub async fn lists_batch_enable(
+    state: std::sync::Arc<AccessAdminState>,
+    body: Bytes,
+) -> hyper::Response<axum::body::Body> {
+    let Ok(request) = serde_json::from_slice::<BatchEnableRequest>(&body) else {
+        return error(StatusCode::BAD_REQUEST, "批量启用请求格式无效");
+    };
+    let mut config = read_config(&state.config_dir);
+    let mut changed = 0usize;
+    for key in &request.keys {
+        if let Some(entry) = config
+            .settings
+            .ip_lists
+            .iter_mut()
+            .find(|list| &list.key == key)
+        {
+            entry.enable = request.enable;
+            changed += 1;
+        }
+    }
+    if changed != request.keys.len() {
+        return error(StatusCode::NOT_FOUND, "部分订阅列表不存在");
+    }
+    match persist_config(&state.config_dir, &config) {
+        Ok(()) => reply(StatusCode::OK, json!({"ok": true, "changed": changed})),
+        Err(text) => error(StatusCode::INTERNAL_SERVER_ERROR, &text),
+    }
+}
+
+/// `POST /iplists-delete` — batch removal.
+pub async fn lists_batch_delete(
+    state: std::sync::Arc<AccessAdminState>,
+    body: Bytes,
+) -> hyper::Response<axum::body::Body> {
+    let Ok(request) = serde_json::from_slice::<KeysRequest>(&body) else {
+        return error(StatusCode::BAD_REQUEST, "批量删除请求格式无效");
+    };
+    let mut config = read_config(&state.config_dir);
+    let before = config.settings.ip_lists.len();
+    config
+        .settings
+        .ip_lists
+        .retain(|list| !request.keys.contains(&list.key));
+    if config.settings.ip_lists.len() == before {
+        // Nothing removed means every key was unknown.
+        return error(StatusCode::NOT_FOUND, "订阅列表不存在");
+    }
+    match persist_config(&state.config_dir, &config) {
+        Ok(()) => reply(StatusCode::OK, json!({"ok": true})),
+        Err(text) => error(StatusCode::INTERNAL_SERVER_ERROR, &text),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnableRequest {
+    enable: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrderRequest {
+    keys: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchEnableRequest {
+    keys: Vec<String>,
+    enable: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeysRequest {
+    keys: Vec<String>,
 }
 
 /// The site whose share links the API manages: the first enabled

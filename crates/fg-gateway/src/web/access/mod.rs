@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 pub mod path_rules;
+pub mod geoip;
 pub mod share_link;
 pub mod admin;
 pub mod knock;
