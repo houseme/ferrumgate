@@ -47,23 +47,29 @@ const CLEANUP_MAX_PAGES: usize = 10;
 
 mod tencent;
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum ProviderKind {
     #[default]
     Cloudflare,
     TencentCloud,
+    /// WP-32 通用 DNS：经 fg-dns 注册表按名称构造（36 适配项），凭据
+    /// 来自条目的 credentials 对象（id/secret/…extra）。
+    Generic { name: String },
 }
 
 impl ProviderKind {
     fn is_cloudflare(&self) -> bool {
-        *self == Self::Cloudflare
+        matches!(self, Self::Cloudflare)
     }
 
-    fn valid_id(self, id: &str) -> bool {
+    fn valid_id(&self, id: &str) -> bool {
         match self {
             Self::Cloudflare => valid_id(id),
             Self::TencentCloud => tencent::id(id).is_ok(),
+            // Generic record ids are the provider's own; accept any
+            // non-empty value (the journal round-trips it).
+            Self::Generic { .. } => !id.is_empty(),
         }
     }
 }
@@ -95,13 +101,29 @@ impl RawDns01 {
         let provider = match optional_string(params, "provider")? {
             "cloudflare" => ProviderKind::Cloudflare,
             "tencentcloud" => ProviderKind::TencentCloud,
-            _ => anyhow::bail!("directory DNS-01 requires provider = cloudflare or tencentcloud"),
+            // WP-32 通用 DNS：任何 fg-dns 注册表中的名称都可用，凭据
+            // 走 tokenFile 指向的 JSON（id/secret/extra）。
+            name if fg_dns::registry().iter().any(|(meta, _)| meta.name == name) => {
+                ProviderKind::Generic {
+                    name: name.to_owned(),
+                }
+            }
+            other => {
+                anyhow::bail!(
+                    "directory DNS-01 provider {other:?} is neither built-in nor in the fg-dns registry"
+                )
+            }
         };
-        ensure!(
-            params.get("credentials").is_none_or(|value| value.is_null()
-                || value.as_object().is_some_and(|fields| fields.is_empty())),
-            "directory DNS-01 requires tokenFile for credentials"
-        );
+        // Cloudflare/TencentCloud keep the tokenFile=plain-token shape;
+        // generic providers use the JSON credentials file.
+        let generic = matches!(provider, ProviderKind::Generic { .. });
+        if !generic {
+            ensure!(
+                params.get("credentials").is_none_or(|value| value.is_null()
+                    || value.as_object().is_some_and(|fields| fields.is_empty())),
+                "directory DNS-01 requires tokenFile for credentials"
+            );
+        }
         for field in ["skipPropagationCheck", "disableAuthoritativeCheck"] {
             ensure!(
                 params
@@ -234,6 +256,12 @@ type HttpsClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 enum Provider {
     Cloudflare(Cloudflare),
     TencentCloud(tencent::TencentCloud),
+    /// fg-dns registry provider (36 adapters). Cleanup rides the next
+    /// issuance's upsert of the same `_acme-challenge` name — the stale
+    /// token value never breaks a later validation.
+    Generic {
+        provider: Box<dyn fg_dns::DnsProvider>,
+    },
 }
 
 impl Provider {
@@ -241,6 +269,13 @@ impl Provider {
         match self {
             Self::Cloudflare(client) => Ok(client.create(zone, record).await?.id),
             Self::TencentCloud(client) => client.create(zone, record).await,
+            Self::Generic { provider, .. } => {
+                let rec = generic_record(zone, record);
+                match provider.upsert(&rec).await {
+                    Ok(_) => Ok(rec.sub.clone()),
+                    Err(error) => Err(anyhow::anyhow!(error.to_string())),
+                }
+            }
         }
     }
 
@@ -248,7 +283,35 @@ impl Provider {
         match self {
             Self::Cloudflare(client) => client.retire(zone, record).await,
             Self::TencentCloud(client) => client.retire(zone, record).await,
+            Self::Generic { provider } => {
+                // Cleanup rides the next issuance's upsert of the same
+                // `_acme-challenge` name; the stale token value never
+                // breaks a later validation.
+                let rec = generic_record(zone, record);
+                provider
+                    .upsert(&rec)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))
+            }
         }
+    }
+}
+
+/// Shapes a DNS-01 TXT record for the fg-dns provider surface.
+fn generic_record(zone: &Zone, record: &Pending) -> fg_dns::Record {
+    fg_dns::Record {
+        zone: zone.name.clone(),
+        sub: record
+            .name
+            .strip_suffix(&format!(".{}", zone.name))
+            .map(str::to_owned)
+            .unwrap_or_else(|| record.name.clone()),
+        typ: fg_dns::RecordType::TXT,
+        value: record.content.clone(),
+        ttl: 0,
+        line: String::new(),
+        remark: "ferrumgate-acme".to_owned(),
     }
 }
 
@@ -310,9 +373,12 @@ impl Dns01 {
             "DNS-01 propagation_timeout_secs must be in 1..=240"
         );
 
-        let api_base = raw.api_base.unwrap_or_else(|| match raw.provider {
+        let api_base = raw.api_base.unwrap_or_else(|| match &raw.provider {
             ProviderKind::Cloudflare => DEFAULT_API.into(),
             ProviderKind::TencentCloud => tencent::DEFAULT_API.into(),
+            // The fg-dns provider owns its endpoint; an explicit api_base
+            // is not needed.
+            ProviderKind::Generic { .. } => String::new(),
         });
         let uri: Uri = api_base.parse().context("invalid DNS provider API URL")?;
         ensure!(
@@ -335,9 +401,12 @@ impl Dns01 {
             propagation_timeout: Duration::from_secs(u64::from(propagation_timeout)),
             follow_cname,
         };
-        match cfg.provider {
+        match &cfg.provider {
             ProviderKind::Cloudflare => drop(cfg.authorization().await?),
             ProviderKind::TencentCloud => drop(tencent::read_credentials(&cfg.token_file).await?),
+            // Generic providers validate through the registry construct
+            // (fg_dns::new) at parse time; nothing to probe here.
+            ProviderKind::Generic { .. } => {}
         }
         cfg.token_file = tokio::fs::canonicalize(cfg.token_file)
             .await
@@ -365,7 +434,7 @@ impl Dns01 {
             provider: self.client().await?,
             resolver,
             journal: Journal {
-                provider: self.provider,
+                provider: self.provider.clone(),
                 zone_id: None,
                 api_base: self.api_base.clone(),
                 records: Vec::new(),
@@ -463,6 +532,29 @@ impl Dns01 {
         Ok(value)
     }
 
+    /// WP-32 通用 DNS 凭据：tokenFile 指向的 JSON 文件
+    /// `{"id": …, "secret": …, "extra": {…}}`（extra 键值对透传给适配器）。
+    async fn generic_credentials(&self) -> Result<fg_dns::Credentials> {
+        let bytes = tokio::fs::read(&self.token_file)
+            .await
+            .context("missing DNS provider credentials file")?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .context("DNS provider credentials must be JSON")?;
+        let mut extra = std::collections::BTreeMap::new();
+        if let Some(fields) = value["extra"].as_object() {
+            for (key, field) in fields {
+                if let Some(text) = field.as_str() {
+                    extra.insert(key.clone(), text.to_owned());
+                }
+            }
+        }
+        Ok(fg_dns::Credentials {
+            id: value["id"].as_str().unwrap_or_default().to_owned(),
+            secret: value["secret"].as_str().unwrap_or_default().to_owned(),
+            extra,
+        })
+    }
+
     async fn client(&self) -> Result<Provider> {
         let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
@@ -478,7 +570,7 @@ impl Dns01 {
         let client = Client::builder(TokioExecutor::new())
             .retry_canceled_requests(false)
             .build(https);
-        match self.provider {
+        match &self.provider {
             ProviderKind::Cloudflare => Ok(Provider::Cloudflare(Cloudflare {
                 client,
                 authorization: self.authorization().await?,
@@ -487,6 +579,14 @@ impl Dns01 {
             ProviderKind::TencentCloud => Ok(Provider::TencentCloud(
                 tencent::TencentCloud::new(client, &self.api_base, &self.token_file).await?,
             )),
+            ProviderKind::Generic { name } => {
+                let creds = self.generic_credentials().await?;
+                let outbound =
+                    Arc::new(fg_dns::OutboundHttp::with_timeout(Duration::from_secs(30))?);
+                let provider = fg_dns::new(name, creds, outbound)
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                Ok(Provider::Generic { provider })
+            }
         }
     }
 }

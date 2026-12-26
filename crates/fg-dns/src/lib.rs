@@ -34,7 +34,7 @@ pub use txt::TxtRecords;
 
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use http::OutboundHttp;
+pub use http::OutboundHttp;
 
 /// 错误与提示的 i18n 消息键（WP-10 消息目录）。
 pub mod msg {
