@@ -70,6 +70,15 @@ pub struct Authenticator {
     cooldown: password::Cooldown,
     /// WP-24: the self-service switch (`selfServicePassword`).
     self_service: bool,
+    /// WP-24 跨域 SSO: the configured parent domains; a shared-user
+    /// login under one writes the `gately_sso` cookie.
+    sso_domains: Vec<String>,
+    /// WP-25 adminPass: validates up to 4 candidate `gately_admin`
+    /// cookie values, returning the admin username when one is a live
+    /// management session. Wired by the management layer; None = the
+    /// bridge is off.
+    admin_bridge:
+        Option<std::sync::Arc<dyn Fn(&[&str]) -> Option<String> + Send + Sync>>,
     /// WP-25: the shared-user passkey manager (None = passkey login
     /// disabled for this generation).
     passkeys: Option<std::sync::Arc<passkey::SharedPasskeys>>,
@@ -97,6 +106,8 @@ impl Authenticator {
             password_overrides: std::sync::Mutex::new(std::collections::HashMap::new()),
             cooldown: password::Cooldown::default(),
             self_service: false,
+            sso_domains: Vec::new(),
+            admin_bridge: None,
             passkeys: None,
             config_dir: None,
         }
@@ -115,6 +126,23 @@ impl Authenticator {
     /// `selfServicePassword` setting).
     pub fn with_self_service(mut self, enabled: bool) -> Self {
         self.self_service = enabled;
+        self
+    }
+
+    /// Configures the SSO parent domains (WP-24 跨域 SSO).
+    pub fn with_sso_domains(mut self, domains: Vec<String>) -> Self {
+        self.sso_domains = domains;
+        self
+    }
+
+    /// Hooks the management-session validator for the adminPass bridge
+    /// (WP-25 后台登录免认证): the site auth accepts a live management
+    /// session's `gately_admin` cookie as `gately:<username>`.
+    pub fn with_admin_bridge(
+        mut self,
+        validator: std::sync::Arc<dyn Fn(&[&str]) -> Option<String> + Send + Sync>,
+    ) -> Self {
+        self.admin_bridge = Some(validator);
         self
     }
 
@@ -189,6 +217,30 @@ impl Authenticator {
     /// The passkey manager, when configured.
     pub fn passkeys(&self) -> Option<&std::sync::Arc<passkey::SharedPasskeys>> {
         self.passkeys.as_ref()
+    }
+
+    /// The SSO parent covering `host`, if any (WP-24 跨域 SSO).
+    pub fn sso_parent(&self, host: &str) -> Option<String> {
+        shared::sso_for(&self.sso_domains, host)
+    }
+
+    /// The configured SSO parent domains.
+    pub fn sso_domains(&self) -> &[String] {
+        &self.sso_domains
+    }
+
+    /// WP-25 adminPass: validates the candidate `gately_admin` cookie
+    /// values (at most 4) against the management session bridge;
+    /// returns the admin username when one is a live session.
+    pub fn validate_admin_cookies(&self, candidates: &[&str]) -> Option<String> {
+        let bridge = self.admin_bridge.as_ref()?;
+        candidates.iter().find_map(|value| bridge(&[value]))
+    }
+
+    /// Is the adminPass bridge attached? (The dispatcher skips the
+    /// gately_admin check when no validator is wired.)
+    pub fn admin_bridge_attached(&self) -> bool {
+        self.admin_bridge.is_some()
     }
 
     /// The event bus this authenticator publishes on.
@@ -1133,13 +1185,27 @@ impl Authenticator {
         next: &str,
     ) -> AuthPathReply {
         let value = self.issue_session(user, host, Scope::Site, fingerprint, SystemTime::now());
-        login_page::redirect_reply(
-            next,
-            vec![(
-                site.cookie_name.to_owned(),
-                format!("{value}; Path=/; HttpOnly; Max-Age={SESSION_TTL}; SameSite=Lax"),
-            )],
-        )
+        let mut cookies = vec![(
+            site.cookie_name.to_owned(),
+            format!("{value}; Path=/; HttpOnly; Max-Age={SESSION_TTL}; SameSite=Lax"),
+        )];
+        // 跨域 SSO: a shared user logging in under a configured SSO
+        // parent writes the `gately_sso` cookie to that parent — sibling
+        // sites under the same parent accept it without a re-login. The
+        // session itself carries the Sso scope.
+        if self.shared.iter().any(|u| u.name == user)
+            && let Some(parent) = shared::sso_for(&self.sso_domains, host)
+        {
+            let sso_value =
+                self.issue_session(user, host, Scope::Sso(parent.clone()), fingerprint, SystemTime::now());
+            cookies.push((
+                crate::web::auth::SSO_COOKIE.to_owned(),
+                format!(
+                    "{sso_value}; Path=/; Domain={parent}; HttpOnly; Max-Age={SESSION_TTL}; SameSite=Lax"
+                ),
+            ));
+        }
+        login_page::redirect_reply(next, cookies)
     }
 }
 

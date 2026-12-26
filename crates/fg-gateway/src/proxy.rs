@@ -1569,6 +1569,48 @@ impl Proxy {
                 );
             }
         }
+        // WP-24 跨域 SSO: a sibling site under the same SSO parent
+        // accepts the `gately_sso` cookie issued at the login site.
+        if !authenticated
+            && options.web_auth
+            && authenticator.sso_parent(host).is_some()
+            && let Some(value) = cookie_value(headers, crate::web::auth::SSO_COOKIE)
+            && authenticator
+                .verify_session(value, host, SystemTime::now())
+                .filter(|session| matches!(session.s, crate::web::auth::session::Scope::Sso(_)))
+                .is_some()
+        {
+            authenticated = true;
+        }
+        // WP-25 adminPass: a live management session's gately_admin
+        // cookie authenticates the administrator as `gately:<name>`
+        // (the cookie is never forwarded; at most 4 candidates are
+        // checked).
+        if !authenticated
+            && options.admin_pass
+            && authenticator.admin_bridge_attached()
+        {
+            let candidates: Vec<String> = headers
+                .get_all(COOKIE)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .flat_map(|cookies| {
+                    cookies
+                        .split(';')
+                        .filter_map(|pair| pair.trim().strip_prefix("gately_admin="))
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .take(4)
+                .collect();
+            let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+            if let Some(admin) = authenticator.validate_admin_cookies(&refs) {
+                authenticated = true;
+                if let Some(visitor) = visitor.as_deref_mut() {
+                    visitor.user = format!("gately:{admin}");
+                }
+            }
+        }
         if !authenticated
             && options.basic_auth
             && let Some((user, pass)) = headers

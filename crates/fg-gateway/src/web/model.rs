@@ -405,6 +405,9 @@ pub struct Site {
     pub users: Vec<String>,
     /// Shared users may authenticate here (TOTP users via web flow only).
     pub shared_users: bool,
+    /// WP-25 后台登录免认证: a live management session's gately_admin
+    /// cookie authenticates the administrator (requires an SSO domain).
+    pub admin_pass: bool,
     /// Login page style override (loginStyle).
     pub login_style: String,
     /// WP-25: third-party login allow list `provider:identity` lines
@@ -503,6 +506,7 @@ impl Default for Site {
             upstream_tls_server_name: String::new(),
             upstream_ca_file: String::new(),
             pass_auth_cookies: false,
+            admin_pass: false,
             timeouts_connect_secs: 0,
             timeouts_tls_secs: 0,
             timeouts_response_secs: 0,

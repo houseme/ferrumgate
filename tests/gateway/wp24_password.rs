@@ -13,6 +13,7 @@ use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 use anyhow::Result;
 use http_body_util::{BodyExt, Full};
 use hyper::{
+    Response,
     Request, StatusCode,
     body::{Bytes, Incoming},
     service::service_fn,
@@ -109,8 +110,9 @@ async fn build(shared: Vec<AuthUser>, self_service: bool) -> Result<SocketAddr> 
 async fn post_form(
     addr: SocketAddr,
     path: &str,
+    host: &str,
     form: &str,
-) -> Result<(StatusCode, String)> {
+) -> Result<(StatusCode, hyper::HeaderMap, String)> {
     let stream = timeout(DEADLINE, TcpStream::connect(addr)).await??;
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
@@ -120,24 +122,56 @@ async fn post_form(
     let request = Request::builder()
         .method("POST")
         .uri(path)
-        .header("Host", "app.test")
-        .header("Origin", "https://app.test")
+        .header("Host", host)
+        .header("Origin", format!("https://{host}"))
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(Full::new(Bytes::from(form.to_owned())))?;
     let response = timeout(DEADLINE, sender.send_request(request)).await??;
     let status = response.status();
+    let headers = response.headers().clone();
     let body = String::from_utf8_lossy(&response.into_body().collect().await?.to_bytes())
         .into_owned();
-    Ok((status, body))
+    Ok((status, headers, body))
+}
+
+/// One fresh GET with an optional cookie; returns the status and body.
+async fn send(
+    addr: SocketAddr,
+    path: &str,
+    host: &str,
+    cookie: Option<&str>,
+) -> Result<(StatusCode, hyper::HeaderMap, String)> {
+    let stream = timeout(DEADLINE, TcpStream::connect(addr)).await??;
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let mut builder = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("Host", host)
+        .header("Accept", "text/html");
+    if let Some(cookie) = cookie {
+        builder = builder.header("Cookie", cookie);
+    }
+    let request = builder.body(Full::new(Bytes::from_static(b"")))?;
+    let response = timeout(DEADLINE, sender.send_request(request)).await??;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = String::from_utf8_lossy(&response.into_body().collect().await?.to_bytes())
+        .into_owned();
+    Ok((status, headers, body))
 }
 
 #[tokio::test]
 async fn self_service_changes_password_and_kills_sessions() -> Result<()> {
     let gateway = build(vec![shared_user("alice", "old-pass", "")], true).await?;
     // The change succeeds: username + current + twice new.
-    let (status, body) = post_form(
+    let (status, _, body) = post_form(
         gateway,
         "/__gately_auth/password",
+        "app.test",
         "username=alice&password=old-pass&new_password=brand-new-pass&confirm=brand-new-pass",
     )
     .await?;
@@ -148,17 +182,19 @@ async fn self_service_changes_password_and_kills_sessions() -> Result<()> {
     let authenticator = Authenticator::new(b"pw-secret", Vec::new());
     let _ = authenticator; // (the gateway holds its own instance)
     // A login with the old password fails; the new one passes.
-    let (status, body) = post_form(
+    let (status, _, body) = post_form(
         gateway,
         "/__gately_auth",
+        "app.test",
         "username=alice&password=old-pass&next=%2F",
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "login page with error: {body}");
     assert!(body.contains("用户名或密码"), "old password refused: {body}");
-    let (status, body) = post_form(
+    let (status, _, body) = post_form(
         gateway,
         "/__gately_auth",
+        "app.test",
         "username=alice&password=brand-new-pass&next=%2F",
     )
     .await?;
@@ -170,33 +206,37 @@ async fn self_service_changes_password_and_kills_sessions() -> Result<()> {
 async fn self_service_validates_new_password() -> Result<()> {
     let gateway = build(vec![shared_user("bob", "current-pass", "")], true).await?;
     // Same as current.
-    let (_, body) = post_form(
+    let (_, _, body) = post_form(
         gateway,
         "/__gately_auth/password",
+        "app.test",
         "username=bob&password=current-pass&new_password=current-pass&confirm=current-pass",
     )
     .await?;
     assert!(body.contains("修改失败"), "same-as-current refused: {body}");
     // Confirmation mismatch.
-    let (_, body) = post_form(
+    let (_, _, body) = post_form(
         gateway,
         "/__gately_auth/password",
+        "app.test",
         "username=bob&password=current-pass&new_password=brand-new-pass&confirm=other",
     )
     .await?;
     assert!(body.contains("修改失败"), "mismatch refused: {body}");
     // Too short (7 chars).
-    let (_, body) = post_form(
+    let (_, _, body) = post_form(
         gateway,
         "/__gately_auth/password",
+        "app.test",
         "username=bob&password=current-pass&new_password=short.7&confirm=short.7",
     )
     .await?;
     assert!(body.contains("修改失败"), "too short refused: {body}");
     // The current password still works (nothing changed).
-    let (status, _) = post_form(
+    let (status, _, _) = post_form(
         gateway,
         "/__gately_auth",
+        "app.test",
         "username=bob&password=current-pass&next=%2F",
     )
     .await?;
@@ -230,9 +270,10 @@ async fn self_service_cross_origin_rejected() -> Result<()> {
     let body = String::from_utf8_lossy(&collected).into_owned();
     assert!(body.contains("修改失败"), "cross-origin refused: {body}");
     // The current password still works — nothing changed.
-    let (status, _) = post_form(
+    let (status, _, _) = post_form(
         gateway,
         "/__gately_auth",
+        "app.test",
         "username=cara&password=keep-pass&next=%2F",
     )
     .await?;
@@ -243,17 +284,19 @@ async fn self_service_cross_origin_rejected() -> Result<()> {
 #[tokio::test]
 async fn self_service_disabled_when_switch_off() -> Result<()> {
     let gateway = build(vec![shared_user("dana", "pass-keep", "")], false).await?;
-    let (_, body) = post_form(
+    let (_, _, body) = post_form(
         gateway,
         "/__gately_auth/password",
+        "app.test",
         "username=dana&password=pass-keep&new_password=brand-new-pass&confirm=brand-new-pass",
     )
     .await?;
     assert!(body.contains("修改失败"), "switch off refused: {body}");
     // The password unchanged.
-    let (status, _) = post_form(
+    let (status, _, _) = post_form(
         gateway,
         "/__gately_auth",
+        "app.test",
         "username=dana&password=pass-keep&next=%2F",
     )
     .await?;
@@ -267,18 +310,20 @@ async fn self_service_totp_user_needs_code() -> Result<()> {
     let totp_seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
     let gateway = build(vec![shared_user("erin", "totp-pass", totp_seed)], true).await?;
     // Without a code the change is refused as bad credentials.
-    let (_, body) = post_form(
+    let (_, _, body) = post_form(
         gateway,
         "/__gately_auth/password",
+        "app.test",
         "username=erin&password=totp-pass&new_password=brand-new-pass&confirm=brand-new-pass",
     )
     .await?;
     assert!(body.contains("修改失败"), "missing code refused: {body}");
     // With the right code (generated against the same seed).
     let code = totp_code(totp_seed);
-    let (status, _) = post_form(
+    let (status, _, _) = post_form(
         gateway,
         "/__gately_auth/password",
+        "app.test",
         &format!(
             "username=erin&password=totp-pass&new_password=brand-new-pass&confirm=brand-new-pass&code={code}"
         ),
@@ -429,9 +474,10 @@ async fn self_service_change_persists_into_webservice_json() -> Result<()> {
             .with_authenticator(Arc::new(authenticator)),
     )
     .await?;
-    let (status, _) = post_form(
+    let (status, _, _) = post_form(
         gateway,
         "/__gately_auth/password",
+        "app.test",
         "username=alice&password=old-pass&new_password=brand-new-pass&confirm=brand-new-pass",
     )
     .await?;
@@ -446,5 +492,212 @@ async fn self_service_change_persists_into_webservice_json() -> Result<()> {
         .expect("hash stored");
     assert!(bcrypt::verify("brand-new-pass", stored).unwrap_or(false));
     assert!(!bcrypt::verify("old-pass", stored).unwrap_or(false));
+    Ok(())
+}
+
+/// WP-24 跨域 SSO + WP-25 adminPass 桥接: shared-user login under an
+/// SSO parent writes the `gately_sso` cookie, sibling sites accept it,
+/// and a hooked admin bridge authenticates the `gately_admin` cookie as
+/// `gately:<name>`.
+
+/// A minimal always-200 backend (mirrors wp25_oauth's echo).
+async fn spawn_echo() -> Result<SocketAddr> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(|request: Request<Incoming>| async move {
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(200)
+                                    .body(Full::new(Bytes::from(format!(
+                                        "backend:{}",
+                                        request.uri().path()
+                                    ))))
+                                    .expect("static"),
+                            )
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    Ok(addr)
+}
+
+#[tokio::test]
+async fn sso_cookie_issues_at_login_and_covers_siblings() -> Result<()> {
+    // Two sibling sites under example.test; the authenticator carries
+    // the SSO parent domain.
+    let backend = spawn_echo().await?;
+    let backend_addr = backend;
+    let make = |domain: &str, key: &str| Site {
+        key: key.to_owned(),
+        enable: true,
+        domains: vec![domain.to_owned()],
+        site_type: "proxy".to_owned(),
+        targets: vec![format!("http://{backend_addr}")],
+        web_auth: true,
+        shared_users: true,
+        ..Site::default()
+    };
+    let listener = crate::web::model::Listener {
+        key: "sso".to_owned(),
+        enable: true,
+        sites: vec![
+            make("a.example.test", "a"),
+            make("b.example.test", "b"),
+        ],
+        ..crate::web::model::Listener::default()
+    };
+    let routes = crate::web::compile_routes(&listener)
+        .await
+        .map_err(|errors| anyhow::anyhow!("site compile failed: {errors:?}"))?;
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    let shared = vec![shared_user("sso-user", "ss-pass", "")];
+    let authenticator = Authenticator::new(b"sso-secret", shared)
+        .with_sso_domains(vec!["example.test".to_owned()]);
+    let gateway = spawn_frontend(
+        Proxy::new(routes, &Settings::default(), tls)
+            .with_authenticator(Arc::new(authenticator)),
+    )
+    .await?;
+    // Login at a.example.test: the reply carries both the site cookie
+    // and the parent-domain gately_sso cookie.
+    let (status, headers, _) = post_form(
+        gateway,
+        "/__gately_auth",
+        "a.example.test",
+        "username=sso-user&password=ss-pass&next=%2F",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FOUND);
+    let names: Vec<String> = headers
+        .get_all("Set-Cookie")
+        .iter()
+        .filter_map(|c| {
+            c.to_str()
+                .ok()
+                .and_then(|value| value.split('=').next().map(str::to_owned))
+        })
+        .collect();
+    assert!(
+        names.iter().any(|name| name.starts_with("gately_site_")),
+        "site cookie: {names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name == "gately_sso"),
+        "sso parent cookie: {names:?}"
+    );
+    let sso_pair = headers
+        .get_all("Set-Cookie")
+        .iter()
+        .map(|c| c.to_str().unwrap_or_default().to_owned())
+        .find(|value| value.starts_with("gately_sso="))
+        .expect("sso cookie");
+    let sso_value = sso_pair
+        .split('=')
+        .nth(1)
+        .and_then(|rest| rest.split(';').next().map(str::to_owned))
+        .expect("sso cookie value");
+    // The sibling accepts the SSO cookie.
+    let (status, _, body) = send(
+        gateway,
+        "/",
+        "b.example.test",
+        Some(&format!("gately_sso={sso_value}")),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("backend:/"));
+    // An unrelated domain does not.
+    let (status, _, _) = send(
+        gateway,
+        "/",
+        "elsewhere.test",
+        Some(&format!("gately_sso={sso_value}")),
+    )
+    .await?;
+    assert_ne!(status, StatusCode::OK, "foreign domain rejected");
+    Ok(())
+}
+
+#[tokio::test]
+async fn admin_bridge_authenticates_management_cookie() -> Result<()> {
+    let backend_addr = spawn_echo().await?;
+    let site = Site {
+        key: "adminpass".to_owned(),
+        enable: true,
+        domains: vec!["admin.example.test".to_owned()],
+        site_type: "proxy".to_owned(),
+        targets: vec![format!("http://{backend_addr}")],
+        web_auth: true,
+        admin_pass: true,
+        // The bridge needs web auth configured; a shared user satisfies
+        // the §3.4 requirement.
+        shared_users: true,
+        ..Site::default()
+    };
+    let listener = crate::web::model::Listener {
+        key: "bridge".to_owned(),
+        enable: true,
+        sites: vec![site],
+        ..crate::web::model::Listener::default()
+    };
+    let routes = crate::web::compile_routes(&listener)
+        .await
+        .map_err(|errors| anyhow::anyhow!("site compile failed: {errors:?}"))?;
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    // The management layer would wire the real session validator; the
+    // hook accepts the fixed test token for the administrator "root".
+    let validator = |candidates: &[&str]| -> Option<String> {
+        candidates
+            .iter()
+            .find(|value| **value == "live-admin-token")
+            .map(|_| "root".to_owned())
+    };
+    let authenticator = Authenticator::new(b"pw-secret", Vec::new())
+        .with_admin_bridge(Arc::new(validator));
+    let gateway = spawn_frontend(
+        Proxy::new(routes, &Settings::default(), tls)
+            .with_authenticator(Arc::new(authenticator)),
+    )
+    .await?;
+    // The valid gately_admin cookie authenticates without a password.
+    let (status, _, body) = send(
+        gateway,
+        "/",
+        "admin.example.test",
+        Some("gately_admin=live-admin-token"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("backend:/"));
+    // An invalid management cookie falls through to the login page.
+    let (status, _, _) = send(
+        gateway,
+        "/",
+        "admin.example.test",
+        Some("gately_admin=bogus"),
+    )
+    .await?;
+    assert_ne!(status, StatusCode::OK, "bogus admin cookie refused");
     Ok(())
 }

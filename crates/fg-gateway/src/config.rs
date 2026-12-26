@@ -180,6 +180,9 @@ pub(crate) struct SiteProxyOptions {
     pub shared_users: bool,
     /// WP-24: per-site login page style override (`loginStyle`).
     pub login_style: String,
+    /// WP-25 后台登录免认证: a live management session's gately_admin
+    /// cookie authenticates the administrator (requires an SSO domain).
+    pub admin_pass: bool,
     /// WP-86: plain text for the login form, shared by matched requests.
     pub login_branding: Option<Arc<crate::web::auth::login_page::LoginBranding>>,
     /// WP-24: the signed session cookie name for this site
@@ -230,6 +233,7 @@ impl Default for SiteProxyOptions {
             web_auth: false,
             site_users: Arc::default(),
             shared_users: false,
+            admin_pass: false,
             login_style: String::new(),
             login_branding: None,
             cookie_name: String::new(),

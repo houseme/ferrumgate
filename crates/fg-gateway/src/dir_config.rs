@@ -331,6 +331,7 @@ async fn load_inner(
                 Some(events) => Authenticator::with_events(secret, users, events.clone()),
                 None => Authenticator::new(secret, users),
             }
+            .with_sso_domains(settings.sso_domains.clone())
             .with_config_dir(dir.to_path_buf())
             .with_self_service(settings.self_service_password);
             Arc::new(match passkeys {

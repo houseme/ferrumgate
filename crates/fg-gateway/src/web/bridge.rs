@@ -350,6 +350,7 @@ fn compile_wp23_options(
         web_auth: site.web_auth,
         site_users: site.users.clone().into(),
         shared_users: site.shared_users,
+        admin_pass: site.admin_pass,
         login_style: site.login_style.clone(),
         login_branding: site.login_branding.clone().map(Arc::new),
         cookie_name: crate::web::auth::session::cookie_name("main", &site.key),
