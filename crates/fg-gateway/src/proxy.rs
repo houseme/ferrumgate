@@ -388,6 +388,13 @@ impl Proxy {
     /// (the access tests shape decisions without going through the site
     /// model). Consuming self keeps the route table's shared ownership
     /// intact.
+    /// WP-26 ipLists: the shared subscription registry (the server's
+    /// refresh loop fills it; without one the list checks read empty).
+    pub(crate) fn with_list_registry(mut self, registry: Arc<fg_net::ip_list::Registry>) -> Self {
+        self.list_registry = registry;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn with_test_access(
         mut self,

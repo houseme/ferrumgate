@@ -49,6 +49,12 @@ pub(crate) struct Config {
     /// WP-31 ssl.json certificate state (empty provider when the file is
     /// absent); the renewal scheduler keeps the live generation current.
     pub certs: Arc<crate::certs::SslState>,
+    /// WP-26 ipLists: the subscription feeds (the server spawns the
+    /// refresh loop into the shared registry).
+    pub ip_list_feeds: Vec<fg_net::ip_list_feed::Feed>,
+    /// The configuration directory (None on the legacy TOML path); the
+    /// ip list caches live next to the config.
+    pub config_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -617,6 +623,8 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
         acme,
         tcp_forward,
         udp_forward,
+        ip_list_feeds: Vec::new(),
+        config_dir: None,
         web: vec![WebConfig {
             startup: WebStartup {
                 key: String::new(),

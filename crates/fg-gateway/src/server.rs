@@ -97,6 +97,9 @@ impl Generation {
                 let mut proxy = Proxy::new(listener.routes, &config.settings, listener.tls.client)
                     .with_ban_table(guard.web_bans.clone())
                     .with_oidc(config.oidc.clone(), listener.startup.binding.address.port());
+                if let Some(registry) = guard.web_ip_lists.clone() {
+                    proxy = proxy.with_list_registry(registry);
+                }
                 #[cfg(feature = "waf")]
                 {
                     proxy.waf = guard.waf.clone();
@@ -225,6 +228,9 @@ pub async fn serve(path: PathBuf) -> Result<()> {
 pub struct GuardOptions {
     pub portforward_bans: Option<Arc<BanTable>>,
     pub web_bans: Option<Arc<BanTable>>,
+    /// WP-26 ipLists: the shared subscription registry every generation
+    /// reads; the refresh loop fills it (None = no feeds configured).
+    pub web_ip_lists: Option<Arc<fg_net::ip_list::Registry>>,
     pub observe_web_auth_failures: bool,
     #[cfg(feature = "waf")]
     pub waf: Option<Arc<crate::WafRuntime>>,
@@ -241,6 +247,9 @@ pub struct ManagementReady {
     pub portforward_startup_listeners: Option<crate::l4::StartupListenerCounts>,
     pub portforward_bans_active: bool,
     pub web_bans_active: bool,
+    /// WP-26 ipLists: the live subscription registry the refresh loops
+    /// fill; the management API's manual refresh shares it.
+    pub web_ip_lists: Option<Arc<fg_net::ip_list::Registry>>,
 }
 
 /// DNS certificate lookup in the current directory configuration generation.
@@ -482,6 +491,7 @@ async fn serve_management_only_until(
             portforward_startup_listeners: None,
             portforward_bans_active: false,
             web_bans_active: false,
+            web_ip_lists: None,
         })
         .is_err()
     {
@@ -616,6 +626,27 @@ async fn serve_gateway(
         .web_bans
         .filter(|_| directory_config && http_addr.is_some());
     let web_bans_active = guard.web_bans.is_some();
+    // WP-26 ipLists: one shared registry serves every generation; the
+    // caches prime it for the restart case, the loop keeps it current.
+    if let Some(config_dir) = config.config_dir.clone()
+        && config
+            .ip_list_feeds
+            .iter()
+            .any(|feed| feed.enable)
+    {
+        // The bootstrap passes its own registry when the management API
+        // shares it (a manual refresh lands in the same table); the
+        // standalone path builds one here.
+        let registry = guard
+            .web_ip_lists
+            .clone()
+            .unwrap_or_else(|| Arc::new(fg_net::ip_list::Registry::new()));
+        for feed in config.ip_list_feeds.iter().filter(|feed| feed.enable) {
+            prime_ip_list_cache(&registry, feed, &config_dir);
+            spawn_ip_list_feed_refresh(Arc::clone(&registry), feed.clone(), config_dir.clone());
+        }
+        guard.web_ip_lists = Some(registry);
+    }
     let state = Arc::new(ArcSwap::from_pointee(Generation::new(config, &guard)));
     let (publications, generations) = watch::channel(state.load_full());
     let portforward_bans = guard.portforward_bans.take().filter(|_| directory_config);
@@ -852,6 +883,7 @@ async fn serve_gateway(
             portforward_startup_listeners,
             portforward_bans_active,
             web_bans_active,
+            web_ip_lists: guard.web_ip_lists.clone(),
         });
     }
 
@@ -1146,6 +1178,104 @@ fn start<M: Module>(module: M, drain: watch::Receiver<bool>, tasks: &mut JoinSet
             tracing::warn!(module = M::ID, %error, "module failed");
         }
     });
+}
+
+/// WP-26 ipLists: serves the last good cached list immediately on
+/// restart — the first network pass may take a while or fail outright.
+fn prime_ip_list_cache(
+    registry: &Arc<fg_net::ip_list::Registry>,
+    feed: &fg_net::ip_list_feed::Feed,
+    config_dir: &std::path::Path,
+) {
+    if let Ok(bytes) = std::fs::read(feed.cache_path(config_dir))
+        && let Ok(parsed) = fg_net::ip_list::IpSet::parse(&bytes)
+    {
+        registry.store(&feed.key, Some(Arc::new(parsed.set)));
+    }
+}
+
+/// WP-26 ipLists: the production refresh loop — download, parse, swap
+/// into the registry. A failed pass keeps the last list and retries in
+/// one hour (`next_wake`); the interval on success is the feed's
+/// clamped `refresh`.
+fn spawn_ip_list_feed_refresh(
+    registry: Arc<fg_net::ip_list::Registry>,
+    feed: fg_net::ip_list_feed::Feed,
+    config_dir: std::path::PathBuf,
+) {
+    let Ok(http) = fg_dns::OutboundHttp::new() else {
+        tracing::warn!(list = %feed.key, "ip list refresh disabled: outbound client unavailable");
+        return;
+    };
+    let http = Arc::new(http);
+    let handle = tokio::runtime::Handle::current();
+    tokio::spawn(async move {
+        loop {
+            // Re-read the feed entry so URL/interval edits in the
+            // settings apply without a restart; a removed or disabled
+            // entry ends the loop.
+            let live = live_feed(&feed.key, &config_dir).unwrap_or(feed.clone());
+            if !live.enable {
+                tracing::info!(list = %feed.key, "ip list disabled; refresh loop ends");
+                return;
+            }
+            let outcome = tokio::task::spawn_blocking({
+                let registry = registry.clone();
+                let feed = live.clone();
+                let config_dir = config_dir.clone();
+                let handle = handle.clone();
+                let http = Arc::clone(&http);
+                move || {
+                    fg_net::ip_list_feed::refresh_once(
+                        &feed,
+                        &config_dir,
+                        &|url| {
+                            handle
+                                .block_on(http.send(hyper::Method::GET, url, &[], None))
+                                .map(|reply| reply.body.to_vec())
+                                .map_err(|fail| fail.detail())
+                        },
+                        &|key, set| registry.store(key, set),
+                    )
+                }
+            })
+            .await
+            .unwrap_or_else(|_| fg_net::ip_list_feed::RefreshOutcome::Failed {
+                reason: "refresh task failed".to_owned(),
+            });
+            match &outcome {
+                fg_net::ip_list_feed::RefreshOutcome::Updated { entries, .. } => {
+                    tracing::info!(list = %live.key, entries, "ip list refreshed");
+                }
+                fg_net::ip_list_feed::RefreshOutcome::Unparseable { reason } => {
+                    tracing::warn!(list = %live.key, %reason, "ip list content unparseable; an empty list is served");
+                }
+                fg_net::ip_list_feed::RefreshOutcome::Failed { reason } => {
+                    tracing::warn!(list = %live.key, %reason, "ip list download failed; the cached list stays");
+                }
+            }
+            tokio::time::sleep(fg_net::ip_list_feed::next_wake(&outcome, &live)).await;
+        }
+    });
+}
+
+/// The feed entry as the settings file currently holds it (the refresh
+/// loop re-reads it every pass); None when the file is unreadable —
+/// the startup snapshot keeps the loop going.
+fn live_feed(key: &str, config_dir: &std::path::Path) -> Option<fg_net::ip_list_feed::Feed> {
+    let bytes = std::fs::read(config_dir.join("webservice.json")).ok()?;
+    let config: crate::web::model::FileConfig = serde_json::from_slice(&bytes).ok()?;
+    config
+        .settings
+        .ip_lists
+        .into_iter()
+        .find(|list| list.key == key)
+        .map(|list| fg_net::ip_list_feed::Feed {
+            key: list.key,
+            enable: list.enable,
+            url: list.url,
+            refresh: std::time::Duration::from_secs(u64::from(list.refresh_hours) * 3600),
+        })
 }
 
 #[cfg(test)]

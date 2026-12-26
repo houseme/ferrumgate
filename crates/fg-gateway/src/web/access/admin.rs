@@ -7,8 +7,6 @@ use std::path::PathBuf;
 
 use axum::body::Bytes;
 use axum::extract::Path;
-use axum::routing::{get, post, put};
-use axum::Router;
 use hyper::{header::CONTENT_TYPE, StatusCode};
 use serde_json::{json, Value};
 
@@ -16,9 +14,10 @@ use crate::web::model::{IpListSite, ShareLinkSite, Settings};
 
 pub struct AccessAdminState {
     pub config_dir: PathBuf,
-    /// The site whose share links the API manages (WP-26 share links
-    /// are per-site).
-    pub share_site_key: String,
+    /// WP-26 ipLists: the gateway's live subscription registry — the
+    /// manual refresh stores into it so the data plane sees the result
+    /// immediately (None in tests: a throwaway registry is used).
+    pub list_registry: Option<std::sync::Arc<fg_net::ip_list::Registry>>,
 }
 
 fn read_config(dir: &std::path::Path) -> crate::web::model::FileConfig {
@@ -67,61 +66,13 @@ fn token() -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-pub fn mount(router: Router, state: std::sync::Arc<AccessAdminState>) -> Router {
-    let (lists_get, lists_post, links_get, links_post) = (
-        state.clone(),
-        state.clone(),
-        state.clone(),
-        state.clone(),
-    );
-    let (list_put, list_delete, list_refresh) =
-        (state.clone(), state.clone(), state.clone());
-    let (link_put, link_delete) = (state.clone(), state);
-    router
-        .route(
-            "/api/webservice/ip-lists",
-            get(move || async move { lists_all(lists_get).await })
-                .post(move |body: Bytes| async move {
-                    lists_create(lists_post, body).await
-                }),
-        )
-        .route(
-            "/api/webservice/ip-lists/{key}",
-            put(move |path: Path<String>, body: Bytes| async move {
-                lists_replace(list_put, path, body).await
-            })
-            .delete(move |path: Path<String>| async move {
-                lists_remove(list_delete, path).await
-            }),
-        )
-        .route(
-            "/api/webservice/ip-lists/{key}/refresh",
-            post(move |path: Path<String>| async move {
-                lists_refresh(list_refresh, path).await
-            }),
-        )
-        .route(
-            "/api/webservice/share-links",
-            get(move || async move { links_all(links_get).await })
-                .post(move |body: Bytes| async move { links_create(links_post, body).await }),
-        )
-        .route(
-            "/api/webservice/share-links/{key}",
-            put(move |path: Path<String>, body: Bytes| async move {
-                links_replace(link_put, path, body).await
-            })
-            .delete(move |path: Path<String>| async move {
-                links_remove(link_delete, path).await
-            }),
-        )
-}
 
-async fn lists_all(state: std::sync::Arc<AccessAdminState>) -> hyper::Response<axum::body::Body> {
+pub async fn lists_all(state: std::sync::Arc<AccessAdminState>) -> hyper::Response<axum::body::Body> {
     let settings = read_settings(&state.config_dir);
     reply(StatusCode::OK, serde_json::to_value(&settings.ip_lists).unwrap_or_else(|_| json!([])))
 }
 
-async fn lists_create(state: std::sync::Arc<AccessAdminState>, body: Bytes) -> hyper::Response<axum::body::Body> {
+pub async fn lists_create(state: std::sync::Arc<AccessAdminState>, body: Bytes) -> hyper::Response<axum::body::Body> {
     let Ok(mut entry) = serde_json::from_slice::<IpListSite>(&body) else {
         return error(StatusCode::BAD_REQUEST, "订阅列表格式无效");
     };
@@ -144,7 +95,7 @@ async fn lists_create(state: std::sync::Arc<AccessAdminState>, body: Bytes) -> h
     }
 }
 
-async fn lists_replace(state: std::sync::Arc<AccessAdminState>, path: Path<String>, body: Bytes) -> hyper::Response<axum::body::Body> {
+pub async fn lists_replace(state: std::sync::Arc<AccessAdminState>, path: Path<String>, body: Bytes) -> hyper::Response<axum::body::Body> {
     let Ok(entry) = serde_json::from_slice::<IpListSite>(&body) else {
         return error(StatusCode::BAD_REQUEST, "订阅列表格式无效");
     };
@@ -168,7 +119,7 @@ async fn lists_replace(state: std::sync::Arc<AccessAdminState>, path: Path<Strin
     }
 }
 
-async fn lists_remove(state: std::sync::Arc<AccessAdminState>, path: Path<String>) -> hyper::Response<axum::body::Body> {
+pub async fn lists_remove(state: std::sync::Arc<AccessAdminState>, path: Path<String>) -> hyper::Response<axum::body::Body> {
     let mut config = read_config(&state.config_dir);
     let before = config.settings.ip_lists.len();
     config
@@ -186,7 +137,7 @@ async fn lists_remove(state: std::sync::Arc<AccessAdminState>, path: Path<String
 
 /// Manual refresh: run one download pass immediately and report the
 /// outcome; the scheduled loop continues on its own interval.
-async fn lists_refresh(state: std::sync::Arc<AccessAdminState>, path: Path<String>) -> hyper::Response<axum::body::Body> {
+pub async fn lists_refresh(state: std::sync::Arc<AccessAdminState>, path: Path<String>) -> hyper::Response<axum::body::Body> {
     let settings = read_settings(&state.config_dir);
     let Some(entry) = settings.ip_lists.iter().find(|list| list.key == path.as_str()) else {
         return error(StatusCode::NOT_FOUND, "订阅列表不存在");
@@ -197,15 +148,34 @@ async fn lists_refresh(state: std::sync::Arc<AccessAdminState>, path: Path<Strin
         url: entry.url.clone(),
         refresh: std::time::Duration::from_secs(u64::from(entry.refresh_hours) * 3600),
     };
-    let registry = std::sync::Arc::new(fg_net::ip_list::Registry::new());
+    let registry = state
+        .list_registry
+        .clone()
+        .unwrap_or_else(|| std::sync::Arc::new(fg_net::ip_list::Registry::new()));
     let captured = registry.clone();
     let store = move |key: &str, set: Option<std::sync::Arc<fg_net::ip_list::IpSet>>| {
         captured.store(key, set);
     };
-    let outcome = fg_net::ip_list_feed::refresh_once(&feed, &state.config_dir, &|url| {
-        std::fs::read_to_string(url)
-            .map(String::into_bytes)
-            .map_err(|error| error.to_string())
+    // The download runs once here (async); `refresh_once` re-reads the
+    // cached answer through its injected fetch. An http(s) URL goes
+    // through the shared outbound client; a local path (tests) reads
+    // from disk.
+    let fetched: Result<Vec<u8>, String> = if feed.url.starts_with("http://")
+        || feed.url.starts_with("https://")
+    {
+        let Ok(http) = fg_dns::OutboundHttp::new() else {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "出站客户端不可用");
+        };
+        let url = feed.url.clone();
+        http.send(hyper::Method::GET, &url, &[], None)
+            .await
+            .map(|reply| reply.body.to_vec())
+            .map_err(|fail| fail.detail())
+    } else {
+        std::fs::read(&feed.url).map_err(|error| error.to_string())
+    };
+    let outcome = fg_net::ip_list_feed::refresh_once(&feed, &state.config_dir, &move |_| {
+        fetched.clone()
     }, &store);
     reply(
         StatusCode::OK,
@@ -225,6 +195,20 @@ async fn lists_refresh(state: std::sync::Arc<AccessAdminState>, path: Path<Strin
     )
 }
 
+/// The site whose share links the API manages: the first enabled
+/// site in the compiled order (share links are per-site; the panel
+/// passes an explicit site once WP-29 lands). Resolved per request so
+/// settings edits never strand the API on a stale key.
+fn share_site_of(config: &crate::web::model::FileConfig) -> Result<String, String> {
+    config
+        .listeners
+        .iter()
+        .flat_map(|listener| listener.sites.iter())
+        .find(|site| site.enable)
+        .map(|site| site.key.clone())
+        .ok_or_else(|| "没有启用中的站点".to_owned())
+}
+
 fn share_links_of<'a>(
     config: &'a mut crate::web::model::FileConfig,
     site_key: &str,
@@ -238,16 +222,20 @@ fn share_links_of<'a>(
         .ok_or_else(|| format!("site {site_key:?} 不存在"))
 }
 
-async fn links_all(state: std::sync::Arc<AccessAdminState>) -> hyper::Response<axum::body::Body> {
+pub async fn links_all(state: std::sync::Arc<AccessAdminState>) -> hyper::Response<axum::body::Body> {
     let mut config = read_config(&state.config_dir);
-    let links = match share_links_of(&mut config, &state.share_site_key) {
+    let site_key = match share_site_of(&config) {
+        Ok(key) => key,
+        Err(reason) => return error(StatusCode::NOT_FOUND, &reason),
+    };
+    let links = match share_links_of(&mut config, &site_key) {
         Ok(links) => links.clone(),
         Err(reason) => return error(StatusCode::NOT_FOUND, &reason),
     };
     reply(StatusCode::OK, serde_json::to_value(links).unwrap_or_else(|_| json!([])))
 }
 
-async fn links_create(state: std::sync::Arc<AccessAdminState>, body: Bytes) -> hyper::Response<axum::body::Body> {
+pub async fn links_create(state: std::sync::Arc<AccessAdminState>, body: Bytes) -> hyper::Response<axum::body::Body> {
     let Ok(mut link) = serde_json::from_slice::<ShareLinkSite>(&body) else {
         return error(StatusCode::BAD_REQUEST, "分享链接格式无效");
     };
@@ -258,7 +246,11 @@ async fn links_create(state: std::sync::Arc<AccessAdminState>, body: Bytes) -> h
         link.token = token() + &token();
     }
     let mut config = read_config(&state.config_dir);
-    let links = match share_links_of(&mut config, &state.share_site_key) {
+    let site_key = match share_site_of(&config) {
+        Ok(key) => key,
+        Err(reason) => return error(StatusCode::NOT_FOUND, &reason),
+    };
+    let links = match share_links_of(&mut config, &site_key) {
         Ok(links) => links,
         Err(reason) => return error(StatusCode::NOT_FOUND, &reason),
     };
@@ -273,12 +265,16 @@ async fn links_create(state: std::sync::Arc<AccessAdminState>, body: Bytes) -> h
     }
 }
 
-async fn links_replace(state: std::sync::Arc<AccessAdminState>, path: Path<String>, body: Bytes) -> hyper::Response<axum::body::Body> {
+pub async fn links_replace(state: std::sync::Arc<AccessAdminState>, path: Path<String>, body: Bytes) -> hyper::Response<axum::body::Body> {
     let Ok(submitted) = serde_json::from_slice::<ShareLinkSite>(&body) else {
         return error(StatusCode::BAD_REQUEST, "分享链接格式无效");
     };
     let mut config = read_config(&state.config_dir);
-    let links = match share_links_of(&mut config, &state.share_site_key) {
+    let site_key = match share_site_of(&config) {
+        Ok(key) => key,
+        Err(reason) => return error(StatusCode::NOT_FOUND, &reason),
+    };
+    let links = match share_links_of(&mut config, &site_key) {
         Ok(links) => links,
         Err(reason) => return error(StatusCode::NOT_FOUND, &reason),
     };
@@ -303,9 +299,13 @@ async fn links_replace(state: std::sync::Arc<AccessAdminState>, path: Path<Strin
     }
 }
 
-async fn links_remove(state: std::sync::Arc<AccessAdminState>, path: Path<String>) -> hyper::Response<axum::body::Body> {
+pub async fn links_remove(state: std::sync::Arc<AccessAdminState>, path: Path<String>) -> hyper::Response<axum::body::Body> {
     let mut config = read_config(&state.config_dir);
-    let links = match share_links_of(&mut config, &state.share_site_key) {
+    let site_key = match share_site_of(&config) {
+        Ok(key) => key,
+        Err(reason) => return error(StatusCode::NOT_FOUND, &reason),
+    };
+    let links = match share_links_of(&mut config, &site_key) {
         Ok(links) => links,
         Err(reason) => return error(StatusCode::NOT_FOUND, &reason),
     };
@@ -336,7 +336,7 @@ mod tests {
         let dir = temp_dir("list-crud");
         let state = std::sync::Arc::new(AccessAdminState {
             config_dir: dir.clone(),
-            share_site_key: "site".to_owned(),
+            list_registry: None,
         });
         let body = Bytes::from(
             json!({"key": "feeds", "name": "block feeds", "enable": true, "url": "https://feeds.test/list"}).to_string(),
@@ -373,7 +373,7 @@ mod tests {
         let dir = temp_dir("share-links");
         let state = std::sync::Arc::new(AccessAdminState {
             config_dir: dir.clone(),
-            share_site_key: "site".to_owned(),
+            list_registry: None,
         });
         // Seed a site whose key matches the state's share_site_key.
         let site = crate::web::model::Site {

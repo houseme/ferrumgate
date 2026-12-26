@@ -433,7 +433,7 @@ impl PerfService {
             let proc_views = state.procs.sample(&handles, &lookup, now);
 
             let host_mem = (raw.host.mem_total > 0)
-                .then(|| raw.host.mem_used as f64 / raw.host.mem_total as f64 * 100.0);
+                .then_some(raw.host.mem_used as f64 / raw.host.mem_total as f64 * 100.0);
             let host_disk = raw.host_disk;
             let proc_rss =
                 (raw.proc_stats.rss_bytes > 0).then_some(raw.proc_stats.rss_bytes as f64);

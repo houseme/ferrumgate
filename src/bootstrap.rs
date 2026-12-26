@@ -9,6 +9,7 @@ use anyhow::{Context, Result, ensure};
 #[cfg(unix)]
 use axum::Router;
 use axum::{
+    body::Bytes,
     extract::{ConnectInfo, Request, State},
     http::{HeaderName, Method, StatusCode},
     middleware::{self, Next},
@@ -636,6 +637,7 @@ struct ManagementService {
     process_start: (SystemTime, Instant),
 }
 
+#[allow(clippy::too_many_arguments)] // the directory wiring passes its pieces through
 fn mount_directory_routes(
     router: ApiRouter,
     store: &Arc<ConfigStore>,
@@ -644,6 +646,7 @@ fn mount_directory_routes(
     guarded_data_plane: Option<(Arc<SettingsState>, Arc<AccountManager>)>,
     direct_admin: Option<(Arc<SettingsState>, Arc<AccountManager>)>,
     portforward_readings: portforward_admin::RuntimeReadings,
+    ip_lists: Option<std::sync::Arc<fg_net::ip_list::Registry>>,
 ) -> ApiRouter {
     let router = nginx_import::mount(router, store.clone());
     let router = web_admin::mount(
@@ -652,6 +655,102 @@ fn mount_directory_routes(
         preview_key,
         guarded_data_plane.clone(),
     );
+    // WP-26 access management: the ip-list and share-link CRUD; the
+    // registry is the gateway's live one so a manual refresh lands
+    // immediately. The routes go through ApiRouter::route so the API's
+    // authentication wraps them.
+    let access_admin = std::sync::Arc::new(
+        fg_gateway::web::access::admin::AccessAdminState {
+            config_dir: store.dir().to_path_buf(),
+            list_registry: ip_lists,
+        },
+    );
+    let (lists_all, lists_create, lists_replace, lists_remove, lists_refresh) = (
+        access_admin.clone(),
+        access_admin.clone(),
+        access_admin.clone(),
+        access_admin.clone(),
+        access_admin.clone(),
+    );
+    let (links_all, links_create, links_replace, links_remove) = (
+        access_admin.clone(),
+        access_admin.clone(),
+        access_admin.clone(),
+        access_admin,
+    );
+    let router = router
+        .route(
+            Method::GET,
+            "/api/webservice/ip-lists",
+            "List the subscription ip lists",
+            move || async move {
+                fg_gateway::web::access::admin::lists_all(lists_all).await
+            },
+        )
+        .route(
+            Method::POST,
+            "/api/webservice/ip-lists",
+            "Create a subscription ip list",
+            move |body: Bytes| async move {
+                fg_gateway::web::access::admin::lists_create(lists_create, body).await
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/webservice/ip-lists/{key}",
+            "Replace a subscription ip list",
+            move |path: axum::extract::Path<String>, body: Bytes| async move {
+                fg_gateway::web::access::admin::lists_replace(lists_replace, path, body).await
+            },
+        )
+        .route(
+            Method::DELETE,
+            "/api/webservice/ip-lists/{key}",
+            "Remove a subscription ip list",
+            move |path: axum::extract::Path<String>| async move {
+                fg_gateway::web::access::admin::lists_remove(lists_remove, path).await
+            },
+        )
+        .route(
+            Method::POST,
+            "/api/webservice/ip-lists/{key}/refresh",
+            "Download one subscription ip list immediately",
+            move |path: axum::extract::Path<String>| async move {
+                fg_gateway::web::access::admin::lists_refresh(lists_refresh, path).await
+            },
+        )
+        .route(
+            Method::GET,
+            "/api/webservice/share-links",
+            "List the site's share links",
+            move || async move {
+                fg_gateway::web::access::admin::links_all(links_all).await
+            },
+        )
+        .route(
+            Method::POST,
+            "/api/webservice/share-links",
+            "Create a share link",
+            move |body: Bytes| async move {
+                fg_gateway::web::access::admin::links_create(links_create, body).await
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/webservice/share-links/{key}",
+            "Replace a share link",
+            move |path: axum::extract::Path<String>, body: Bytes| async move {
+                fg_gateway::web::access::admin::links_replace(links_replace, path, body).await
+            },
+        )
+        .route(
+            Method::DELETE,
+            "/api/webservice/share-links/{key}",
+            "Remove a share link",
+            move |path: axum::extract::Path<String>| async move {
+                fg_gateway::web::access::admin::links_remove(links_remove, path).await
+            },
+        );
     let router = portforward_admin::mount(
         router,
         store.clone(),
@@ -787,7 +886,8 @@ pub(crate) fn export_api_docs(
         )
         .with_settings(settings.clone(), accounts.clone(), None);
     let router = mount_restart_route(router, RestartTrigger::default());
-    let router = mount_directory_routes(router, &store, None, None, None, None, Default::default());
+    let router =
+        mount_directory_routes(router, &store, None, None, None, None, Default::default(), None);
     let router = mount_api_docs_modules(router, &store, &settings, modules)?;
     let router = fg_admin::update::mount_cached_state(
         router,
@@ -1244,6 +1344,7 @@ impl ManagementService {
                     tcp_usage: ready.portforward_tcp_usage,
                     startup_listeners: ready.portforward_startup_listeners,
                 },
+                ready.web_ip_lists.clone(),
             )
         } else {
             router

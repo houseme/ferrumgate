@@ -379,6 +379,20 @@ async fn load_inner(
         tcp_forward,
         udp_forward,
         certs: Arc::new(ssl_state),
+        // WP-26 ipLists: the subscription feeds refresh into the shared
+        // registry the server hands every generation.
+        ip_list_feeds: webservice
+            .settings
+            .ip_lists
+            .iter()
+            .map(|list| fg_net::ip_list_feed::Feed {
+                key: list.key.clone(),
+                enable: list.enable,
+                url: list.url.clone(),
+                refresh: std::time::Duration::from_secs(u64::from(list.refresh_hours) * 3600),
+            })
+            .collect(),
+        config_dir: Some(dir.to_path_buf()),
     })
 }
 
