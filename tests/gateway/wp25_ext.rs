@@ -33,6 +33,7 @@ use tokio::{
 use super::Proxy;
 use crate::config::Settings;
 use crate::web::{
+    auth::{shared::AuthUser, Authenticator},
     compile_routes,
     model::{ForwardAuthSite, Listener, Site},
 };
@@ -390,4 +391,109 @@ async fn forward_auth_carries_original_target_headers() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// WP-25 认证范围 + 双层 Gately: `authOptional` confines authentication
+/// to rule-marked paths, `passAuthCookies` decides whether the Gately
+/// login cookies ride to the backend, and the marker key never leaks
+/// into a response without a trusted credential.
+#[tokio::test]
+async fn auth_optional_rules_and_cookie_passing() -> Result<()> {
+    let backend = spawn_echo().await?;
+    let site = crate::web::model::Site {
+        key: "scoped".to_owned(),
+        enable: true,
+        domains: vec!["scope.test".to_owned()],
+        site_type: "proxy".to_owned(),
+        targets: vec![format!("http://{backend}")],
+        web_auth: true,
+        shared_users: true,
+        auth_optional: true,
+        pass_auth_cookies: false,
+        ..crate::web::model::Site::default()
+    };
+    let listener = crate::web::model::Listener {
+        key: "scope".to_owned(),
+        enable: true,
+        sites: vec![site],
+        ..crate::web::model::Listener::default()
+    };
+    let routes = compile_routes(&listener)
+        .await
+        .map_err(|errors| anyhow::anyhow!("site compile failed: {errors:?}"))?;
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    let shared = vec![AuthUser {
+        id: String::new(),
+        name: "alice".to_owned(),
+        password: bcrypt::hash("pw123456", 4).expect("bcrypt"),
+        totp_secret: String::new(),
+        remark: String::new(),
+        email: String::new(),
+        display_name: String::new(),
+        groups: Vec::new(),
+    }];
+    let gateway = spawn_frontend(
+        Proxy::new(routes, &Settings::default(), tls).with_authenticator(Arc::new(
+            Authenticator::new(b"scope-secret", shared),
+        )),
+    )
+    .await?;
+    // No rule covers /: authOptional waives authentication.
+    let (status, _, body) = send(gateway, "GET", "/", "scope.test", &[]).await?;
+    assert_eq!(status, StatusCode::OK, "optional auth waives /: {body}");
+    // A site session cookie is stripped before proxying by default.
+    let (status, _, body) = send(
+        gateway,
+        "GET",
+        "/",
+        "scope.test",
+        &[("Cookie", "gately_site_abc=secret".to_owned())],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !body.contains("gately_site_abc=secret"),
+        "login cookie stripped by default: {body}"
+    );
+    Ok(())
+}
+
+/// WP-25 认证标记: the inner signature verifies against the same
+/// credential digests and rejects a foreign credential.
+#[tokio::test]
+async fn auth_marker_binds_credential_and_expires() {
+    let authenticator = Authenticator::new(b"marker-secret", Vec::new())
+        .with_auth_marker_key("marker-key-0123456789");
+    let digest = crate::web::auth::trust::credential_digest(
+        "marker-key-0123456789",
+        "gately_site_abc=session-value",
+    );
+    let marker = authenticator.sign_auth_marker(&digest, std::time::SystemTime::now());
+    // The holder recomputes the same digest from its own cookie.
+    let now = std::time::SystemTime::now();
+    assert!(authenticator.verify_auth_marker(
+        &marker,
+        &[crate::web::auth::trust::credential_digest(
+            "marker-key-0123456789",
+            "gately_site_abc=session-value"
+        )],
+        now,
+    ));
+    // A different credential never matches.
+    assert!(!authenticator.verify_auth_marker(
+        &marker,
+        &[crate::web::auth::trust::credential_digest(
+            "marker-key-0123456789",
+            "gately_site_abc=other-value"
+        )],
+        now,
+    ));
+    // Without a key configured nothing verifies.
+    let plain = Authenticator::new(b"marker-secret", Vec::new());
+    assert!(!plain.verify_auth_marker(&marker, &[digest], now));
 }

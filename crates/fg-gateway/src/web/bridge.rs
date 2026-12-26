@@ -369,6 +369,9 @@ fn compile_wp23_options(
         login_style: site.login_style.clone(),
         forward_auth: compile_forward_auth(site, label, errors),
         trust_auth_users: site.trust_auth_users,
+        auth_optional: site.auth_optional,
+        trust_backend_auth: site.trust_backend_auth,
+        pass_auth_cookies: site.pass_auth_cookies,
         // WP-26 access: the country filter compiles from the site's
         // countryMode/countries; the IP-list keys and path rules wire in
         // when the site model gains the ipLists/rules sections.

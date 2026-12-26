@@ -87,6 +87,10 @@ pub struct Authenticator {
     /// WP-26 share links: redemptions per link key since startup (the
     /// counter resets on restart, matching the upstream semantics).
     share_uses: std::sync::Mutex<std::collections::HashMap<String, u32>>,
+    /// WP-25 信任已登录用户: the 10-minute basic-auth trust cache.
+    basic_trust: trust::BasicTrustCache,
+    /// WP-25 认证标记: both layers share this key (empty = off).
+    auth_marker_key: String,
 }
 
 impl Authenticator {
@@ -112,6 +116,8 @@ impl Authenticator {
             passkeys: None,
             config_dir: None,
             share_uses: std::sync::Mutex::new(std::collections::HashMap::new()),
+            basic_trust: trust::BasicTrustCache::new(),
+            auth_marker_key: String::new(),
             admin_bridge: std::sync::OnceLock::new(),
         }
     }
@@ -311,6 +317,183 @@ impl Authenticator {
     /// Verifies a session cookie value against the host.
     pub fn verify_session(&self, value: &str, host: &str, now: SystemTime) -> Option<SiteSession> {
         session::verify(&self.secret, value, host, now)
+    }
+
+    /// WP-25 认证标记: configures the shared marker key (≥16 chars).
+    pub fn with_auth_marker_key(mut self, key: &str) -> Self {
+        self.auth_marker_key = key.to_owned();
+        self
+    }
+
+    /// The marker key, if one is configured (never revealed).
+    pub fn auth_marker_key(&self) -> Option<&str> {
+        (!self.auth_marker_key.is_empty()).then_some(self.auth_marker_key.as_str())
+    }
+
+    /// Records a just-verified basic credential as trusted for ten
+    /// minutes (WP-25 基本认证信任缓存).
+    pub fn trust_basic(&self, scope: &str, user: &str, pass: &str) {
+        let key = trust::BasicTrustCache::key(&self.secret, scope, user, pass);
+        self.basic_trust.trust(&key, std::time::Instant::now());
+    }
+
+    /// Is this basic credential still within its ten-minute trust
+    /// window?
+    pub fn basic_trusted(&self, scope: &str, user: &str, pass: &str) -> bool {
+        let key = trust::BasicTrustCache::key(&self.secret, scope, user, pass);
+        self.basic_trust
+            .trusted(&key, std::time::Instant::now())
+    }
+
+    /// WP-25 信任已登录用户: does this request carry a Gately-issued
+    /// credential the WAF may skip? Site sessions, the shared-user SSO
+    /// cookie, basic auth inside its trust window, individually
+    /// allow-listed third-party identities and the admin bridge count.
+    /// Share-link sessions, forward-auth and wildcard-allowed
+    /// third-party identities never do. `scope` names the site (the
+    /// basic cache binds it).
+    pub fn trusted_cred(
+        &self,
+        cookie_name: &str,
+        headers: &hyper::HeaderMap,
+        host: &str,
+        oauth_users: &[String],
+        scope: &str,
+    ) -> bool {
+        // A site session (never a share session).
+        if let Some(value) = Self::cookie_value_of(headers, cookie_name)
+            && let Some(session) = self.verify_session(value, host, SystemTime::now())
+            && !session.u.starts_with("share:")
+        {
+            return true;
+        }
+        // The shared-user SSO cookie.
+        if let Some(value) = Self::cookie_value_of(headers, SSO_COOKIE)
+            && let Some(session) = self.verify_session(value, host, SystemTime::now())
+            && !session.u.starts_with("share:")
+        {
+            return true;
+        }
+        // Basic auth inside its ten-minute window.
+        if let Some((user, pass)) = headers
+            .get(hyper::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(basic::parse_header)
+            && self.basic_trusted(scope, &user, &pass)
+        {
+            return true;
+        }
+        // Third-party identities: only entries listed one by one trust
+        // (`provider:*` wildcards do not).
+        if !oauth_users.is_empty()
+            && let Some(value) = Self::cookie_value_of(headers, cookie_name)
+            && let Some(session) = self.verify_session(value, host, SystemTime::now())
+        {
+            let listed = |identity: &str| {
+                oauth_users
+                    .iter()
+                    .any(|entry| !entry.ends_with(":*") && entry == identity)
+            };
+            if listed(&session.u) || session.a.iter().any(|alias| listed(alias)) {
+                return true;
+            }
+        }
+        // The admin bridge's live management cookies.
+        if self.admin_bridge_attached() {
+            // Candidates are parsed below; an absent cookie simply
+            // yields none.
+            let candidates: Vec<String> = headers
+                .get_all(hyper::header::COOKIE)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .flat_map(|cookies| {
+                    cookies
+                        .split(';')
+                        .filter_map(|pair| pair.trim().strip_prefix("gately_admin="))
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .take(4)
+                .collect();
+            let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+            if self.validate_admin_cookies(&refs).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Signs the `X-Gately-Auth` marker for a trusted request: the
+    /// credential digest binds the marker to one credential, five
+    /// minutes of validity, renewed on every response.
+    pub fn sign_auth_marker(&self, credential_digest: &str, now: SystemTime) -> String {
+        use aws_lc_rs::hmac;
+        let expires = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+            + 5 * 60;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, self.auth_marker_key.as_bytes());
+        let message = format!("{credential_digest}\n{expires}");
+        let tag = hmac::sign(&key, message.as_bytes());
+        let hex: String = tag.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        format!("{hex}:{expires}")
+    }
+
+    /// Verifies an `X-Gately-Auth` marker against the request's own
+    /// credential digests (the marker binds one credential; up to 8
+    /// candidates are checked) with a ten-minute clock allowance for
+    /// the issuing side.
+    pub fn verify_auth_marker(
+        &self,
+        marker: &str,
+        credential_digests: &[String],
+        now: SystemTime,
+    ) -> bool {
+        use aws_lc_rs::hmac;
+        use subtle::ConstantTimeEq;
+        if self.auth_marker_key.is_empty() {
+            return false;
+        }
+        let Some((tag, expires_at)) = marker.rsplit_once(':') else {
+            return false;
+        };
+        let Ok(expires) = expires_at.parse::<u64>() else {
+            return false;
+        };
+        let unix_now = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // 五分钟有效 + 十分钟时钟超前容差。
+        if expires.saturating_add(10 * 60) < unix_now {
+            return false;
+        }
+        let key = hmac::Key::new(hmac::HMAC_SHA256, self.auth_marker_key.as_bytes());
+        credential_digests.iter().any(|digest| {
+            let message = format!("{digest}\n{expires}");
+            let expected = hmac::sign(&key, message.as_bytes());
+            let expected_hex: String =
+                expected.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+            tag.len() == expected_hex.len()
+                && bool::from(tag.as_bytes().ct_eq(expected_hex.as_bytes()))
+        })
+    }
+
+    /// One cookie value from the request (the first match wins).
+    fn cookie_value_of<'a>(
+        headers: &'a hyper::HeaderMap,
+        name: &str,
+    ) -> Option<&'a str> {
+        headers
+            .get_all(hyper::header::COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .find_map(|cookies| {
+                cookies.split(';').filter_map(|pair| pair.trim().split_once('=')).find_map(
+                    |(key, value)| (key == name).then_some(value),
+                )
+            })
     }
 
     /// WP-26 share links: counts one redemption against the link's

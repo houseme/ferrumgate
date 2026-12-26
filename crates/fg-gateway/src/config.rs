@@ -210,6 +210,14 @@ pub(crate) struct SiteProxyOptions {
     /// Compiled now; the WAF consumption point arrives with WP-52/55.
     #[allow(dead_code)]
     pub trust_auth_users: bool,
+    /// WP-25 认证范围: only rule-marked `auth: on` paths authenticate.
+    pub auth_optional: bool,
+    /// WP-25 认证标记: the outer layer admits on the inner layer's
+    /// signed marker (site-level auth must be off).
+    pub trust_backend_auth: bool,
+    /// WP-25 双层 Gately: forward the Gately login cookies to the
+    /// backend instead of stripping them (site auth must be off).
+    pub pass_auth_cookies: bool,
     /// WP-26: the access decision inputs — deny-list entries and the
     /// IP-list keys (whitelist or blacklist), compiled per site. The
     /// ban table and the list registry are process-wide (the Proxy
@@ -252,6 +260,9 @@ impl Default for SiteProxyOptions {
             oauth_users: Vec::new(),
             forward_auth: None,
             trust_auth_users: false,
+            auth_optional: false,
+            trust_backend_auth: false,
+            pass_auth_cookies: false,
             access: None,
             path_rules: Vec::new(),
         }

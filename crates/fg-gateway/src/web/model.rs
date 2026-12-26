@@ -52,6 +52,10 @@ pub struct Settings {
     /// WP-25: passkey login is enabled for shared users (the RP origin
     /// derives from the SSO domain or the listener host).
     pub passkey_login: bool,
+    /// WP-25 认证标记: both layers share this marker key (at least 16
+    /// characters); empty disables the marker entirely.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub auth_marker_key: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oidc: Option<super::oidc::model::OidcSettings>,
 }
@@ -97,6 +101,7 @@ impl Default for Settings {
             auto_ban_seconds: 0,
             self_service_password: false,
             passkey_login: false,
+            auth_marker_key: String::new(),
             oidc: None,
         }
     }
@@ -330,6 +335,14 @@ pub struct Site {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub upstream_ca_file: String,
     pub pass_auth_cookies: bool,
+    /// WP-25 认证范围: authentication applies only to paths whose rule
+    /// marks `auth: on` (the reserved auth paths and the knock page
+    /// always answer).
+    pub auth_optional: bool,
+    /// WP-25 认证标记: the outer layer trusts the inner layer's signed
+    /// `X-Gately-Auth` marker (only meaningful without site-level
+    /// authentication).
+    pub trust_backend_auth: bool,
     /// Backend timeouts; 0 = the default (connect/TLS 10s, header
     /// unlimited).
     pub timeouts_connect_secs: u32,
@@ -505,6 +518,8 @@ impl Default for Site {
             upstream_tls_server_name: String::new(),
             upstream_ca_file: String::new(),
             pass_auth_cookies: false,
+        auth_optional: false,
+        trust_backend_auth: false,
             admin_pass: false,
             timeouts_connect_secs: 0,
             timeouts_tls_secs: 0,
@@ -945,6 +960,7 @@ mod tests {
                 auto_ban_seconds: 0,
                 self_service_password: false,
                 passkey_login: false,
+            auth_marker_key: String::new(),
                 oidc: None,
             },
             listeners: vec![

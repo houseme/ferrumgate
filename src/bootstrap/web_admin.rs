@@ -567,6 +567,18 @@ struct SettingsUpdate {
     sso_domains: Option<Vec<String>>,
     auto_ban_seconds: Option<u32>,
     oidc: Option<fg_gateway::web::oidc::model::OidcSettings>,
+    /// WP-25 认证标记: both layers share this key; the masked view can
+    /// be submitted verbatim.
+    auth_marker_key: Option<String>,
+    /// The self-service switch and the passkey toggle round-trip with
+    /// the settings view.
+    self_service_password: Option<bool>,
+    passkey_login: Option<bool>,
+    /// Subscription lists are managed by their own API; the field only
+    /// needs to parse (and is ignored) so the settings view can be
+    /// submitted verbatim.
+    #[allow(dead_code)]
+    ip_lists: Option<Vec<fg_gateway::web::model::IpListSite>>,
 }
 
 fn update_settings(
@@ -601,13 +613,43 @@ fn update_settings(
     view.response_header_timeout_ms = update
         .response_header_timeout_ms
         .unwrap_or(settings.response_header_timeout_ms);
+    // WP-25 认证标记: a non-empty key needs 16+ characters, and the
+    // masked view never overwrites a real key (the same convention as
+    // the auth secret).
+    if let Some(marker) = &update.auth_marker_key
+        && !marker.is_empty()
+    {
+        if marker == SECRET_MASK {
+            view.auth_marker_key.clone_from(&settings.auth_marker_key);
+        } else if marker.chars().count() < 16 {
+            return Err(routes::Failure::Api(
+                StatusCode::BAD_REQUEST,
+                "authMarkerKey needs at least 16 characters",
+            ));
+        }
+    }
+    view.auth_marker_key = update
+        .auth_marker_key
+        .unwrap_or_else(|| settings.auth_marker_key.clone());
+    view.self_service_password = update
+        .self_service_password
+        .unwrap_or(settings.self_service_password);
+    view.passkey_login = update.passkey_login.unwrap_or(settings.passkey_login);
+    // 订阅列表由专属 API 管理：提交的视图原样保留存量。
+    view.ip_lists.clone_from(&settings.ip_lists);
 
     let changed = view.enable != settings.enable
         || view.stats_enabled != settings.stats_enabled
-        || view.response_header_timeout_ms != settings.response_header_timeout_ms;
+        || view.response_header_timeout_ms != settings.response_header_timeout_ms
+        || view.auth_marker_key != settings.auth_marker_key
+        || view.self_service_password != settings.self_service_password
+        || view.passkey_login != settings.passkey_login;
     settings.enable = view.enable;
     settings.stats_enabled = view.stats_enabled;
     settings.response_header_timeout_ms = view.response_header_timeout_ms;
+    settings.auth_marker_key = view.auth_marker_key.clone();
+    settings.self_service_password = view.self_service_password;
+    settings.passkey_login = view.passkey_login;
     Ok((Json(view), changed))
 }
 
@@ -619,6 +661,7 @@ fn settings_view(mut settings: Settings) -> Settings {
         }
     };
     mask(&mut settings.auth_secret);
+    mask(&mut settings.auth_marker_key);
     for user in &mut settings.auth_users {
         mask(&mut user.password);
         mask(&mut user.totp_secret);

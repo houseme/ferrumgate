@@ -92,6 +92,15 @@ impl Default for BasicTrustCache {
     }
 }
 
+/// WP-25 认证标记: the digest a marker binds — HMAC-SHA256 of the
+/// credential value (session cookie or Authorization header) under the
+/// marker key. Both layers derive it identically.
+pub fn credential_digest(marker_key: &str, credential: &str) -> String {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, marker_key.as_bytes());
+    let tag = hmac::sign(&key, credential.as_bytes());
+    hex(tag.as_ref())
+}
+
 /// Lowercase hex, same encoding as `shared.rs` fingerprints.
 fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);

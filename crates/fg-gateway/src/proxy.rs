@@ -40,7 +40,7 @@ use crate::{
     static_files::LocalBody,
     tls::ConnectionIdentity,
     web::{
-        access::share_link,
+        access::{path_rules, share_link},
         auth::{self, AuthPathReply, AuthSite, Authenticator, BasicOutcome},
         compress,
         error_pages::{self, ErrorPageOptions, RequestMeta},
@@ -598,7 +598,20 @@ impl Proxy {
         if oidc.is_some() && tls_identity.is_some() && !self.oidc_tls_port {
             return reply(StatusCode::MISDIRECTED_REQUEST);
         }
-        let (route, pool, location_headers, mut attempts, error_page, gzip_enabled, gzip_request) = {
+        let (
+            route,
+            pool,
+            location_headers,
+            mut attempts,
+            error_page,
+            gzip_enabled,
+            gzip_request,
+            trusted_request,
+            backend_trusted,
+            strip_backend_marker,
+            marker_for_response,
+            forward_login_cookies,
+        ) = {
             if tls_identity.is_some_and(|identity| !identity.matches(&host)) {
                 return reply(StatusCode::MISDIRECTED_REQUEST);
             }
@@ -1010,20 +1023,26 @@ impl Proxy {
                     }
                     return auth_reply(self.authenticator.handle_auth_path(&site, cx));
                 }
-                if let Some(response) = self
-                    .authenticate(
-                        options,
-                        request.headers(),
-                        &host,
-                        peer.ip(),
-                        &target,
-                        visitor.as_mut(),
-                    )
-                    .await
-                {
-                    return response;
+                // WP-25 认证范围: with `authOptional`, only paths whose
+                // rule marks `auth: on` authenticate; rules marked `off`
+                // waive it regardless. The reserved auth paths and the
+                // knock page answered above are unaffected.
+                if path_auth_required(options, target.path()) {
+                    if let Some(response) = self
+                        .authenticate(
+                            options,
+                            request.headers(),
+                            &host,
+                            peer.ip(),
+                            &target,
+                            visitor.as_mut(),
+                        )
+                        .await
+                    {
+                        return response;
+                    }
+                    authed = true;
                 }
-                authed = true;
             }
             // Forged identity headers go first, before anything reads them.
             identity::strip(request.headers_mut(), &options.identity);
@@ -1154,6 +1173,42 @@ impl Proxy {
                 };
                 vec![backend]
             };
+            // WP-25 信任已登录用户: Gately-issued credentials skip the
+            // WAF. 认证标记: a valid backend marker admits too, and the
+            // inner layer signs the response marker for trusted
+            // requests (renewed on every response).
+            #[cfg_attr(not(feature = "waf"), allow(unused_variables, unused_mut))]
+            let trusted_request = options.trust_auth_users
+                && self.authenticator.trusted_cred(
+                    &options.cookie_name,
+                    request.headers(),
+                    &host,
+                    &options.oauth_users,
+                    &host,
+                );
+            #[cfg_attr(not(feature = "waf"), allow(unused_variables))]
+            let strip_backend_marker = options.trust_backend_auth;
+            // WP-25 双层 Gately: login cookies ride to the backend only
+            // when the site forwards them.
+            let forward_login_cookies = options.pass_auth_cookies;
+            let backend_trusted = strip_backend_marker && {
+                let marker_ok = self.verify_backend_marker(request.headers());
+                request.headers_mut().remove("x-gately-auth");
+                marker_ok
+            };
+            let marker_for_response = if options.trust_auth_users
+                && trusted_request
+                && let Some(key) = self.authenticator.auth_marker_key()
+                && let Some(credential) =
+                    cookie_value(request.headers(), &options.cookie_name)
+            {
+                Some(self.authenticator.sign_auth_marker(
+                    &auth::trust::credential_digest(key, credential),
+                    SystemTime::now(),
+                ))
+            } else {
+                None
+            };
             (
                 route,
                 pool,
@@ -1162,13 +1217,24 @@ impl Proxy {
                 error_page,
                 gzip_enabled,
                 gzip_request,
+                trusted_request,
+                backend_trusted,
+                strip_backend_marker,
+                marker_for_response,
+                forward_login_cookies,
             )
         };
+
+        // WAF-only decisions stay unconsumed without the feature.
+        #[cfg(not(feature = "waf"))]
+        let _ = (&trusted_request, &backend_trusted);
         let body_needs_framing =
             !request.body().is_end_stream() && request.body().size_hint().exact().is_none();
         #[cfg(feature = "waf")]
         let inspected = if let Some(waf) = &self.waf
             && !route.options.waf.is_empty()
+            && !trusted_request
+            && !backend_trusted
         {
             use fg_waf::Verdict;
             match waf
@@ -1247,6 +1313,11 @@ impl Proxy {
         for name in forwarding_headers {
             headers.remove(name);
         }
+        // WP-25 双层 Gately: the login cookies stay with the visitor
+        // unless the site explicitly forwards them (the backend is
+        // another Gately); the management bridge cookie never reaches
+        // a proxied backend.
+        strip_gately_cookies(headers, forward_login_cookies);
         // `use_target_host` keeps the legacy backend address as `Host`;
         // otherwise the visitor's original authority is passed through.
         // `original_host` is cloned because X-Forwarded-Host still needs it.
@@ -1496,11 +1567,21 @@ impl Proxy {
                         fields.insert(name, value);
                     }
                 }
+                apply_auth_marker(
+                    &mut response,
+                    marker_for_response.as_deref(),
+                    strip_backend_marker,
+                );
                 response.map(|_| Either::Right(Either::Left(Full::default())))
             }
             AttemptOutcome::Served(mut response, attempt)
                 if !response.status().is_informational() =>
             {
+                apply_auth_marker(
+                    &mut response,
+                    marker_for_response.as_deref(),
+                    strip_backend_marker,
+                );
                 let trailers = downstream_h2 && response.version() == Version::HTTP_2;
                 let gzip_length = if gzip_enabled
                     && matches!(template.method, Method::GET | Method::HEAD)
@@ -1595,6 +1676,43 @@ impl Proxy {
                 gateway_error(StatusCode::GATEWAY_TIMEOUT)
             }
         }
+    }
+
+    /// WP-25 认证标记 (outer layer): verifies the inner layer's
+    /// `X-Gately-Auth` marker against this request's own credential
+    /// digests — at most 8 candidates (every cookie value plus the
+    /// Authorization header).
+    fn verify_backend_marker(&self, headers: &HeaderMap) -> bool {
+        let Some(marker_key) = self.authenticator.auth_marker_key() else {
+            return false;
+        };
+        let Some(marker) = headers
+            .get("x-gately-auth")
+            .and_then(|value| value.to_str().ok())
+            .filter(|marker| !marker.is_empty())
+        else {
+            return false;
+        };
+        let mut digests = Vec::new();
+        for value in headers.get_all(COOKIE) {
+            let Ok(cookies) = value.to_str() else {
+                continue;
+            };
+            for pair in cookies.split(';') {
+                if let Some((_, credential)) = pair.trim().split_once('=')
+                    && digests.len() < 8
+                {
+                    digests.push(auth::trust::credential_digest(marker_key, credential));
+                }
+            }
+        }
+        if let Some(authorization) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok())
+            && digests.len() < 8
+        {
+            digests.push(auth::trust::credential_digest(marker_key, authorization));
+        }
+        self.authenticator
+            .verify_auth_marker(marker, &digests, SystemTime::now())
     }
 
     /// WP-24: the session/basic checks for requests outside the reserved
@@ -1699,6 +1817,9 @@ impl Proxy {
             let authenticator = Arc::clone(authenticator);
             let site_users = Arc::clone(&options.site_users);
             let shared_users = options.shared_users;
+            // WP-25 信任已登录用户: the password rides the closure; a
+            // copy feeds the trust cache after a successful check.
+            let trust_pass = options.trust_auth_users.then(|| pass.clone());
             let result = password_job(move || {
                 let outcome =
                     authenticator.check_basic(&site_users, shared_users, source, &user, &pass);
@@ -1718,6 +1839,11 @@ impl Proxy {
                     // The verification is done; the slot releases.
                     drop(slot);
                     authenticated = true;
+                    // WP-25 信任已登录用户: a fresh verification earns a
+                    // ten-minute trust window.
+                    if let Some(trust_pass) = trust_pass {
+                        self.authenticator.trust_basic(host, &user, &trust_pass);
+                    }
                     if let Some(visitor) = visitor {
                         visitor.user = user;
                         visitor.groups = groups;
@@ -2032,6 +2158,44 @@ fn query_param(query: Option<&str>, name: &str) -> Option<String> {
                 .filter(|(key, _)| *key == name)
                 .map(|(_, value)| auth::login_page::decode_percent(value, false))
         })
+}
+
+/// WP-25 认证范围 + WP-26 路径规则: does this path need site
+/// authentication? A rule marked `auth: on` forces it, `off` waives it,
+/// and without a matching rule the site setting applies (whole-site
+/// auth unless `authOptional`). The reserved auth paths and the knock
+/// page answer before this gate.
+fn path_auth_required(options: &config::SiteProxyOptions, path: &str) -> bool {
+    if !options.web_auth && !options.basic_auth {
+        return false;
+    }
+    let normalized = normalized_request_path(path);
+    match path_rules::select(&options.path_rules, &normalized).map(|rule| &rule.auth) {
+        Some(path_rules::AuthRule::On) => true,
+        Some(path_rules::AuthRule::Off) => false,
+        _ => !options.auth_optional,
+    }
+}
+
+/// WP-25 认证标记 response handling: the inner layer signs
+/// `X-Gately-Auth` for trusted requests; an outer layer strips the
+/// marker before the visitor ever sees it.
+fn apply_auth_marker<B>(response: &mut hyper::Response<B>, marker: Option<&str>, strip: bool) {
+    if strip {
+        response.headers_mut().remove("x-gately-auth");
+        return;
+    }
+    if let Some(marker) = marker
+        && let Ok(value) = HeaderValue::from_str(marker)
+    {
+        response.headers_mut().insert("x-gately-auth", value);
+    }
+}
+
+/// The normalized path (dot segments and duplicate slashes resolved)
+/// for rule matching.
+fn normalized_request_path(path: &str) -> String {
+    path_rules::normalize(path)
 }
 
 /// The URL with one query parameter removed; the leftover separator is
@@ -2361,6 +2525,53 @@ fn site_error(
 
 fn page_reply(response: Response<Full<Bytes>>) -> Reply {
     response.map(|body| Either::Right(Either::Left(body)))
+}
+
+/// WP-25 双层 Gately: removes the Gately-issued cookies from the
+/// forwarded request — the bridge cookie (`gately_admin`) always, the
+/// login cookies (`gately_site_*`, `gately_sso`, `gately_totp`) when
+/// the site does not forward them (`passAuthCookies`).
+fn strip_gately_cookies(headers: &mut HeaderMap, forward_login: bool) {
+    let keep = |name: &str| {
+        if name == "gately_admin" {
+            return false;
+        }
+        forward_login
+            || !(name.starts_with("gately_site_")
+                || name == "gately_sso"
+                || name == "gately_totp")
+    };
+    let mut rebuilt: Vec<HeaderValue> = Vec::new();
+    let mut touched = false;
+    for value in headers.get_all(COOKIE) {
+        let Ok(cookies) = value.to_str() else {
+            continue;
+        };
+        let kept: Vec<&str> = cookies
+            .split(';')
+            .map(str::trim)
+            .filter(|pair| {
+                !pair.is_empty()
+                    && pair
+                        .split_once('=')
+                        .is_none_or(|(name, _)| keep(name))
+            })
+            .collect();
+        if kept.len() != cookies.split(';').map(str::trim).filter(|p| !p.is_empty()).count() {
+            touched = true;
+        }
+        if !kept.is_empty()
+            && let Ok(header) = HeaderValue::from_str(&kept.join("; ")) {
+                rebuilt.push(header);
+            }
+    }
+    if !touched {
+        return;
+    }
+    headers.remove(COOKIE);
+    for header in rebuilt {
+        headers.append(COOKIE, header);
+    }
 }
 
 fn is_forwarding_header(name: &HeaderName) -> bool {

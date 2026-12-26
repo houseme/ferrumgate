@@ -88,6 +88,25 @@
 | POST | `/api/webservice/sites/batch` | Update multiple sites | webservice:write |
 | GET | `/api/webservice/settings` | Get Web settings | webservice:read |
 | PUT | `/api/webservice/settings` | Update Web settings | webservice:write |
+| GET | `/api/webservice/geoip` | Show the imported GeoIP database state | webservice:read |
+| DELETE | `/api/webservice/geoip` | Remove the imported GeoIP database | webservice:write |
+| POST | `/api/webservice/geoip/download` | Import a GeoIP database from a URL | webservice:write |
+| GET | `/api/geoip/lookup` | Look an IP up in the local GeoIP database | any valid token |
+| POST | `/api/webservice/geoip/upload` | Import a GeoIP database (.mmdb, .gz, .tar.gz) | webservice:write |
+| GET | `/api/webservice/iplists` | List the subscription ip lists | webservice:read |
+| POST | `/api/webservice/iplists` | Create a subscription ip list | webservice:write |
+| PUT | `/api/webservice/iplists/{key}` | Replace a subscription ip list | webservice:write |
+| DELETE | `/api/webservice/iplists/{key}` | Remove a subscription ip list | webservice:write |
+| POST | `/api/webservice/iplists/{key}/refresh` | Download one subscription ip list immediately | webservice:write |
+| PUT | `/api/webservice/iplists/{key}/enable` | Stage a subscription ip list activation | webservice:write |
+| POST | `/api/webservice/iplists/{key}/copy` | Copy a subscription ip list as a disabled entry | webservice:write |
+| PUT | `/api/webservice/iplists-order` | Order subscription ip list entries | webservice:write |
+| PUT | `/api/webservice/iplists-enable` | Stage subscription ip list activation in bulk | webservice:write |
+| POST | `/api/webservice/iplists-delete` | Delete subscription ip lists in bulk | webservice:write |
+| GET | `/api/webservice/share-links` | List the site's share links | webservice:read |
+| POST | `/api/webservice/share-links` | Create a share link | webservice:write |
+| PUT | `/api/webservice/share-links/{key}` | Replace a share link | webservice:write |
+| DELETE | `/api/webservice/share-links/{key}` | Remove a share link | webservice:write |
 | GET | `/api/portforward/rules` | List configured port forwards | portforward:read |
 | GET | `/api/portforward/settings` | Get port forwarding settings | portforward:read |
 | POST | `/api/portforward/rules` | Create port forwarding rule | portforward:write |
@@ -107,6 +126,7 @@
 | GET | `/api/ssl/certs` | List certificate entries | ssl:read |
 | POST | `/api/ssl/certs` | Register an uploaded certificate | ssl:write |
 | POST | `/api/ssl/certs/{key}/copy` | Copy an uploaded certificate as a disabled entry | ssl:write |
+| POST | `/api/ssl/certs/{key}/renew` | Renew an ACME certificate immediately | ssl:write |
 | PUT | `/api/ssl/certs/{key}` | Rename an uploaded certificate or rotate its PEM | ssl:write |
 | DELETE | `/api/ssl/certs/{key}` | Delete a disabled uploaded certificate without deployment targets | ssl:write |
 | POST | `/api/ssl/certs-delete` | Delete disabled uploaded certificates without deployment targets | ssl:write |

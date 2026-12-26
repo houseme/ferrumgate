@@ -24,6 +24,7 @@ fg-net.workspace = true
 fg-waf = { workspace = true, optional = true }
 fg-page.workspace = true
 flate2.workspace = true
+subtle.workspace = true
 tar.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
