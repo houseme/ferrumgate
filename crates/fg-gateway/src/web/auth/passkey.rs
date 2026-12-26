@@ -143,7 +143,7 @@ impl SharedPasskeys {
     pub fn begin_registration(
         &self,
         user: &str,
-        existing: &[(String, Vec<u8>)],
+        _existing: &[(String, Vec<u8>)],
     ) -> Result<CreationChallengeResponse, PasskeyError> {
         let table = self.credentials.lock().expect("passkey store");
         let owned = table.get(user);

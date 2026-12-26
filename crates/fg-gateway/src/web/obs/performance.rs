@@ -175,7 +175,7 @@ impl SiteWindow {
                     )
                 });
                 view.qps = Some(requests as f64 / span.as_secs_f64());
-                view.err5xx = (requests != 0).then(|| errors as f64 / requests as f64 * 100.0);
+                view.err5xx = (requests != 0).then_some(errors as f64 / requests as f64 * 100.0);
                 view.latency_p95 = quantile_from_counts(&counts, 0.95)
                     .map(|duration| duration.as_secs_f64() * 1000.0);
                 view.window_requests = requests;

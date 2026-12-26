@@ -432,6 +432,7 @@ pub async fn serve_managed(
 }
 
 /// Requires every listener in the selected guarded topology before publishing readiness.
+#[allow(clippy::too_many_arguments)] // the directory wiring passes its pieces through
 pub async fn serve_managed_with_confirmation(
     path: Option<PathBuf>,
     disabled: &[String],
@@ -528,6 +529,7 @@ fn wait_for_shutdown(
     })
 }
 
+#[allow(clippy::too_many_arguments)] // mirrors the managed entry above
 async fn serve_gateway(
     path: PathBuf,
     disabled: &[String],

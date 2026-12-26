@@ -77,14 +77,16 @@ pub struct Authenticator {
     /// cookie values, returning the admin username when one is a live
     /// management session. Attached once at startup by the management
     /// plane; absent = the bridge is off.
-    admin_bridge:
-        std::sync::OnceLock<std::sync::Arc<dyn Fn(&[&str]) -> Option<String> + Send + Sync>>,
+    admin_bridge: std::sync::OnceLock<crate::dir_config::AdminBridgeValidator>,
     /// WP-25: the shared-user passkey manager (None = passkey login
     /// disabled for this generation).
     passkeys: Option<std::sync::Arc<passkey::SharedPasskeys>>,
     /// WP-24/25: where ssl.json lives; set for directory-mode sites so
     /// self-service changes persist durably.
     config_dir: Option<std::path::PathBuf>,
+    /// WP-26 share links: redemptions per link key since startup (the
+    /// counter resets on restart, matching the upstream semantics).
+    share_uses: std::sync::Mutex<std::collections::HashMap<String, u32>>,
 }
 
 impl Authenticator {
@@ -109,6 +111,7 @@ impl Authenticator {
             sso_domains: Vec::new(),
             passkeys: None,
             config_dir: None,
+            share_uses: std::sync::Mutex::new(std::collections::HashMap::new()),
             admin_bridge: std::sync::OnceLock::new(),
         }
     }
@@ -141,7 +144,7 @@ impl Authenticator {
     /// once at startup by the management plane.
     pub fn attach_admin_bridge(
         &self,
-        validator: std::sync::Arc<dyn Fn(&[&str]) -> Option<String> + Send + Sync>,
+        validator: crate::dir_config::AdminBridgeValidator,
     ) {
         let _ = self.admin_bridge.set(validator);
     }
@@ -195,12 +198,11 @@ impl Authenticator {
         };
         let mut changed = false;
         for entry in &mut config.settings.auth_users {
-            if let Some(hash) = overrides.get(&entry.name) {
-                if entry.password != *hash {
+            if let Some(hash) = overrides.get(&entry.name)
+                && entry.password != *hash {
                     entry.password.clone_from(hash);
                     changed = true;
                 }
-            }
             if let Some(passkeys) = &self.passkeys {
                 let exported = passkeys.export(&entry.name);
                 if !exported.is_empty() && entry.passkeys != exported {
@@ -309,6 +311,61 @@ impl Authenticator {
     /// Verifies a session cookie value against the host.
     pub fn verify_session(&self, value: &str, host: &str, now: SystemTime) -> Option<SiteSession> {
         session::verify(&self.secret, value, host, now)
+    }
+
+    /// WP-26 share links: counts one redemption against the link's
+    /// `max_uses` (0 = unlimited); returns false when the cap is
+    /// reached so the token reads as a normal visit.
+    pub fn record_share_use(&self, key: &str, max_uses: u32) -> bool {
+        if max_uses == 0 {
+            return true;
+        }
+        let mut uses = self.share_uses.lock().expect("share uses");
+        let count = uses.entry(key.to_owned()).or_default();
+        if *count >= max_uses {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+
+    /// WP-26 share links: signs a session capped at 24h and never past
+    /// the link's own expiry; the visitor identity is `share:<key>` and
+    /// the scope never leaves the site.
+    pub fn issue_share_session(
+        &self,
+        link: &crate::web::access::share_link::ShareLink,
+        host: &str,
+        now: SystemTime,
+    ) -> String {
+        let expiry = crate::web::access::share_link::session_expiry(link, now);
+        let ttl = expiry
+            .duration_since(now)
+            .map(|left| left.as_secs())
+            .unwrap_or(0);
+        session::issue_with_ttl(
+            &self.secret,
+            &format!("share:{}", link.key),
+            host,
+            session::Scope::Site,
+            "",
+            ttl,
+            now,
+        )
+    }
+
+    /// WP-26 share links: is a verified session a live share session
+    /// for this link? The signed expiry carries the 24h cap; the
+    /// link's own expiry is re-checked live.
+    pub fn is_live_share_session(
+        &self,
+        session: &SiteSession,
+        link: &crate::web::access::share_link::ShareLink,
+        now: SystemTime,
+    ) -> bool {
+        session.u == format!("share:{}", link.key)
+            && matches!(session.s, session::Scope::Site)
+            && crate::web::access::share_link::valid(link, &link.token, now)
     }
 
     /// WP-26 dual-stack knock probes: a 2-minute HMAC token binding the
@@ -726,7 +783,6 @@ impl Authenticator {
             return generic("cross-origin form");
         }
         let form = login_page::parse_login_form(cx.body);
-        let now = std::time::SystemTime::now();
         // Shared user only; site users are managed per site, not
         // self-service.
         let Some(user) = self.shared.iter().find(|user| user.name == form.username) else {

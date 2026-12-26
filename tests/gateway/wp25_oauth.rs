@@ -331,7 +331,7 @@ async fn oauth_callback_exchanges_and_finish_issues_session() -> Result<()> {
         "GET",
         "/",
         "app.test",
-        Some(&session_cookie.split("; Path=").next().unwrap_or_default()),
+        Some(session_cookie.split("; Path=").next().unwrap_or_default()),
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "{body}");

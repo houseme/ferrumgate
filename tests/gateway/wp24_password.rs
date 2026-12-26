@@ -499,7 +499,6 @@ async fn self_service_change_persists_into_webservice_json() -> Result<()> {
 /// SSO parent writes the `gately_sso` cookie, sibling sites accept it,
 /// and a hooked admin bridge authenticates the `gately_admin` cookie as
 /// `gately:<name>`.
-
 /// A minimal always-200 backend (mirrors wp25_oauth's echo).
 async fn spawn_echo() -> Result<SocketAddr> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -700,5 +699,204 @@ async fn admin_bridge_authenticates_management_cookie() -> Result<()> {
     )
     .await?;
     assert_ne!(status, StatusCode::OK, "bogus admin cookie refused");
+    Ok(())
+}
+
+/// WP-26 share links: `?_gs=token` exchanges for a no-login share
+/// session; the cookie admits the visitor inside the link's path
+/// prefix only, invalid tokens read as a normal visit, and `max_uses`
+/// caps the redemptions.
+#[tokio::test]
+async fn share_link_redeems_and_bounds_access() -> Result<()> {
+    let backend_addr = spawn_echo().await?;
+    let site = Site {
+        key: "share".to_owned(),
+        enable: true,
+        domains: vec!["share.test".to_owned()],
+        site_type: "proxy".to_owned(),
+        targets: vec![format!("http://{backend_addr}")],
+        web_auth: true,
+        shared_users: true,
+        share_links: vec![crate::web::model::ShareLinkSite {
+            key: "docs".to_owned(),
+            name: "docs link".to_owned(),
+            token: "sharetoken0123456789".to_owned(),
+            expires_at: None,
+            max_uses: 0,
+            path_prefix: "/docs".to_owned(),
+        }],
+        ..Site::default()
+    };
+    let listener = Listener {
+        key: "share".to_owned(),
+        enable: true,
+        sites: vec![site],
+        ..Listener::default()
+    };
+    let routes = compile_routes(&listener)
+        .await
+        .map_err(|errors| anyhow::anyhow!("site compile failed: {errors:?}"))?;
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    let shared = vec![shared_user("alice", "pw123456", "")];
+    let gateway = spawn_frontend(
+        Proxy::new(routes, &Settings::default(), tls).with_authenticator(Arc::new(
+            Authenticator::new(b"share-secret", shared),
+        )),
+    )
+    .await?;
+    // Redemption: 302 with the share cookie; the redirect keeps the
+    // other parameters but drops `_gs`.
+    let (status, headers, _) = send(
+        gateway,
+        "/docs/a?keep=1&_gs=sharetoken0123456789",
+        "share.test",
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FOUND, "redeem must redirect");
+    let location = headers
+        .get("Location")
+        .map(|value| value.to_str().unwrap_or_default().to_owned())
+        .unwrap_or_default();
+    assert_eq!(location, "/docs/a?keep=1", "redirect drops _gs");
+    let cookie_pair = headers
+        .get_all("Set-Cookie")
+        .iter()
+        .map(|value| value.to_str().unwrap_or_default().to_owned())
+        .find(|value| value.starts_with("gately_site_"))
+        .expect("share cookie rides the redirect");
+    assert!(cookie_pair.contains("HttpOnly"), "{cookie_pair}");
+    let cookie_name = cookie_pair.split('=').next().expect("cookie name");
+    let cookie_value = cookie_pair
+        .split('=')
+        .nth(1)
+        .and_then(|rest| rest.split(';').next())
+        .expect("cookie value");
+    let cookie = format!("{cookie_name}={cookie_value}");
+    // Inside the prefix the share session reads the backend.
+    let (status, _, body) = send(gateway, "/docs/b", "share.test", Some(&cookie)).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("backend:/docs/b"));
+    // Outside the prefix the share session does not authenticate —
+    // the browser gets the login bounce instead.
+    let (status, _, _) = send(gateway, "/", "share.test", Some(&cookie)).await?;
+    assert_ne!(status, StatusCode::OK, "prefix bounds the share session");
+    // An invalid token is a normal visit: the login bounce (its
+    // Location rides to the auth path) and no share cookie.
+    let (status, headers, _) = send(
+        gateway,
+        "/docs/a?_gs=wrongwrongwrong1234",
+        "share.test",
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FOUND, "the login bounce redirects");
+    let location = headers
+        .get("Location")
+        .map(|value| value.to_str().unwrap_or_default().to_owned())
+        .unwrap_or_default();
+    assert!(
+        location.starts_with("/__gately_auth"),
+        "invalid token lands on the login, got {location}"
+    );
+    assert!(
+        headers
+            .get_all("Set-Cookie")
+            .iter()
+            .all(|value| !value
+                .to_str()
+                .unwrap_or_default()
+                .starts_with("gately_site_")),
+        "no share cookie for an invalid token"
+    );
+    Ok(())
+}
+
+/// WP-26: `maxUses` caps redemptions — the second redeem falls back to
+/// the normal visit (the counter lives until restart).
+#[tokio::test]
+async fn share_link_max_uses_caps_redemptions() -> Result<()> {
+    let backend_addr = spawn_echo().await?;
+    let site = Site {
+        key: "onelink".to_owned(),
+        enable: true,
+        domains: vec!["once.test".to_owned()],
+        site_type: "proxy".to_owned(),
+        targets: vec![format!("http://{backend_addr}")],
+        web_auth: true,
+        shared_users: true,
+        share_links: vec![crate::web::model::ShareLinkSite {
+            key: "once".to_owned(),
+            name: "once link".to_owned(),
+            token: "onetimetoken01234567".to_owned(),
+            expires_at: None,
+            max_uses: 1,
+            path_prefix: String::new(),
+        }],
+        ..Site::default()
+    };
+    let listener = Listener {
+        key: "once".to_owned(),
+        enable: true,
+        sites: vec![site],
+        ..Listener::default()
+    };
+    let routes = compile_routes(&listener)
+        .await
+        .map_err(|errors| anyhow::anyhow!("site compile failed: {errors:?}"))?;
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    let shared = vec![shared_user("bob", "pw123456", "")];
+    let gateway = spawn_frontend(
+        Proxy::new(routes, &Settings::default(), tls).with_authenticator(Arc::new(
+            Authenticator::new(b"once-secret", shared),
+        )),
+    )
+    .await?;
+    let (status, _, _) = send(
+        gateway,
+        "/?_gs=onetimetoken01234567",
+        "once.test",
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FOUND, "first redeem succeeds");
+    // The cap is reached: the same token reads as a normal visit (the
+    // login bounce) and issues nothing.
+    let (status, headers, _) = send(
+        gateway,
+        "/?_gs=onetimetoken01234567",
+        "once.test",
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FOUND, "the login bounce redirects");
+    let location = headers
+        .get("Location")
+        .map(|value| value.to_str().unwrap_or_default().to_owned())
+        .unwrap_or_default();
+    assert!(
+        location.starts_with("/__gately_auth"),
+        "the capped redeem lands on the login, got {location}"
+    );
+    assert!(
+        headers
+            .get_all("Set-Cookie")
+            .iter()
+            .all(|value| !value
+                .to_str()
+                .unwrap_or_default()
+                .starts_with("gately_site_")),
+        "no cookie past the cap"
+    );
     Ok(())
 }

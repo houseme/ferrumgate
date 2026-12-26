@@ -162,7 +162,7 @@ impl KnockGrants {
                     .filter(|grant| owner.is_none_or(|name| grant.owner == name))
                     .cloned()
                     .collect();
-                listed.sort_by(|a, b| a.expires.cmp(&b.expires));
+                listed.sort_by_key(|a| a.expires);
                 listed
             })
             .unwrap_or_default()

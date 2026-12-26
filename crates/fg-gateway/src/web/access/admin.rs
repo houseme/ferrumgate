@@ -145,7 +145,7 @@ async fn lists_create(state: std::sync::Arc<AccessAdminState>, body: Bytes) -> h
 }
 
 async fn lists_replace(state: std::sync::Arc<AccessAdminState>, path: Path<String>, body: Bytes) -> hyper::Response<axum::body::Body> {
-    let Ok(mut entry) = serde_json::from_slice::<IpListSite>(&body) else {
+    let Ok(entry) = serde_json::from_slice::<IpListSite>(&body) else {
         return error(StatusCode::BAD_REQUEST, "订阅列表格式无效");
     };
     let mut config = read_config(&state.config_dir);

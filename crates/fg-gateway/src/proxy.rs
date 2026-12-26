@@ -40,6 +40,7 @@ use crate::{
     static_files::LocalBody,
     tls::ConnectionIdentity,
     web::{
+        access::share_link,
         auth::{self, AuthPathReply, AuthSite, Authenticator, BasicOutcome},
         compress,
         error_pages::{self, ErrorPageOptions, RequestMeta},
@@ -849,6 +850,51 @@ impl Proxy {
                     outcome => return forward_auth_reply(outcome),
                 }
             }
+            // WP-26 share links: `?_gs=token` exchanges for a share
+            // session that bypasses web auth without counting as
+            // authenticated (no identity, no WAF trust). An invalid
+            // token reads as a normal visit.
+            if options.web_auth
+                && let Some(token) =
+                    query_param(target.query(), share_link::TOKEN_PARAM)
+                && let Some(link) = options
+                    .share_links
+                    .iter()
+                    .find(|link| share_link::valid(link, &token, SystemTime::now()))
+            {
+                let now = SystemTime::now();
+                let present = cookie_value(request.headers(), &options.share_cookie_name)
+                    .and_then(|value| {
+                        self.authenticator
+                            .verify_session(value, &host, now)
+                    })
+                    .is_some_and(|session| self.authenticator.is_live_share_session(&session, link, now));
+                if !present
+                    && self.authenticator.record_share_use(&link.key, link.max_uses)
+                {
+                    let value = self.authenticator.issue_share_session(link, &host, now);
+                    let max_age = share_link::session_expiry(link, now)
+                        .duration_since(now)
+                        .map(|left| left.as_secs())
+                        .unwrap_or(0);
+                    let stripped =
+                        strip_query_param(target.as_str(), share_link::TOKEN_PARAM);
+                    let mut response = reply(StatusCode::FOUND);
+                    response.headers_mut().insert(
+                        LOCATION,
+                        HeaderValue::from_str(&stripped).expect("static path"),
+                    );
+                    response.headers_mut().append(
+                        SET_COOKIE,
+                        HeaderValue::from_str(&format!(
+                            "{}={value}; Path=/; HttpOnly; Max-Age={max_age}; SameSite=Lax",
+                            options.share_cookie_name
+                        ))
+                        .expect("cookie value"),
+                    );
+                    return response;
+                }
+            }
             // WP-24: authentication dispatch — the reserved auth paths,
             // the web session cookie and the basic authorization all run
             // before any option transform, so the authenticator sees the
@@ -1582,6 +1628,23 @@ impl Proxy {
         {
             authenticated = true;
         }
+        // WP-26 share links: a live `gately_share_*` cookie admits the
+        // visitor without an identity — never a trusted login, never
+        // populated into the visitor record. The link's path prefix
+        // bounds the access; outside it the request falls through to
+        // the normal challenge.
+        if !authenticated
+            && options.web_auth
+            && let Some(value) = cookie_value(headers, &options.share_cookie_name)
+            && let Some(session) = authenticator.verify_session(value, host, SystemTime::now())
+            && let Some(key) = session.u.strip_prefix("share:")
+            && let Some(link) = options.share_links.iter().find(|link| link.key == key)
+            && authenticator.is_live_share_session(&session, link, SystemTime::now())
+            && (link.path_prefix.is_empty()
+                || target.path().starts_with(&link.path_prefix))
+        {
+            authenticated = true;
+        }
         // WP-25 adminPass: a live management session's gately_admin
         // cookie authenticates the administrator as `gately:<name>`
         // (the cookie is never forwarded; at most 4 candidates are
@@ -1944,6 +2007,38 @@ fn auth_cx<'a>(
 
 /// The first `name` cookie across every Cookie header (the value keeps
 /// any `=`, so signed cookie values with base64 padding survive).
+/// One query-string parameter (percent-decoded; query values keep
+/// their `+`, unlike form bodies).
+fn query_param(query: Option<&str>, name: &str) -> Option<String> {
+    query?
+        .split('&')
+        .find_map(|pair| {
+            pair.split_once('=')
+                .filter(|(key, _)| *key == name)
+                .map(|(_, value)| auth::login_page::decode_percent(value, false))
+        })
+}
+
+/// The URL with one query parameter removed; the leftover separator is
+/// cleaned up so the redirect stays canonical.
+fn strip_query_param(url: &str, name: &str) -> String {
+    let (base, query) = match url.split_once('?') {
+        Some((base, query)) => (base, query),
+        None => return url.to_owned(),
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            *pair != name && pair.split_once('=').is_none_or(|(key, _)| key != name)
+        })
+        .collect();
+    if kept.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    }
+}
+
 fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(COOKIE)
@@ -2019,7 +2114,7 @@ fn knock_page(
     rule: &str,
     owner: &str,
     peer: std::net::IpAddr,
-    host: &str,
+    _host: &str,
     method: &str,
     path: &str,
     query: &str,

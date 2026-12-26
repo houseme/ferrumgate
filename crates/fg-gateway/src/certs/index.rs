@@ -306,7 +306,7 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
         IpAddr::V4(_) => ip,
         IpAddr::V6(v6) => v6
             .to_ipv4_mapped()
-            .map_or_else(|| IpAddr::V6(v6), IpAddr::V4),
+            .map_or(IpAddr::V6(v6), IpAddr::V4),
     }
 }
 

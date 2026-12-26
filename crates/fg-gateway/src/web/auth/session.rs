@@ -63,6 +63,20 @@ pub fn issue(
     fingerprint: &str,
     now: SystemTime,
 ) -> String {
+    issue_with_ttl(secret, user, host, scope, fingerprint, SESSION_TTL, now)
+}
+
+/// Signs a session with a caller-chosen lifetime (WP-26 share
+/// sessions: 24h capped by the link's own expiry).
+pub fn issue_with_ttl(
+    secret: &[u8],
+    user: &str,
+    host: &str,
+    scope: Scope,
+    fingerprint: &str,
+    ttl_secs: u64,
+    now: SystemTime,
+) -> String {
     let session = SiteSession {
         u: user.to_owned(),
         h: host.to_owned(),
@@ -70,7 +84,7 @@ pub fn issue(
         c: fingerprint.to_owned(),
         a: Vec::new(),
         sh: false,
-        e: unix_seconds(now).saturating_add(i64::try_from(SESSION_TTL).unwrap_or(i64::MAX)),
+        e: unix_seconds(now).saturating_add(i64::try_from(ttl_secs).unwrap_or(i64::MAX)),
     };
     sign(secret, &session)
 }

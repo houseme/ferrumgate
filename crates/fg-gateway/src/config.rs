@@ -183,6 +183,10 @@ pub(crate) struct SiteProxyOptions {
     /// WP-25 后台登录免认证: a live management session's gately_admin
     /// cookie authenticates the administrator (requires an SSO domain).
     pub admin_pass: bool,
+    /// WP-26: this site's temporary share links (`?_gs=token`).
+    pub share_links: Vec<crate::web::access::share_link::ShareLink>,
+    /// WP-26: the signed share-session cookie name for this site.
+    pub share_cookie_name: String,
     /// WP-86: plain text for the login form, shared by matched requests.
     pub login_branding: Option<Arc<crate::web::auth::login_page::LoginBranding>>,
     /// WP-24: the signed session cookie name for this site
@@ -234,6 +238,8 @@ impl Default for SiteProxyOptions {
             site_users: Arc::default(),
             shared_users: false,
             admin_pass: false,
+            share_links: Vec::new(),
+            share_cookie_name: String::new(),
             login_style: String::new(),
             login_branding: None,
             cookie_name: String::new(),

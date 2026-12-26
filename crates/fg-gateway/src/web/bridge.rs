@@ -351,10 +351,22 @@ fn compile_wp23_options(
         site_users: site.users.clone().into(),
         shared_users: site.shared_users,
         admin_pass: site.admin_pass,
-        login_style: site.login_style.clone(),
+        share_links: site
+            .share_links
+            .iter()
+            .map(|link| crate::web::access::share_link::ShareLink {
+                key: link.key.clone(),
+                token: link.token.clone(),
+                expires_at: link.expires_at,
+                max_uses: link.max_uses,
+                path_prefix: link.path_prefix.clone(),
+            })
+            .collect(),
+        share_cookie_name: crate::web::auth::session::cookie_name("share", &site.key),
         login_branding: site.login_branding.clone().map(Arc::new),
         cookie_name: crate::web::auth::session::cookie_name("main", &site.key),
         oauth_users: site.oauth_users.clone(),
+        login_style: site.login_style.clone(),
         forward_auth: compile_forward_auth(site, label, errors),
         trust_auth_users: site.trust_auth_users,
         // WP-26 access: the country filter compiles from the site's
