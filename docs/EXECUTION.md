@@ -6437,3 +6437,8 @@ RUST_TEST_THREADS=2 cargo test --workspace --locked --offline --no-fail-fast --j
 - 订阅下载循环（68afc89）：注入式下载器、缓存重放（失败保留上次列表）、错误页置空列表语义、1 小时退避、区间钳制。
 - Passkey 接线（83f73bf）：SharedPasskeys 包 webauthn-rs 0.6（常驻凭据、每用户 10 个上限、SHA-256 派生稳定 user handle）+ 五个 JSON 端点（login begin/finish 签发会话、register begin/finish 先验密码+TOTP、remove）；失败 proof 进限流器；凭据运行时存储，持久化随设置保存路径。
 - 尚余：WP-32 目录 ACME 的签发执行（订单创建/fg-dns 提供商 DNS-01/HTTP-01 监听/证书写回 ssl.json/续期调度挂钩——M 规模集成，需独立会话）、Passkey 与改密的持久化保存路径（随 WP-63/07 设置保存）。
+
+### WP-32 签发链路核验与通用 DNS（2026-12-26）
+
+- 通用 DNS-01（5c09cec）：ProviderKind::Generic 经 fg_dns::new 按名称构造（注册表 36 适配项），凭据走 tokenFile 指向的 JSON（id/secret/extra 透传），挑战 TXT upsert；清理语义=下一次签发的同名 upsert 覆盖（过期令牌值不影响后续验证）；from_directory 接受任意注册表名称，Cloudflare/TencentCloud 保持 tokenFile 原形状。fg-dns 导出 OutboundHttp。
+- 签发链路核验：目录模型全链路已在位——dir_config 的 `AcmeConfig::from_directory`（网络限制 tcp6→IPv6-only、httpPort→HTTP-01 监听、EAB 校验）→ `Config.acme` → server.rs `Certificates::prepare` → 签发环（`config.run` + `resume_order` 订单恢复 + 本地部署 run_deployments）→ Managed 存储 → SslState `overlay_acme` 升入发布索引 → TLS 解析器优先查询。签发网络限制已在 from_directory 内生效（network=tcp6）。即立即续期接口（POST /api/ssl/certs/{key}/renew）的网关侧机制（request_local_deployment + 失败清除）已就绪，HTTP 路由随管理路由统一挂载批次落地。
