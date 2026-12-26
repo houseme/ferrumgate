@@ -217,6 +217,22 @@ impl SslState {
             .request_local_deployment(cert, fingerprint)
     }
 
+    /// WP-32 立即续期: drops the entry's failure record (the backoff
+    /// window ends) and wakes the issuer loop.
+    pub(crate) fn request_renew(&self, key: &str) -> bool {
+        self.failures
+            .lock()
+            .expect("failures 锁")
+            .remove(key);
+        match self.managed.as_ref() {
+            Some(managed) => {
+                managed.request_renew();
+                true
+            }
+            None => false,
+        }
+    }
+
     pub(crate) fn acme_status(
         &self,
         cert: &Cert,
@@ -547,6 +563,22 @@ pub async fn run_scheduler(
         current().tick(&config_dir, backoff).await;
         tokio::time::sleep(interval).await;
     }
+}
+
+/// WP-32 立即续期: why a renew request was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenewRequestError {
+    /// The directory issuer is not registered or not prepared.
+    IssuerUnavailable,
+    /// No issuer is configured at all (managed plane absent).
+    NotConfigured,
+}
+
+/// WP-32 立即续期: the live issuance state at request time.
+#[derive(Debug, Clone)]
+pub struct RenewReport {
+    pub issued_profile: Option<String>,
+    pub not_after: Option<SystemTime>,
 }
 
 /// Certificate collection health at a glance (§3.3 展示与观测).

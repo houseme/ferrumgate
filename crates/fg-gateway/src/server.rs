@@ -265,6 +265,33 @@ impl DirectoryCertificates {
         crate::certs::routes::list_view_with_runtime(config, now, self.0.load().certs.as_ref())
     }
 
+    /// WP-32 立即续期: drops the entry's failure backoff and wakes the
+    /// issuer loop; the report carries the live issuance state.
+    pub fn request_renew(
+        &self,
+        cert: &crate::certs::model::Cert,
+    ) -> Result<crate::certs::RenewReport, crate::certs::RenewRequestError> {
+        let state = &self.0.load().certs;
+        let (issuer_available, managed) = state.acme_status(cert);
+        if !issuer_available {
+            return Err(crate::certs::RenewRequestError::IssuerUnavailable);
+        }
+        if !state.request_renew(&cert.key) {
+            return Err(crate::certs::RenewRequestError::NotConfigured);
+        }
+        let issued_profile = managed
+            .as_ref()
+            .and_then(|managed| managed.issued_profile.clone());
+        let not_after = managed
+            .as_ref()
+            .and_then(|managed| managed.directory.as_deref())
+            .and_then(|loaded| loaded.info.not_after);
+        Ok(crate::certs::RenewReport {
+            issued_profile,
+            not_after,
+        })
+    }
+
     /// Queues a recheck of the currently observed ACME local deployment.
     pub fn request_local_deployment(
         &self,

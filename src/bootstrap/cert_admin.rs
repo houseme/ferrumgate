@@ -30,6 +30,7 @@ const CONFIG: &str = "ssl";
 const CERTS: &str = "/api/ssl/certs";
 const CERT_ENTRY: &str = "/api/ssl/certs/{key}";
 const CERT_COPY: &str = "/api/ssl/certs/{key}/copy";
+const CERT_RENEW: &str = "/api/ssl/certs/{key}/renew";
 const CERT_ENABLE: &str = "/api/ssl/certs/{key}/enable";
 const CERT_BATCH_DELETE: &str = "/api/ssl/certs-delete";
 const SETTINGS: &str = "/api/ssl/settings";
@@ -120,6 +121,7 @@ pub(super) fn mount(
     let (batch_delete_store, batch_delete_workers) = (store.clone(), workers.clone());
     let (copy_store, copy_workers) = (store.clone(), workers.clone());
     let (enable_store, enable_workers) = (store.clone(), workers.clone());
+    let (renew_store, renew_workers, renew_runtime) = (store.clone(), workers.clone(), runtime.clone());
     let (order_store, order_workers) = (store.clone(), workers.clone());
     let (group_store, group_workers) = (store.clone(), workers.clone());
     let (settings_store, settings_workers) = (store.clone(), workers.clone());
@@ -176,6 +178,60 @@ pub(super) fn mount(
                 })
                 .await?;
                 Ok::<_, ApiError>((StatusCode::CREATED, body))
+            },
+        )
+        .route(
+            Method::POST,
+            CERT_RENEW,
+            "Renew an ACME certificate immediately",
+            move |Path(key): Path<String>| {
+                with_config(renew_store, renew_workers, move |_, _, config| {
+                    let cert = config
+                        .certs
+                        .iter()
+                        .find(|cert| cert.key == key)
+                        .ok_or_else(|| {
+                            ApiError::new(StatusCode::NOT_FOUND, "certificate entry not found")
+                        })?;
+                    if cert.source != CertSource::Acme {
+                        return Err(ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            "only ACME entries renew on demand",
+                        ));
+                    }
+                    let Some(runtime) = renew_runtime.as_ref() else {
+                        return Err(ApiError::new(
+                            StatusCode::CONFLICT,
+                            "issuance is not configured",
+                        ));
+                    };
+                    match runtime.request_renew(cert) {
+                        Ok(report) => Ok(json!({
+                            "ok": true,
+                            "requested": true,
+                            "issuedProfile": report.issued_profile,
+                            "expiresAt": report
+                                .not_after
+                                .map(|time| {
+                                    time.duration_since(SystemTime::UNIX_EPOCH)
+                                        .map(|left| left.as_secs())
+                                        .unwrap_or(0)
+                                }),
+                        })),
+                        Err(fg_gateway::certs::RenewRequestError::IssuerUnavailable) => {
+                            Err(ApiError::new(
+                                StatusCode::CONFLICT,
+                                "the directory issuer is not ready",
+                            ))
+                        }
+                        Err(fg_gateway::certs::RenewRequestError::NotConfigured) => {
+                            Err(ApiError::new(
+                                StatusCode::CONFLICT,
+                                "issuance is not configured",
+                            ))
+                        }
+                    }
+                })
             },
         )
         .route(

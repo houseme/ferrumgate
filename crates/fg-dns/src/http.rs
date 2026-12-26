@@ -59,6 +59,29 @@ impl OutboundHttp {
         Ok(Self { client, timeout })
     }
 
+    /// 地址族受限的出站客户端（WP-32 签发网络）：`ipv6_only` 把本机绑定到
+    /// [::]（否则 0.0.0.0），对 IPv6/IPv4 目标的连接随之只能走对应地址族。
+    pub fn with_family(timeout: Duration, ipv6_only: bool) -> anyhow::Result<Self> {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        let mut connector = hyper_util::client::legacy::connect::HttpConnector::new();
+        // build() 默认放开 https；手工构造的连接器要显式放开。
+        connector.enforce_http(false);
+        connector.set_local_address(Some(if ipv6_only {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        }));
+        let https = HttpsConnectorBuilder::new()
+            .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())?
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(connector);
+        let client = Client::builder(TokioExecutor::new())
+            .retry_canceled_requests(false)
+            .build(https);
+        Ok(Self { client, timeout })
+    }
+
     /// Reuses the same connector and connection pool with a per-request deadline.
     pub fn for_timeout(self: &Arc<Self>, timeout: Duration) -> Arc<Self> {
         if self.timeout == timeout {

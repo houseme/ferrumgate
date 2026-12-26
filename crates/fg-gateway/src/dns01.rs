@@ -186,6 +186,35 @@ pub(crate) struct Dns01 {
     resolver: SocketAddr,
     propagation_timeout: Duration,
     follow_cname: bool,
+    /// WP-32 签发网络: `network` 为 tcp4/tcp6 时，提供商接口与 TXT
+    /// 生效检查只走对应地址族（None = 自动）。
+    pub family: Option<OutboundFamily>,
+}
+
+/// WP-32 签发网络: the outbound address family (`network` = tcp4/tcp6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutboundFamily {
+    V4,
+    V6,
+}
+
+impl OutboundFamily {
+    /// The local bind address that pins outbound connections to the
+    /// family (0.0.0.0 / [::]).
+    pub fn local_address(self) -> std::net::IpAddr {
+        match self {
+            Self::V4 => std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            Self::V6 => std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        }
+    }
+
+    pub fn from_network(network: &str) -> Option<Self> {
+        match network {
+            "tcp4" => Some(Self::V4),
+            "tcp6" => Some(Self::V6),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,7 +354,12 @@ pub(crate) struct OrderDns<'a> {
 }
 
 impl Dns01 {
-    pub async fn compile(raw: RawDns01, dir: &Path, domains: &[String]) -> Result<Self> {
+    pub async fn compile(
+        raw: RawDns01,
+        dir: &Path,
+        domains: &[String],
+        family: Option<OutboundFamily>,
+    ) -> Result<Self> {
         let follow_cname = raw.follow_cname.unwrap_or(true);
         let zone = match (raw.zone, raw.zone_id) {
             (None, None) if raw.provider.is_cloudflare() => None,
@@ -391,6 +425,18 @@ impl Dns01 {
         if !raw.provider.is_cloudflare() {
             ensure!(uri.path() == "/", "DNSPod API URL must have a root path");
         }
+        // 签发网络与 TXT 生效检查的 DNS 服务器必须同族：tcp4 不能查
+        // IPv6 服务器，tcp6 不能查 IPv4 服务器（连接直接失败）。
+        if let Some(family) = family {
+            ensure!(
+                family == OutboundFamily::V6 || raw.resolver.is_ipv4(),
+                "network=tcp4 requires an IPv4 DNS resolver"
+            );
+            ensure!(
+                family == OutboundFamily::V4 || raw.resolver.is_ipv6(),
+                "network=tcp6 requires an IPv6 DNS resolver"
+            );
+        }
         let mut cfg = Self {
             provider: raw.provider,
             zone,
@@ -398,6 +444,7 @@ impl Dns01 {
             api_ca_file: raw.api_ca_file.map(|path| dir.join(path)),
             token_file: dir.join(raw.token_file),
             resolver: raw.resolver,
+            family,
             propagation_timeout: Duration::from_secs(u64::from(propagation_timeout)),
             follow_cname,
         };
@@ -562,11 +609,18 @@ impl Dns01 {
         .with_safe_default_protocol_versions()?
         .with_root_certificates(self.roots().await?)
         .with_no_client_auth();
+        // 签发网络: tcp4/tcp6 把提供商 API 的出站连接钉在对应地址族。
+        let mut connector = hyper_util::client::legacy::connect::HttpConnector::new();
+        // build() 默认放开 https；手工构造的连接器要显式放开。
+        connector.enforce_http(false);
+        if let Some(family) = self.family {
+            connector.set_local_address(Some(family.local_address()));
+        }
         let https = HttpsConnectorBuilder::new()
             .with_tls_config(tls)
-            .https_only()
+            .https_or_http()
             .enable_http1()
-            .build();
+            .wrap_connector(connector);
         let client = Client::builder(TokioExecutor::new())
             .retry_canceled_requests(false)
             .build(https);
@@ -581,8 +635,13 @@ impl Dns01 {
             )),
             ProviderKind::Generic { name } => {
                 let creds = self.generic_credentials().await?;
-                let outbound =
-                    Arc::new(fg_dns::OutboundHttp::with_timeout(Duration::from_secs(30))?);
+                let outbound = Arc::new(match self.family {
+                    Some(family) => fg_dns::OutboundHttp::with_family(
+                        Duration::from_secs(30),
+                        family == OutboundFamily::V6,
+                    )?,
+                    None => fg_dns::OutboundHttp::with_timeout(Duration::from_secs(30))?,
+                });
                 let provider = fg_dns::new(name, creds, outbound)
                     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
                 Ok(Provider::Generic { provider })
@@ -1057,4 +1116,64 @@ pub(crate) async fn validate_journal(config: Option<&Dns01>, state_dir: &Path) -
         config.record_zone(&journal, record)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WP-32 签发网络: the TXT check's DNS server must share the
+    /// pinned family — a mismatch is refused at compile time.
+    #[tokio::test]
+    async fn network_family_requires_a_matching_resolver() {
+        let dir = std::env::temp_dir().join(format!("fgdns-family-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("token"), b"cf-token").expect("token file");
+        // 凭据必须是私有文件（0600）。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                dir.join("token"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .expect("token permissions");
+        }
+        let raw = || RawDns01 {
+            provider: ProviderKind::Cloudflare,
+            zone: None,
+            zone_id: None,
+            token_file: PathBuf::from("token"),
+            resolver: "[2001:db8::53]:53".parse().expect("resolver"),
+            api_base: None,
+            api_ca_file: None,
+            propagation_timeout_secs: None,
+            follow_cname: None,
+        };
+        let error = match Dns01::compile(raw(), &dir, &[], Some(OutboundFamily::V4)).await {
+            Err(error) => error,
+            Ok(_) => panic!("tcp4 must refuse an IPv6 resolver"),
+        };
+        assert!(
+            error.to_string().contains("IPv4 DNS resolver"),
+            "unexpected error: {error}"
+        );
+        // The matching family compiles.
+        Dns01::compile(raw(), &dir, &[], Some(OutboundFamily::V6))
+            .await
+            .expect("tcp6 accepts an IPv6 resolver");
+        // Without a family any resolver passes.
+        Dns01::compile(raw(), &dir, &[], None)
+            .await
+            .expect("automatic accepts any resolver");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn network_values_map_to_families() {
+        assert_eq!(OutboundFamily::from_network("tcp4"), Some(OutboundFamily::V4));
+        assert_eq!(OutboundFamily::from_network("tcp6"), Some(OutboundFamily::V6));
+        assert_eq!(OutboundFamily::from_network("auto"), None);
+        assert_eq!(OutboundFamily::from_network("tcp5"), None);
+    }
 }

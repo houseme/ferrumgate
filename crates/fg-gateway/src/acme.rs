@@ -84,6 +84,10 @@ pub struct RawAcme {
     profile: Option<String>,
     eab: Option<ExternalBinding>,
     dns01: Option<RawDns01>,
+    /// WP-32 签发网络: `tcp4`/`tcp6` pins the CA and DNS-provider
+    /// outbound connections (and the TXT checks) to one family.
+    #[serde(default)]
+    network: Option<String>,
     #[serde(default)]
     deploy: Vec<DeployTarget>,
 }
@@ -286,6 +290,8 @@ pub(crate) struct AcmeConfig {
     deploy: Vec<DeployTarget>,
     directory_entry: Option<DirectoryEntry>,
     pub challenge_ipv6_only: bool,
+    /// WP-32 签发网络: the outbound address family (None = 自动).
+    pub outbound_family: Option<crate::dns01::OutboundFamily>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -315,6 +321,9 @@ impl DirectoryEntry {
 pub(crate) struct Managed {
     pub certificate: ArcSwapOption<ManagedCertificate>,
     pub identity_changed: tokio::sync::Notify,
+    /// WP-32 立即续期: the renew endpoint wakes the issuer loop so the
+    /// next wait ends at once (schedule and backoff are ignored).
+    pub renew_requested: tokio::sync::Notify,
     directory_registration: OnceLock<DirectoryRegistration>,
     local_deployment: ArcSwapOption<LocalDeploymentObservation>,
     #[cfg(unix)]
@@ -443,6 +452,12 @@ impl Managed {
             }
             Ok(())
         }
+    }
+
+    /// WP-32 立即续期: wakes the issuer loop; the pending wait (the
+    /// schedule or the failure backoff) ends immediately.
+    pub fn request_renew(&self) {
+        self.renew_requested.notify_one();
     }
 
     pub fn register_directory(&self, config: &AcmeConfig, prepared: bool) {
@@ -778,7 +793,10 @@ impl AcmeConfig {
         let state_dir =
             PathBuf::from(string("stateDir").context("ACME requires a private stateDir")?);
         let is_http = string("challenge") == Some("http");
-        let ipv6_only = is_http && string("network") == Some("tcp6");
+        // WP-32 签发网络: the same `network` value also pins the
+        // outbound connections (compile validates the spelling).
+        let network = string("network").map(str::to_owned);
+        let ipv6_only = is_http && network.as_deref() == Some("tcp6");
         let (challenge_listen, dns01) = if is_http {
             let port = cert.acme.get("httpPort").map_or(Ok(80), |value| {
                 value
@@ -821,6 +839,7 @@ impl AcmeConfig {
                 profile,
                 eab: None,
                 dns01,
+                network,
                 deploy: Vec::new(),
             },
             dir,
@@ -950,12 +969,26 @@ impl AcmeConfig {
         } else {
             None
         };
+        // WP-32 签发网络: `network` must be tcp4/tcp6 when set.
+        let outbound_family = match raw.network.as_deref() {
+            None | Some("") | Some("auto") => None,
+            Some(network) => Some(
+                crate::dns01::OutboundFamily::from_network(network).ok_or_else(|| {
+                    anyhow::anyhow!("network must be tcp4 or tcp6, got {network:?}")
+                })?,
+            ),
+        };
         let (challenge_listen, dns01) = if let Some(raw_dns) = raw.dns01 {
             ensure!(
                 raw.challenge_listen.is_none(),
                 "challenge_listen is only for HTTP-01"
             );
-            (None, Some(Dns01::compile(raw_dns, dir, &domains).await?))
+            (
+                None,
+                Some(
+                    Dns01::compile(raw_dns, dir, &domains, outbound_family).await?,
+                ),
+            )
         } else {
             (
                 Some(
@@ -997,6 +1030,7 @@ impl AcmeConfig {
             deploy,
             directory_entry: None,
             challenge_ipv6_only: false,
+            outbound_family,
         })
     }
 
@@ -1054,17 +1088,17 @@ impl AcmeConfig {
         loop {
             let remaining = renew_at.saturating_sub(unix_now());
             if (remaining <= 0 || self.dns01.is_some()) && !self.issuance_enabled().await {
-                sleep(Duration::from_secs(30)).await;
+                wait_or_renew(&managed, Duration::from_secs(30)).await;
                 continue;
             }
             if !self.cleanup_dns(&lock).await {
-                sleep(delay).await;
+                wait_or_renew(&managed, delay).await;
                 delay = (delay * 2).min(Duration::from_secs(3600));
                 continue;
             }
             let remaining = renew_at.saturating_sub(unix_now());
             if remaining > 0 {
-                sleep(Duration::from_secs((remaining as u64).min(3600))).await;
+                wait_or_renew(&managed, Duration::from_secs((remaining as u64).min(3600))).await;
                 continue;
             }
             let issue = timeout(Duration::from_secs(360), self.issue(&managed, &lock));
@@ -1095,7 +1129,7 @@ impl AcmeConfig {
                 Err(_) => tracing::warn!("ACME issuance deadline elapsed"),
             }
             self.cleanup_dns(&lock).await;
-            sleep(delay).await;
+            wait_or_renew(&managed, delay).await;
             delay = (delay * 2).min(Duration::from_secs(3600));
         }
     }
@@ -1232,9 +1266,14 @@ impl AcmeConfig {
     }
 
     async fn account(&self, lock: &Arc<std::fs::File>) -> Result<Account> {
-        let builder = match &self.ca_file {
-            Some(root) => Account::builder_with_root(root)?,
-            None => Account::builder()?,
+        let builder = match (&self.outbound_family, &self.ca_file) {
+            // 签发网络: the family-pinned client loads the custom root
+            // itself (builder_with_http replaces the default client).
+            (Some(family), root) => Account::builder_with_http(Box::new(
+                FamilyClient::new(root.as_deref(), *family)?,
+            )),
+            (None, Some(root)) => Account::builder_with_root(root)?,
+            (None, None) => Account::builder()?,
         };
         if let Some(bytes) = read_saved(&self.state_dir.join(ACCOUNT_FILE)).await? {
             let account: StoredAccount =
@@ -1844,6 +1883,91 @@ pub(crate) async fn read_saved(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// WP-32 签发网络: the CA outbound client pinned to one address family
+/// — binding the local socket (0.0.0.0 / [::]) forces every connect
+/// attempt onto that family, IPv6 or IPv4.
+struct FamilyClient {
+    client: hyper_util::client::legacy::Client<
+        hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+        instant_acme::BodyWrapper<hyper::body::Bytes>,
+    >,
+}
+
+impl FamilyClient {
+    fn new(
+        root: Option<&Path>,
+        family: crate::dns01::OutboundFamily,
+    ) -> Result<Self> {
+        let mut connector = hyper_util::client::legacy::connect::HttpConnector::new();
+        // build() 默认放开 https；手工构造的连接器要显式放开。
+        connector.enforce_http(false);
+        connector.set_local_address(Some(family.local_address()));
+        let mut roots = rustls::RootCertStore::empty();
+        match root {
+            Some(path) => {
+                use rustls::pki_types::{CertificateDer, pem::PemObject};
+                let pem = std::fs::read(path).context("read ACME CA file")?;
+                let der = CertificateDer::from_pem_slice(&pem)
+                    .context("parse ACME CA certificate")?;
+                roots.add(der).context("trust the ACME CA certificate")?;
+            }
+            None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+        }
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let https = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(tls)
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(connector);
+        let client = hyper_util::client::legacy::Client::builder(
+            hyper_util::rt::TokioExecutor::new(),
+        )
+        .retry_canceled_requests(false)
+        .build(https);
+        Ok(Self { client })
+    }
+}
+
+impl instant_acme::HttpClient for FamilyClient {
+    fn request(
+        &self,
+        request: hyper::http::Request<instant_acme::BodyWrapper<hyper::body::Bytes>>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<
+                        instant_acme::BytesResponse,
+                        instant_acme::Error,
+                    >,
+                > + Send,
+        >,
+    > {
+        let client = self.client.clone();
+        Box::pin(async move {
+            let response = client
+                .request(request)
+                .await
+                .map_err(|error| instant_acme::Error::Other(Box::new(error)))?;
+            Ok(instant_acme::BytesResponse::from(response))
+        })
+    }
+}
+
+/// WP-32 立即续期: the issuer loop's wait — ends early when the renew
+/// endpoint wakes it (a stored permit survives between waits).
+pub(crate) async fn wait_or_renew(managed: &Managed, duration: Duration) {
+    let notified = managed.renew_requested.notified();
+    tokio::select! {
+        () = tokio::time::sleep(duration) => {}
+        () = notified => {}
+    }
+}
+
 pub(crate) fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1931,6 +2055,21 @@ fn challenge_response<B>(managed: &Managed, request: &Request<B>) -> Response<Fu
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn renew_request_ends_the_wait_immediately() {
+        let managed = std::sync::Arc::new(Managed::default());
+        // A stored permit (request first, wait after) ends an hour-long
+        // wait at once.
+        managed.request_renew();
+        let start = std::time::Instant::now();
+        wait_or_renew(&managed, Duration::from_secs(3600)).await;
+        assert!(start.elapsed() < Duration::from_secs(1));
+        // Without a request the wait runs its full (short) duration.
+        let managed = std::sync::Arc::new(Managed::default());
+        let start = std::time::Instant::now();
+        wait_or_renew(&managed, Duration::from_millis(50)).await;
+        assert!(start.elapsed() >= Duration::from_millis(45));
+    }
     use super::*;
 
     #[test]

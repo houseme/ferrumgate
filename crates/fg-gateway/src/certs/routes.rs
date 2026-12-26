@@ -247,8 +247,46 @@ fn rand_bytes<const N: usize>() -> [u8; N] {
     out
 }
 
+/// WP-32 立即续期: wakes the issuer for this entry — schedule and
+/// failure backoff are ignored, an already-running order simply
+/// reports its status. Only ACME entries renew.
+async fn certs_renew(state: Arc<CertsRoutesState>, path: Path<String>) -> axum::response::Response {
+    let config = read_config(&state.config_dir);
+    let Some(cert) = config.certs.iter().find(|cert| cert.key == path.as_str()) else {
+        return error(StatusCode::NOT_FOUND, "certificate entry not found");
+    };
+    if cert.source != CertSource::Acme {
+        return error(StatusCode::BAD_REQUEST, "only ACME entries renew on demand");
+    }
+    let (issuer_available, managed) = state.ssl.acme_status(cert);
+    if !issuer_available {
+        return error(StatusCode::CONFLICT, "the directory issuer is not ready");
+    }
+    // 清除退避并唤醒签发环：下一次等待即刻结束。
+    if !state.ssl.request_renew(path.as_str()) {
+        return error(StatusCode::CONFLICT, "issuance is not configured");
+    }
+    let now = SystemTime::now();
+    let installed = managed.as_ref().and_then(|cert| cert.directory.as_deref());
+    let needs = installed.is_none()
+        || installed.is_some_and(|loaded| {
+            super::renewal_reason(cert, Some(&loaded.info), &config.settings, now).is_some()
+        });
+    reply(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "requested": true,
+            "issued": installed.is_some(),
+            "issuedProfile": managed.as_ref().and_then(|cert| cert.issued_profile.clone()),
+            "expiresAt": installed.and_then(|cert| cert.info.not_after).map(humantime),
+            "needsRenewal": needs,
+        }),
+    )
+}
+
 pub fn mount(router: Router, state: Arc<CertsRoutesState>) -> Router {
-    let (list, create, copy) = (state.clone(), state.clone(), state.clone());
+    let (list, create, copy, renew) = (state.clone(), state.clone(), state.clone(), state.clone());
     let (replace, remove, remove_many) = (state.clone(), state.clone(), state.clone());
     let (enable, batch_enable, order) = (state.clone(), state.clone(), state.clone());
     let (group, settings_get, settings_put) = (state.clone(), state.clone(), state);
@@ -261,6 +299,10 @@ pub fn mount(router: Router, state: Arc<CertsRoutesState>) -> Router {
         .route(
             "/api/ssl/certs/{key}/copy",
             post(move |path: Path<String>| async move { certs_copy(copy, path).await }),
+        )
+        .route(
+            "/api/ssl/certs/{key}/renew",
+            post(move |path: Path<String>| async move { certs_renew(renew, path).await }),
         )
         .route(
             "/api/ssl/certs/{key}",
