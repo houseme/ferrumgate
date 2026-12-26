@@ -6427,3 +6427,13 @@ RUST_TEST_THREADS=2 cargo test --workspace --locked --offline --no-fail-fast --j
 ```
 
 复跑退出码为 0，3,500 项通过，0 失败，40 项默认忽略。其中 22 项 Pebble 回环另行串行执行，全部通过。已核对锁定的一层依赖树。格式、差异、工作区全目标严格 Clippy、无默认特性、全特性、仅启用 `mod-webterminal` 或 `mod-nettools` 的构建检查均通过。离线 `cargo deny` 和 `cargo audit` 通过，后者报告经 `openidconnect` 引入的 `chrono 0.4.46` 停止维护，沿用现有审计策略。
+
+### WP-25/26/24 收尾接线（2026-12-26）
+
+- OAuth 三段流（0a4be7d、79030a0）：start/callback 端点 + 异步交换腿 + 票据 finish——签名 state、PKCE S256（RFC 7636 附录 B 向量）、四提供方令牌/身份交换（GitHub login+数字 id 双别名、Google/OIDC sub+email、QQ form 体）、允许列表（别名与通配）、2 分钟票据绑定 origin；Site 增 oauthUsers；四个端到端测试对本地 mock 提供方。
+- 自助改密运行接线（8a93e90）：POST /password——同源校验、密码+TOTP 验证、8–128 校验、60 秒冷却、错误凭据共用限流器、运行时覆盖表使指纹变化即会话失效；登录/TOTP 验证路径经 with_password_overrides 即认新密码；五个管线测试。
+- knock 准入（468b2b4）：KnockGrants 表（v6 前缀桶默认 /64、每用户 16 个替换最早到期、回环/内网/链路本地/CGNAT 拒绝授权）+ /__gately_knock 入口页（会话保护、撤销、双栈探测签名令牌 2 分钟）+ 决策链 knock_ok 从表计算；Site 增 knockRule。
+- GeoIP（9826e19）：maxminddb 0.26（工作区）、尺寸上限 256 MiB、私有地址短路、ISO 码查询；Site 增 countryMode/countries 编译进决策链（deny 对查不到放行）；with_geoip 挂接查询闭包。
+- 订阅下载循环（68afc89）：注入式下载器、缓存重放（失败保留上次列表）、错误页置空列表语义、1 小时退避、区间钳制。
+- Passkey 接线（83f73bf）：SharedPasskeys 包 webauthn-rs 0.6（常驻凭据、每用户 10 个上限、SHA-256 派生稳定 user handle）+ 五个 JSON 端点（login begin/finish 签发会话、register begin/finish 先验密码+TOTP、remove）；失败 proof 进限流器；凭据运行时存储，持久化随设置保存路径。
+- 尚余：WP-32 目录 ACME 的签发执行（订单创建/fg-dns 提供商 DNS-01/HTTP-01 监听/证书写回 ssl.json/续期调度挂钩——M 规模集成，需独立会话）、Passkey 与改密的持久化保存路径（随 WP-63/07 设置保存）。
