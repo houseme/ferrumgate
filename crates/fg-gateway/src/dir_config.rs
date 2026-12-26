@@ -58,17 +58,21 @@ async fn read_json<T: for<'de> Deserialize<'de>>(dir: &Path, name: &str) -> Resu
 
 /// Assembles the runtime config from a configuration directory. The legacy
 /// managed state is not used by the directory certificate provider.
+pub type AdminBridgeValidator =
+    std::sync::Arc<dyn Fn(&[&str]) -> Option<String> + Send + Sync>;
+
 pub(crate) async fn load(
     dir: &Path,
     managed: Arc<Managed>,
     previous: Option<&Generation>,
     web_auth_events: Option<&EventBus>,
+    admin_bridge: Option<AdminBridgeValidator>,
 ) -> Result<Config> {
-    load_inner(dir, previous, false, web_auth_events, Some(managed)).await
+    load_inner(dir, previous, false, web_auth_events, Some(managed), admin_bridge).await
 }
 
 pub(crate) async fn check(dir: &Path) -> Result<Config> {
-    load_inner(dir, None, true, None, None).await
+    load_inner(dir, None, true, None, None, None).await
 }
 
 pub(crate) async fn acme_outbound_permitted(dir: &Path) -> bool {
@@ -83,6 +87,7 @@ async fn load_inner(
     checking: bool,
     web_auth_events: Option<&EventBus>,
     managed: Option<Arc<Managed>>,
+    admin_bridge: Option<AdminBridgeValidator>,
 ) -> Result<Config> {
     ensure!(dir.is_dir(), "配置目录 {} 不存在或不是目录", dir.display());
     // A standalone data-plane process or fgate check does not open a
@@ -334,6 +339,11 @@ async fn load_inner(
             .with_sso_domains(settings.sso_domains.clone())
             .with_config_dir(dir.to_path_buf())
             .with_self_service(settings.self_service_password);
+            // WP-25 adminPass: the management plane validates the
+            // gately_admin cookie candidates against live sessions.
+            if let Some(bridge) = &admin_bridge {
+                inner.attach_admin_bridge(std::sync::Arc::clone(bridge));
+            }
             Arc::new(match passkeys {
                 Some(manager) => inner.with_passkeys(manager),
                 None => inner,

@@ -674,7 +674,8 @@ async fn admin_bridge_authenticates_management_cookie() -> Result<()> {
             .map(|_| "root".to_owned())
     };
     let authenticator = Authenticator::new(b"pw-secret", Vec::new())
-        .with_admin_bridge(Arc::new(validator));
+        .with_self_service(true);
+    authenticator.attach_admin_bridge(Arc::new(validator));
     let gateway = spawn_frontend(
         Proxy::new(routes, &Settings::default(), tls)
             .with_authenticator(Arc::new(authenticator)),

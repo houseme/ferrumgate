@@ -8,6 +8,7 @@ mod cert_deploy;
 pub mod certs;
 mod config;
 pub mod dir_config;
+pub use dir_config::AdminBridgeValidator;
 mod dns01;
 mod domains;
 mod forward_metrics;

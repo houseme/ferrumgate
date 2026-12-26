@@ -75,10 +75,10 @@ pub struct Authenticator {
     sso_domains: Vec<String>,
     /// WP-25 adminPass: validates up to 4 candidate `gately_admin`
     /// cookie values, returning the admin username when one is a live
-    /// management session. Wired by the management layer; None = the
-    /// bridge is off.
+    /// management session. Attached once at startup by the management
+    /// plane; absent = the bridge is off.
     admin_bridge:
-        Option<std::sync::Arc<dyn Fn(&[&str]) -> Option<String> + Send + Sync>>,
+        std::sync::OnceLock<std::sync::Arc<dyn Fn(&[&str]) -> Option<String> + Send + Sync>>,
     /// WP-25: the shared-user passkey manager (None = passkey login
     /// disabled for this generation).
     passkeys: Option<std::sync::Arc<passkey::SharedPasskeys>>,
@@ -107,9 +107,9 @@ impl Authenticator {
             cooldown: password::Cooldown::default(),
             self_service: false,
             sso_domains: Vec::new(),
-            admin_bridge: None,
             passkeys: None,
             config_dir: None,
+            admin_bridge: std::sync::OnceLock::new(),
         }
     }
 
@@ -137,13 +137,13 @@ impl Authenticator {
 
     /// Hooks the management-session validator for the adminPass bridge
     /// (WP-25 后台登录免认证): the site auth accepts a live management
-    /// session's `gately_admin` cookie as `gately:<username>`.
-    pub fn with_admin_bridge(
-        mut self,
+    /// session's `gately_admin` cookie as `gately:<username>`. Called
+    /// once at startup by the management plane.
+    pub fn attach_admin_bridge(
+        &self,
         validator: std::sync::Arc<dyn Fn(&[&str]) -> Option<String> + Send + Sync>,
-    ) -> Self {
-        self.admin_bridge = Some(validator);
-        self
+    ) {
+        let _ = self.admin_bridge.set(validator);
     }
 
     /// Attaches the shared-user passkey manager (WP-25 `passkeyLogin`).
@@ -233,14 +233,14 @@ impl Authenticator {
     /// values (at most 4) against the management session bridge;
     /// returns the admin username when one is a live session.
     pub fn validate_admin_cookies(&self, candidates: &[&str]) -> Option<String> {
-        let bridge = self.admin_bridge.as_ref()?;
+        let bridge = self.admin_bridge.get()?;
         candidates.iter().find_map(|value| bridge(&[value]))
     }
 
     /// Is the adminPass bridge attached? (The dispatcher skips the
     /// gately_admin check when no validator is wired.)
     pub fn admin_bridge_attached(&self) -> bool {
-        self.admin_bridge.is_some()
+        self.admin_bridge.get().is_some()
     }
 
     /// The event bus this authenticator publishes on.

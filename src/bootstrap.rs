@@ -399,6 +399,19 @@ pub async fn serve(
         let listener_rollback_store = store.clone();
         let protoroute_deadline = listener_deadline.as_ref()
             .filter(|deadline| deadline.config == GuardedConfig::Protoroute).cloned();
+        // WP-25 adminPass: the site auth validates the gately_admin
+        // cookie candidates against live management sessions — only
+        // administrators without a pending password change pass.
+        let accounts_for_bridge = accounts.clone();
+        let admin_bridge: fg_gateway::AdminBridgeValidator = Arc::new(
+            move |candidates: &[&str]| {
+                candidates.iter().find_map(|token| {
+                    let identity = accounts_for_bridge.identify(token)?;
+                    (identity.role == fg_auth::Role::Admin && !identity.must_change_password)
+                        .then(|| format!("gately:{}", identity.username))
+                })
+            },
+        );
         let gateway = async move {
             fg_gateway::serve_managed_with_confirmation(
                 (!demo).then_some(config),
@@ -408,6 +421,7 @@ pub async fn serve(
                 shutdown,
                 gateway_guard,
                 guarded_listener,
+                Some(admin_bridge),
             )
             .await
         };

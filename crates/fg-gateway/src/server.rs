@@ -217,7 +217,7 @@ impl Generation {
 
 /// Run the configured data plane until a process shutdown signal arrives.
 pub async fn serve(path: PathBuf) -> Result<()> {
-    serve_gateway(path, &[], None, None, None, GuardOptions::default(), None).await
+    serve_gateway(path, &[], None, None, None, GuardOptions::default(), None, None).await
 }
 
 /// Optional Guard integration for managed directory-mode data-plane listeners.
@@ -378,6 +378,7 @@ pub async fn serve_with_management(
         None,
         GuardOptions::default(),
         None,
+            None,
     )
     .await
 }
@@ -397,6 +398,7 @@ pub async fn serve_with_management_events(
         None,
         GuardOptions::default(),
         None,
+            None,
     )
     .await
 }
@@ -416,7 +418,17 @@ pub async fn serve_managed(
     shutdown: oneshot::Receiver<()>,
     guard: GuardOptions,
 ) -> Result<()> {
-    serve_managed_with_confirmation(path, disabled, ready, events, shutdown, guard, None).await
+    serve_managed_with_confirmation(
+        path,
+        disabled,
+        ready,
+        events,
+        shutdown,
+        guard,
+        None,
+        None,
+    )
+    .await
 }
 
 /// Requires every listener in the selected guarded topology before publishing readiness.
@@ -428,6 +440,7 @@ pub async fn serve_managed_with_confirmation(
     shutdown: oneshot::Receiver<()>,
     guard: GuardOptions,
     confirmation: Option<GuardedListener>,
+    admin_bridge: Option<crate::dir_config::AdminBridgeValidator>,
 ) -> Result<()> {
     match path {
         Some(path) => {
@@ -439,6 +452,7 @@ pub async fn serve_managed_with_confirmation(
                 Some(shutdown),
                 guard,
                 confirmation,
+                admin_bridge,
             )
             .await
         }
@@ -522,6 +536,7 @@ async fn serve_gateway(
     shutdown: Option<oneshot::Receiver<()>>,
     guard: GuardOptions,
     confirmation: Option<GuardedListener>,
+    admin_bridge: Option<crate::dir_config::AdminBridgeValidator>,
 ) -> Result<()> {
     let managed = Arc::new(Managed::default());
     let web_auth_events = events
@@ -532,7 +547,8 @@ async fn serve_gateway(
     // configuration directory (ferrumgate.json + webservice.json + …).
     let directory_config = path.is_dir();
     let config = if directory_config {
-        crate::dir_config::load(&path, managed.clone(), None, web_auth_events.as_ref()).await?
+        let bridge_for_load = admin_bridge.clone();
+        crate::dir_config::load(&path, managed.clone(), None, web_auth_events.as_ref(), bridge_for_load).await?
     } else {
         config::load(&path, managed.clone()).await?
     };
@@ -859,6 +875,7 @@ async fn serve_gateway(
                             managed.clone(),
                             Some(&previous),
                             web_auth_events.as_ref(),
+                            admin_bridge.clone(),
                         )
                         .await?
                     } else {
