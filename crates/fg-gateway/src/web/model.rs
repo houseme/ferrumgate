@@ -56,6 +56,15 @@ pub struct Settings {
     /// characters); empty disables the marker entirely.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub auth_marker_key: String,
+    /// WP-25 第三方登录: the providers (key doubles as the identity
+    /// prefix `github:octocat`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub oauth_providers: Vec<OAuthProviderSite>,
+    /// WP-25 第三方登录: the callback base (`https://gate.example.com`)
+    /// for deployments behind another origin; empty uses the request
+    /// host.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub oauth_callback_base: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oidc: Option<super::oidc::model::OidcSettings>,
 }
@@ -71,6 +80,20 @@ pub struct IpListSite {
     pub url: String,
     pub refresh_hours: u32,
     pub remark: String,
+}
+
+/// One third-party login provider (WP-25): the key doubles as the
+/// identity prefix (`github:octocat`); `kind` is github/google/qq/oidc
+/// and `issuer` is the OIDC discovery root (required for oidc).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct OAuthProviderSite {
+    pub key: String,
+    pub name: String,
+    pub kind: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub issuer: String,
 }
 
 /// One temporary share link (WP-26): `?_gs=token` exchanges for a
@@ -102,6 +125,8 @@ impl Default for Settings {
             self_service_password: false,
             passkey_login: false,
             auth_marker_key: String::new(),
+            oauth_providers: Vec::new(),
+            oauth_callback_base: String::new(),
             oidc: None,
         }
     }
@@ -961,6 +986,8 @@ mod tests {
                 self_service_password: false,
                 passkey_login: false,
             auth_marker_key: String::new(),
+            oauth_providers: Vec::new(),
+            oauth_callback_base: String::new(),
                 oidc: None,
             },
             listeners: vec![

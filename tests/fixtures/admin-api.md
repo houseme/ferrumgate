@@ -88,6 +88,8 @@
 | POST | `/api/webservice/sites/batch` | Update multiple sites | webservice:write |
 | GET | `/api/webservice/settings` | Get Web settings | webservice:read |
 | PUT | `/api/webservice/settings` | Update Web settings | webservice:write |
+| GET | `/api/webservice/settings/secrets/oauth` | Reveal the OAuth client secrets | webservice:write |
+| GET | `/api/webservice/settings/secrets/marker` | Reveal the auth marker key | webservice:write |
 | GET | `/api/webservice/geoip` | Show the imported GeoIP database state | webservice:read |
 | DELETE | `/api/webservice/geoip` | Remove the imported GeoIP database | webservice:write |
 | POST | `/api/webservice/geoip/download` | Import a GeoIP database from a URL | webservice:write |

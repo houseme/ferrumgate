@@ -41,6 +41,8 @@ const PREVIEW_DOMAIN: &[u8] = b"ferrumgate:web-listeners-enable:v1\0";
 const CONFIG: &str = "webservice";
 const ACTIVATION: &str = "x-ferrumgate-activation";
 const SETTINGS: &str = "/api/webservice/settings";
+const SETTINGS_SECRETS_OAUTH: &str = "/api/webservice/settings/secrets/oauth";
+const SETTINGS_SECRETS_MARKER: &str = "/api/webservice/settings/secrets/marker";
 const SITES: &str = "/api/webservice/listeners/{key}/sites";
 const MAX_BATCH_SITES: usize = 200;
 const LOGIN_PREVIEW_LIMIT: u64 = 4 * 1024;
@@ -393,8 +395,39 @@ pub(super) fn mount(
             }
         })
         .route(Method::PUT, SETTINGS, "Update Web settings", {
+            let state = state.clone();
             move |ApiJson(update): ApiJson<SettingsUpdate>| {
                 change_config(state, move |file| update_settings(file, update))
+            }
+        })
+        .route(Method::GET, SETTINGS_SECRETS_OAUTH, "Reveal the OAuth client secrets", {
+            let state = state.clone();
+            move || async move {
+                let settings = read_config(state).await?.settings;
+                let providers: Vec<_> = settings
+                    .oauth_providers
+                    .iter()
+                    .map(|provider| {
+                        serde_json::json!({
+                            "key": provider.key,
+                            "name": provider.name,
+                            "kind": provider.kind,
+                            "clientId": provider.client_id,
+                            "clientSecret": provider.client_secret,
+                            "issuer": provider.issuer,
+                        })
+                    })
+                    .collect();
+                Ok::<_, ApiError>(Json(serde_json::json!({ "providers": providers })))
+            }
+        })
+        .route(Method::GET, SETTINGS_SECRETS_MARKER, "Reveal the auth marker key", {
+            let state = state.clone();
+            move || async move {
+                let settings = read_config(state).await?.settings;
+                Ok::<_, ApiError>(Json(serde_json::json!({
+                    "authMarkerKey": settings.auth_marker_key,
+                })))
             }
         })
 }
@@ -579,6 +612,11 @@ struct SettingsUpdate {
     /// submitted verbatim.
     #[allow(dead_code)]
     ip_lists: Option<Vec<fg_gateway::web::model::IpListSite>>,
+    /// WP-25 第三方登录: the providers (client secrets masked in the
+    /// view; a masked submission keeps the stored value) and the
+    /// callback base.
+    oauth_providers: Option<Vec<fg_gateway::web::model::OAuthProviderSite>>,
+    oauth_callback_base: Option<String>,
 }
 
 fn update_settings(
@@ -637,19 +675,45 @@ fn update_settings(
     view.passkey_login = update.passkey_login.unwrap_or(settings.passkey_login);
     // 订阅列表由专属 API 管理：提交的视图原样保留存量。
     view.ip_lists.clone_from(&settings.ip_lists);
+    // WP-25 第三方登录: masked secrets keep the stored values; a real
+    // secret replaces it. The callback base round-trips as-is.
+    if let Some(providers) = update.oauth_providers {
+        let merged = providers
+            .into_iter()
+            .map(|mut provider| {
+                if provider.client_secret == SECRET_MASK
+                    && let Some(stored) = settings
+                        .oauth_providers
+                        .iter()
+                        .find(|stored| stored.key == provider.key)
+                {
+                    provider.client_secret = stored.client_secret.clone();
+                }
+                provider
+            })
+            .collect::<Vec<_>>();
+        view.oauth_providers = merged;
+    }
+    view.oauth_callback_base = update
+        .oauth_callback_base
+        .unwrap_or_else(|| settings.oauth_callback_base.clone());
 
     let changed = view.enable != settings.enable
         || view.stats_enabled != settings.stats_enabled
         || view.response_header_timeout_ms != settings.response_header_timeout_ms
         || view.auth_marker_key != settings.auth_marker_key
         || view.self_service_password != settings.self_service_password
-        || view.passkey_login != settings.passkey_login;
+        || view.passkey_login != settings.passkey_login
+        || view.oauth_providers != settings.oauth_providers
+        || view.oauth_callback_base != settings.oauth_callback_base;
     settings.enable = view.enable;
     settings.stats_enabled = view.stats_enabled;
     settings.response_header_timeout_ms = view.response_header_timeout_ms;
     settings.auth_marker_key = view.auth_marker_key.clone();
     settings.self_service_password = view.self_service_password;
     settings.passkey_login = view.passkey_login;
+    settings.oauth_providers = view.oauth_providers.clone();
+    settings.oauth_callback_base = view.oauth_callback_base.clone();
     Ok((Json(view), changed))
 }
 
@@ -662,6 +726,9 @@ fn settings_view(mut settings: Settings) -> Settings {
     };
     mask(&mut settings.auth_secret);
     mask(&mut settings.auth_marker_key);
+    for provider in &mut settings.oauth_providers {
+        mask(&mut provider.client_secret);
+    }
     for user in &mut settings.auth_users {
         mask(&mut user.password);
         mask(&mut user.totp_secret);

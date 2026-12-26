@@ -294,6 +294,8 @@ async fn load_inner(
         .await
         .map_err(|errors| anyhow::anyhow!("webservice.json 校验失败：{}", errors.join("；")))?;
         routes.panels.clone_from(&panel_links);
+        // WP-25 第三方登录: provider compilation validates at load.
+        let oauth_providers = oauth_providers(&webservice.settings)?;
         let authenticator = has_auth(listener).then(|| {
             let tag = signing_key
                 .as_ref()
@@ -338,7 +340,11 @@ async fn load_inner(
             }
             .with_sso_domains(settings.sso_domains.clone())
             .with_config_dir(dir.to_path_buf())
-            .with_self_service(settings.self_service_password);
+            .with_self_service(settings.self_service_password)
+            // WP-25 第三方登录: the configured providers and the pinned
+            // callback base (external origin deployments).
+            .with_oauth_providers(oauth_providers.clone())
+            .with_oauth_callback_base(&settings.oauth_callback_base);
             // WP-25 adminPass: the management plane validates the
             // gately_admin cookie candidates against live sessions.
             if let Some(bridge) = &admin_bridge {
@@ -394,6 +400,59 @@ async fn load_inner(
             .collect(),
         config_dir: Some(dir.to_path_buf()),
     })
+}
+
+/// WP-25 第三方登录: compiles the settings providers; invalid entries
+/// are rejected at load (the directory must not serve a broken
+/// provider silently).
+fn oauth_providers(
+    settings: &WebSettings,
+) -> anyhow::Result<Vec<crate::web::auth::oauth::OAuthProvider>> {
+    use crate::web::auth::oauth::{OAuthProvider, ProviderKind};
+    let mut providers = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in &settings.oauth_providers {
+        let kind = ProviderKind::parse(&entry.kind)
+            .unwrap_or_else(|| panic!("oauth provider {} has an unknown kind {}", entry.key, entry.kind));
+        anyhow::ensure!(
+            !entry.key.is_empty()
+                && !entry.key.contains(':')
+                && entry.key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            "oauth provider keys must be [a-zA-Z0-9_-] ({})",
+            entry.key
+        );
+        anyhow::ensure!(
+            seen.insert(entry.key.clone()),
+            "duplicate oauth provider key {}",
+            entry.key
+        );
+        anyhow::ensure!(
+            !entry.client_id.is_empty() && !entry.client_secret.is_empty(),
+            "oauth provider {} needs clientId and clientSecret",
+            entry.key
+        );
+        if kind == ProviderKind::Oidc {
+            let issuer = entry.issuer.trim_end_matches('/');
+            anyhow::ensure!(
+                issuer.starts_with("https://"),
+                "oauth provider {} (oidc) needs an https issuer",
+                entry.key
+            );
+        }
+        providers.push(OAuthProvider {
+            key: entry.key.clone(),
+            name: if entry.name.is_empty() {
+                entry.key.clone()
+            } else {
+                entry.name.clone()
+            },
+            kind,
+            client_id: entry.client_id.clone(),
+            client_secret: entry.client_secret.clone(),
+            issuer: entry.issuer.clone(),
+        });
+    }
+    Ok(providers)
 }
 
 fn auth_users(settings: &WebSettings) -> Vec<AuthUser> {

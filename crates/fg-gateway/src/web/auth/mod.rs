@@ -91,6 +91,8 @@ pub struct Authenticator {
     basic_trust: trust::BasicTrustCache,
     /// WP-25 认证标记: both layers share this key (empty = off).
     auth_marker_key: String,
+    /// WP-25 第三方登录: the callback base (empty = the request host).
+    oauth_callback_base: String,
 }
 
 impl Authenticator {
@@ -118,6 +120,7 @@ impl Authenticator {
             share_uses: std::sync::Mutex::new(std::collections::HashMap::new()),
             basic_trust: trust::BasicTrustCache::new(),
             auth_marker_key: String::new(),
+            oauth_callback_base: String::new(),
             admin_bridge: std::sync::OnceLock::new(),
         }
     }
@@ -317,6 +320,13 @@ impl Authenticator {
     /// Verifies a session cookie value against the host.
     pub fn verify_session(&self, value: &str, host: &str, now: SystemTime) -> Option<SiteSession> {
         session::verify(&self.secret, value, host, now)
+    }
+
+    /// WP-25 第三方登录: pins the callback base for deployments whose
+    /// external origin differs from the request host.
+    pub fn with_oauth_callback_base(mut self, base: &str) -> Self {
+        self.oauth_callback_base = base.trim_end_matches('/').to_owned();
+        self
     }
 
     /// WP-25 认证标记: configures the shared marker key (≥16 chars).
@@ -727,7 +737,11 @@ impl Authenticator {
             .lock()
             .expect("pkce table")
             .insert(signed.clone(), verifier);
-        let redirect_uri = format!("https://{}{AUTH_PATH}/oauth/callback", cx.host);
+        let redirect_uri = if self.oauth_callback_base.is_empty() {
+            format!("https://{}{AUTH_PATH}/oauth/callback", cx.host)
+        } else {
+            format!("{}{AUTH_PATH}/oauth/callback", self.oauth_callback_base)
+        };
         let url =
             crate::web::auth::oauth::flow::authorize_url(provider, &signed, &redirect_uri, &pkce);
         let nonce_cookie = (
