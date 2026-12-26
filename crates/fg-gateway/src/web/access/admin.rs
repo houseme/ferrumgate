@@ -16,6 +16,17 @@ use crate::web::model::{IpListSite, ShareLinkSite, Settings};
 
 pub struct AccessAdminState {
     pub config_dir: PathBuf,
+    /// The site whose share links the API manages (WP-26 share links
+    /// are per-site).
+    pub share_site_key: String,
+}
+
+fn read_config(dir: &std::path::Path) -> crate::web::model::FileConfig {
+    let path = dir.join("webservice.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => Default::default(),
+    }
 }
 
 fn read_settings(dir: &std::path::Path) -> Settings {
@@ -28,12 +39,9 @@ fn read_settings(dir: &std::path::Path) -> Settings {
     }
 }
 
-fn persist(dir: &std::path::Path, settings: &Settings) -> Result<(), String> {
+fn persist_config(dir: &std::path::Path, config: &crate::web::model::FileConfig) -> Result<(), String> {
     let path = dir.join("webservice.json");
-    let mut config: crate::web::model::FileConfig =
-        serde_json::from_slice(&std::fs::read(&path).unwrap_or_default()).unwrap_or_default();
-    config.settings = settings.clone();
-    let bytes = serde_json::to_string_pretty(&config)
+    let bytes = serde_json::to_string_pretty(config)
         .map_err(|error| error.to_string())?;
     let temp = path.with_extension("json.tmp");
     std::fs::write(&temp, bytes).map_err(|error| error.to_string())?;
@@ -120,12 +128,17 @@ async fn lists_create(state: std::sync::Arc<AccessAdminState>, body: Bytes) -> h
     if entry.key.is_empty() {
         entry.key = token();
     }
-    let mut settings = read_settings(&state.config_dir);
-    if settings.ip_lists.iter().any(|list| list.key == entry.key) {
+    let mut config = read_config(&state.config_dir);
+    if config
+        .settings
+        .ip_lists
+        .iter()
+        .any(|list| list.key == entry.key)
+    {
         return error(StatusCode::CONFLICT, "订阅列表 key 已存在");
     }
-    settings.ip_lists.push(entry);
-    match persist(&state.config_dir, &settings) {
+    config.settings.ip_lists.push(entry);
+    match persist_config(&state.config_dir, &config) {
         Ok(()) => reply(StatusCode::CREATED, json!({"ok": true})),
         Err(text) => error(StatusCode::INTERNAL_SERVER_ERROR, &text),
     }
@@ -135,8 +148,13 @@ async fn lists_replace(state: std::sync::Arc<AccessAdminState>, path: Path<Strin
     let Ok(mut entry) = serde_json::from_slice::<IpListSite>(&body) else {
         return error(StatusCode::BAD_REQUEST, "订阅列表格式无效");
     };
-    let mut settings = read_settings(&state.config_dir);
-    let Some(existing) = settings.ip_lists.iter_mut().find(|list| list.key == path.as_str()) else {
+    let mut config = read_config(&state.config_dir);
+    let Some(existing) = config
+        .settings
+        .ip_lists
+        .iter_mut()
+        .find(|list| list.key == path.as_str())
+    else {
         return error(StatusCode::NOT_FOUND, "订阅列表不存在");
     };
     existing.name = entry.name;
@@ -144,20 +162,23 @@ async fn lists_replace(state: std::sync::Arc<AccessAdminState>, path: Path<Strin
     existing.url = entry.url;
     existing.refresh_hours = entry.refresh_hours;
     existing.remark = entry.remark;
-    match persist(&state.config_dir, &settings) {
+    match persist_config(&state.config_dir, &config) {
         Ok(()) => reply(StatusCode::OK, json!({"ok": true})),
         Err(text) => error(StatusCode::INTERNAL_SERVER_ERROR, &text),
     }
 }
 
 async fn lists_remove(state: std::sync::Arc<AccessAdminState>, path: Path<String>) -> hyper::Response<axum::body::Body> {
-    let mut settings = read_settings(&state.config_dir);
-    let before = settings.ip_lists.len();
-    settings.ip_lists.retain(|list| list.key != path.as_str());
-    if settings.ip_lists.len() == before {
+    let mut config = read_config(&state.config_dir);
+    let before = config.settings.ip_lists.len();
+    config
+        .settings
+        .ip_lists
+        .retain(|list| list.key != path.as_str());
+    if config.settings.ip_lists.len() == before {
         return error(StatusCode::NOT_FOUND, "订阅列表不存在");
     }
-    match persist(&state.config_dir, &settings) {
+    match persist_config(&state.config_dir, &config) {
         Ok(()) => reply(StatusCode::OK, json!({"ok": true})),
         Err(text) => error(StatusCode::INTERNAL_SERVER_ERROR, &text),
     }
@@ -204,9 +225,26 @@ async fn lists_refresh(state: std::sync::Arc<AccessAdminState>, path: Path<Strin
     )
 }
 
+fn share_links_of<'a>(
+    config: &'a mut crate::web::model::FileConfig,
+    site_key: &str,
+) -> Result<&'a mut Vec<ShareLinkSite>, String> {
+    config
+        .listeners
+        .iter_mut()
+        .flat_map(|listener| listener.sites.iter_mut())
+        .find(|site| site.key == site_key)
+        .map(|site| &mut site.share_links)
+        .ok_or_else(|| format!("site {site_key:?} 不存在"))
+}
+
 async fn links_all(state: std::sync::Arc<AccessAdminState>) -> hyper::Response<axum::body::Body> {
-    let settings = read_settings(&state.config_dir);
-    reply(StatusCode::OK, serde_json::to_value(&settings.share_links).unwrap_or_else(|_| json!([])))
+    let mut config = read_config(&state.config_dir);
+    let links = match share_links_of(&mut config, &state.share_site_key) {
+        Ok(links) => links.clone(),
+        Err(reason) => return error(StatusCode::NOT_FOUND, &reason),
+    };
+    reply(StatusCode::OK, serde_json::to_value(links).unwrap_or_else(|_| json!([])))
 }
 
 async fn links_create(state: std::sync::Arc<AccessAdminState>, body: Bytes) -> hyper::Response<axum::body::Body> {
@@ -219,13 +257,17 @@ async fn links_create(state: std::sync::Arc<AccessAdminState>, body: Bytes) -> h
     if link.token.len() < 16 {
         link.token = token() + &token();
     }
-    let mut settings = read_settings(&state.config_dir);
+    let mut config = read_config(&state.config_dir);
+    let links = match share_links_of(&mut config, &state.share_site_key) {
+        Ok(links) => links,
+        Err(reason) => return error(StatusCode::NOT_FOUND, &reason),
+    };
     let key = link.key.clone();
-    if settings.share_links.iter().any(|link| link.key == key) {
+    if links.iter().any(|link| link.key == key) {
         return error(StatusCode::CONFLICT, "分享链接 key 已存在");
     }
-    settings.share_links.push(link);
-    match persist(&state.config_dir, &settings) {
+    links.push(link);
+    match persist_config(&state.config_dir, &config) {
         Ok(()) => reply(StatusCode::CREATED, json!({"ok": true})),
         Err(text) => error(StatusCode::INTERNAL_SERVER_ERROR, &text),
     }
@@ -235,8 +277,15 @@ async fn links_replace(state: std::sync::Arc<AccessAdminState>, path: Path<Strin
     let Ok(submitted) = serde_json::from_slice::<ShareLinkSite>(&body) else {
         return error(StatusCode::BAD_REQUEST, "分享链接格式无效");
     };
-    let mut settings = read_settings(&state.config_dir);
-    let Some(existing) = settings.share_links.iter_mut().find(|link| link.key == path.as_str()) else {
+    let mut config = read_config(&state.config_dir);
+    let links = match share_links_of(&mut config, &state.share_site_key) {
+        Ok(links) => links,
+        Err(reason) => return error(StatusCode::NOT_FOUND, &reason),
+    };
+    let Some(existing) = links
+        .iter_mut()
+        .find(|link| link.key == path.as_str())
+    else {
         return error(StatusCode::NOT_FOUND, "分享链接不存在");
     };
     // Merge: an empty submitted token keeps the stored one (the API
@@ -248,20 +297,24 @@ async fn links_replace(state: std::sync::Arc<AccessAdminState>, path: Path<Strin
     existing.expires_at = submitted.expires_at;
     existing.max_uses = submitted.max_uses;
     existing.path_prefix = submitted.path_prefix;
-    match persist(&state.config_dir, &settings) {
+    match persist_config(&state.config_dir, &config) {
         Ok(()) => reply(StatusCode::OK, json!({"ok": true})),
         Err(text) => error(StatusCode::INTERNAL_SERVER_ERROR, &text),
     }
 }
 
 async fn links_remove(state: std::sync::Arc<AccessAdminState>, path: Path<String>) -> hyper::Response<axum::body::Body> {
-    let mut settings = read_settings(&state.config_dir);
-    let before = settings.share_links.len();
-    settings.share_links.retain(|link| link.key != path.as_str());
-    if settings.share_links.len() == before {
+    let mut config = read_config(&state.config_dir);
+    let links = match share_links_of(&mut config, &state.share_site_key) {
+        Ok(links) => links,
+        Err(reason) => return error(StatusCode::NOT_FOUND, &reason),
+    };
+    let before = links.len();
+    links.retain(|link| link.key != path.as_str());
+    if links.len() == before {
         return error(StatusCode::NOT_FOUND, "分享链接不存在");
     }
-    match persist(&state.config_dir, &settings) {
+    match persist_config(&state.config_dir, &config) {
         Ok(()) => reply(StatusCode::OK, json!({"ok": true})),
         Err(text) => error(StatusCode::INTERNAL_SERVER_ERROR, &text),
     }
@@ -281,7 +334,10 @@ mod tests {
     #[test]
     fn list_crud_roundtrips_through_webservice_json() {
         let dir = temp_dir("list-crud");
-        let state = std::sync::Arc::new(AccessAdminState { config_dir: dir.clone() });
+        let state = std::sync::Arc::new(AccessAdminState {
+            config_dir: dir.clone(),
+            share_site_key: "site".to_owned(),
+        });
         let body = Bytes::from(
             json!({"key": "feeds", "name": "block feeds", "enable": true, "url": "https://feeds.test/list"}).to_string(),
         );
@@ -315,13 +371,37 @@ mod tests {
     #[test]
     fn share_link_tokens_generate_at_the_floor() {
         let dir = temp_dir("share-links");
-        let state = std::sync::Arc::new(AccessAdminState { config_dir: dir.clone() });
+        let state = std::sync::Arc::new(AccessAdminState {
+            config_dir: dir.clone(),
+            share_site_key: "site".to_owned(),
+        });
+        // Seed a site whose key matches the state's share_site_key.
+        let site = crate::web::model::Site {
+            key: "site".to_owned(),
+            enable: true,
+            ..crate::web::model::Site::default()
+        };
+        let config = crate::web::model::FileConfig {
+            listeners: vec![crate::web::model::Listener {
+                key: "seed".to_owned(),
+                enable: true,
+                sites: vec![site],
+                ..crate::web::model::Listener::default()
+            }],
+            ..crate::web::model::FileConfig::default()
+        };
+        std::fs::write(
+            dir.join("webservice.json"),
+            serde_json::to_string_pretty(&config).expect("serialize"),
+        )
+        .expect("write seed");
         let body = Bytes::from(json!({"name": "guest link"}).to_string());
         let _ = futures_executor_block(links_create(state.clone(), body));
-        let settings = read_settings(&dir);
-        assert_eq!(settings.share_links.len(), 1);
-        assert!(settings.share_links[0].token.len() >= 16, "token floor");
-        assert!(!settings.share_links[0].key.is_empty());
+        let config = read_config(&dir);
+        let links = &config.listeners[0].sites[0].share_links;
+        assert_eq!(links.len(), 1);
+        assert!(links[0].token.len() >= 16, "token floor");
+        assert!(!links[0].key.is_empty());
     }
 
     // Minimal block-on helper for the sync tests (tokio rt is available

@@ -41,8 +41,6 @@ pub struct Settings {
     /// WP-26: subscription IP lists — downloaded, cached, and queried by
     /// the access rules through the registry.
     pub ip_lists: Vec<IpListSite>,
-    /// WP-26: temporary share links (`?_gs=token`).
-    pub share_links: Vec<ShareLinkSite>,
     /// WP-24: single-sign-on parent domains.
     pub sso_domains: Vec<String>,
     /// WP-24: automatic ban seconds after repeated auth failures
@@ -95,7 +93,6 @@ impl Default for Settings {
             auth_secret: String::new(),
             auth_users: Vec::new(),
             ip_lists: Vec::new(),
-            share_links: Vec::new(),
             sso_domains: Vec::new(),
             auto_ban_seconds: 0,
             self_service_password: false,
@@ -420,6 +417,8 @@ pub struct Site {
     pub country_mode: String,
     /// The ISO country codes the mode applies to.
     pub countries: Vec<String>,
+    /// WP-26: temporary share links for this site (`?_gs=token`).
+    pub share_links: Vec<ShareLinkSite>,
     /// WP-26: the knock rule key this site requires admission from
     /// (empty = no knock). Authenticated visitors can register grants
     /// for it through the entry page.
@@ -549,6 +548,7 @@ impl Default for Site {
             oauth_users: Vec::new(),
             country_mode: String::new(),
             countries: Vec::new(),
+            share_links: Vec::new(),
             knock_rule: String::new(),
             login_branding: None,
             forward_auth: None,
@@ -941,7 +941,6 @@ mod tests {
                 auth_secret: String::new(),
                 auth_users: Vec::new(),
                 ip_lists: Vec::new(),
-                share_links: Vec::new(),
                 sso_domains: Vec::new(),
                 auto_ban_seconds: 0,
                 self_service_password: false,
