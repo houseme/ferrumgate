@@ -150,6 +150,45 @@ mod tests {
         }
     }
 
+    /// WP-26/25/31/32 新增端点的演示覆盖：写默认拒绝、读默认放行。
+    #[test]
+    fn new_management_endpoints_follow_the_default_demo_rules() {
+        // 访问控制/缓存/GeoIP/分享链接的写全部拒绝。
+        for (method, path) in [
+            (&Method::POST, "/api/webservice/iplists"),
+            (&Method::PUT, "/api/webservice/iplists/feeds"),
+            (&Method::DELETE, "/api/webservice/iplists/feeds"),
+            (&Method::POST, "/api/webservice/iplists/feeds/refresh"),
+            (&Method::POST, "/api/webservice/iplists-delete"),
+            (&Method::POST, "/api/webservice/geoip/download"),
+            (&Method::POST, "/api/webservice/geoip/upload"),
+            (&Method::DELETE, "/api/webservice/geoip"),
+            (&Method::POST, "/api/webservice/share-links"),
+            (&Method::DELETE, "/api/webservice/share-links/l1"),
+            (
+                &Method::PUT,
+                "/api/webservice/listeners/edge/sites/app/auth-options",
+            ),
+            (&Method::POST, "/api/ssl/certs/acme"),
+            (&Method::PUT, "/api/ssl/certs/app/acme"),
+            (&Method::POST, "/api/ssl/certs/app/renew"),
+            (&Method::POST, "/api/webservice/cache/purge"),
+            (&Method::DELETE, "/api/webservice/users/u1/passkeys/cred"),
+        ] {
+            assert!(blocked_with(true, method, path), "{method} {path}");
+        }
+        // 读放行（公开 lookup 与普通清单）。
+        for (method, path) in [
+            (&Method::GET, "/api/webservice/iplists"),
+            (&Method::GET, "/api/webservice/geoip"),
+            (&Method::GET, "/api/webservice/share-links"),
+            (&Method::GET, "/api/webservice/cache"),
+            (&Method::GET, "/api/geoip/lookup"),
+        ] {
+            assert!(!blocked_with(true, method, path), "{method} {path}");
+        }
+    }
+
     #[test]
     fn environment_detection_accepts_only_the_exact_flag() {
         let get = |name: &str| (name == "FERRUMGATE_DEMO").then(|| "1".to_owned());
