@@ -569,6 +569,42 @@ enum SiteBatch {
         sites: Vec<SiteReference>,
         options: SiteOptions,
     },
+    /// WP-30 批量域名操作：replace 替换全部；add/remove 增删。
+    SetDomains {
+        sites: Vec<SiteReference>,
+        domains: Vec<String>,
+    },
+    AddDomains {
+        sites: Vec<SiteReference>,
+        domains: Vec<String>,
+    },
+    RemoveDomains {
+        sites: Vec<SiteReference>,
+        domains: Vec<String>,
+    },
+    /// WP-30 批量修改选项：only the safe switches (no access/credential
+    /// changes) — compression on/off, access log, forwarded headers,
+    /// WAF profile.
+    SetProxyOptions {
+        sites: Vec<SiteReference>,
+        options: ProxyOptionUpdate,
+    },
+    /// WP-30 移动站点：moves sites from their listeners to the target
+    /// listener (same key is kept; the target must not already contain
+    /// the site).
+    Move {
+        sites: Vec<SiteReference>,
+        target_listener: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProxyOptionUpdate {
+    compression_enabled: Option<bool>,
+    access_log: Option<bool>,
+    forwarded_headers: Option<bool>,
+    waf: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -702,19 +738,47 @@ fn update_sites(
     file: &mut FileConfig,
     batch: SiteBatch,
 ) -> Result<(Json<SiteBatchCounts>, ConfigChange), routes::Failure> {
-    let SiteBatch::SetOptions { sites, options } = batch;
+    match batch {
+        SiteBatch::SetOptions { sites, options } => {
+            let references = resolve_batch_references(file, sites)?;
+            update_sites_original(file, references, options)
+        }
+        SiteBatch::SetDomains { sites, domains } => {
+            let references = resolve_batch_references(file, sites)?;
+            apply_domains(file, references, domains, DomainOp::Replace)
+        }
+        SiteBatch::AddDomains { sites, domains } => {
+            let references = resolve_batch_references(file, sites)?;
+            apply_domains(file, references, domains, DomainOp::Add)
+        }
+        SiteBatch::RemoveDomains { sites, domains } => {
+            let references = resolve_batch_references(file, sites)?;
+            apply_domains(file, references, domains, DomainOp::Remove)
+        }
+        SiteBatch::SetProxyOptions { sites, options } => {
+            let references = resolve_batch_references(file, sites)?;
+            apply_proxy_options(file, references, options)
+        }
+        SiteBatch::Move { sites, target_listener } => {
+            let references = resolve_batch_references(file, sites)?;
+            apply_move(file, references, &target_listener)
+        }
+    }
+}
+
+/// 一个站点在文件中的位置。
+type SiteIndex = (usize, usize);
+
+/// 解析批量引用为文件内索引（全部校验通过才继续）。
+fn resolve_batch_references(
+    file: &FileConfig,
+    sites: Vec<SiteReference>,
+) -> Result<Vec<SiteIndex>, routes::Failure> {
     let invalid = |message| routes::Failure::Api(StatusCode::BAD_REQUEST, message);
     if sites.is_empty() || sites.len() > MAX_BATCH_SITES {
         return Err(invalid(
             "batch must contain between 1 and 200 site references",
         ));
-    }
-    let group = options.group.as_deref().map(str::trim);
-    if group.is_none() && options.enable.is_none() {
-        return Err(invalid("batch options must specify group or enable"));
-    }
-    if group.is_some_and(|name| name.chars().count() > 64) {
-        return Err(invalid("group name must have at most 64 characters"));
     }
     let mut requested = HashMap::new();
     for reference in &sites {
@@ -744,15 +808,232 @@ fn update_sites(
             }
         }
     }
-    let indices = requested
+    requested
         .into_values()
         .flat_map(HashMap::into_values)
         .collect::<Option<Vec<_>>>()
         .ok_or(routes::Failure::Api(
             StatusCode::NOT_FOUND,
             "site reference does not exist",
-        ))?;
+        ))
+}
 
+/// 批量域名操作的方向。
+enum DomainOp {
+    Replace,
+    Add,
+    Remove,
+}
+
+/// 批量域名增删替换：每站点域名去重；结果不允许出现空域名表。
+fn apply_domains(
+    file: &mut FileConfig,
+    indices: Vec<SiteIndex>,
+    domains: Vec<String>,
+    op: DomainOp,
+) -> Result<(Json<SiteBatchCounts>, ConfigChange), routes::Failure> {
+    let total = indices.len();
+    let invalid = |message| routes::Failure::Api(StatusCode::BAD_REQUEST, message);
+    if domains.is_empty() {
+        return Err(invalid("the domain list must not be empty"));
+    }
+    for domain in &domains {
+        let trimmed = domain.trim();
+        if trimmed.is_empty()
+            || trimmed.contains(char::is_whitespace)
+            || trimmed.contains('?')
+            || trimmed.contains('#')
+        {
+            let _ = domain;
+            return Err(invalid("domains must be non-empty and contain no spaces, ? or #"));
+        }
+    }
+    let mut changed = 0;
+    for (l, s) in indices {
+        let site = &mut file.listeners[l].sites[s];
+        let mut next = site.domains.clone();
+        match op {
+            DomainOp::Replace => next = domains.clone(),
+            DomainOp::Add => {
+                for domain in &domains {
+                    if !next.iter().any(|existing| existing == domain) {
+                        next.push(domain.clone());
+                    }
+                }
+            }
+            DomainOp::Remove => {
+                next.retain(|existing| !domains.contains(existing));
+            }
+        }
+        next.retain(|domain| !domain.trim().is_empty());
+        if next.is_empty() {
+            return Err(invalid("a site needs at least one domain"));
+        }
+        next.dedup();
+        if next != site.domains {
+            site.domains = next;
+            changed += 1;
+        }
+    }
+    Ok((
+        Json(SiteBatchCounts {
+            changed,
+            unchanged: total - changed,
+        }),
+        if changed != 0 {
+            ConfigChange::Runtime
+        } else {
+            ConfigChange::Unchanged
+        },
+    ))
+}
+
+/// 批量选项：只开放不改变访问权限、不涉及凭据的开关。
+fn apply_proxy_options(
+    file: &mut FileConfig,
+    indices: Vec<SiteIndex>,
+    update: ProxyOptionUpdate,
+) -> Result<(Json<SiteBatchCounts>, ConfigChange), routes::Failure> {
+    let total = indices.len();
+    let invalid = |message| routes::Failure::Api(StatusCode::BAD_REQUEST, message);
+    if update.compression_enabled.is_none()
+        && update.access_log.is_none()
+        && update.forwarded_headers.is_none()
+        && update.waf.is_none()
+    {
+        return Err(invalid("batch options must specify a field"));
+    }
+    if let Some(waf) = &update.waf
+        && waf.chars().count() > 64
+    {
+        return Err(invalid("waf profile must have at most 64 characters"));
+    }
+    let mut changed = 0;
+    for (l, s) in indices {
+        let site = &mut file.listeners[l].sites[s];
+        let mut touched = false;
+        if let Some(enable) = update.compression_enabled {
+            let current = site.compression.as_ref().is_some_and(|config| config.enabled);
+            if enable != current {
+                match site.compression.as_mut() {
+                    Some(config) => config.enabled = enable,
+                    // 尚无压缩配置时开启即建立缺省配置。
+                    None if enable => {
+                        site.compression =
+                            Some(fg_gateway::web::compress::CompressConfig { enabled: true });
+                    }
+                    None => {}
+                }
+                touched = true;
+            }
+        }
+        if let Some(access_log) = update.access_log
+            && site.access_log != access_log
+        {
+            site.access_log = access_log;
+            touched = true;
+        }
+        if let Some(forwarded) = update.forwarded_headers
+            && site.forwarded_headers != forwarded
+        {
+            site.forwarded_headers = forwarded;
+            touched = true;
+        }
+        if let Some(waf) = &update.waf
+            && site.waf != *waf
+        {
+            site.waf = waf.clone();
+            touched = true;
+        }
+        if touched {
+            changed += 1;
+        }
+    }
+    Ok((
+        Json(SiteBatchCounts {
+            changed,
+            unchanged: total - changed,
+        }),
+        if changed != 0 {
+            ConfigChange::Runtime
+        } else {
+            ConfigChange::Unchanged
+        },
+    ))
+}
+
+/// 移动站点到目标监听器：键保持，目标监听器不得已有同名站点。
+fn apply_move(
+    file: &mut FileConfig,
+    indices: Vec<SiteIndex>,
+    target_listener: &str,
+) -> Result<(Json<SiteBatchCounts>, ConfigChange), routes::Failure> {
+    let total = indices.len();
+    let invalid = |message| routes::Failure::Api(StatusCode::BAD_REQUEST, message);
+    if target_listener.trim().is_empty() {
+        return Err(invalid("the target listener must not be empty"));
+    }
+    let target_index = file
+        .listeners
+        .iter()
+        .position(|listener| listener.key == target_listener)
+        .ok_or({
+            routes::Failure::Api(StatusCode::NOT_FOUND, "target listener does not exist")
+        })?;
+    // 目标监听器不得已有同名站点。
+    let moved_keys: Vec<String> = indices
+        .iter()
+        .filter(|&&(l, _)| l != target_index)
+        .map(|&(l, s)| file.listeners[l].sites[s].key.clone())
+        .collect();
+    for key in &moved_keys {
+        if file.listeners[target_index]
+            .sites
+            .iter()
+            .any(|site| &site.key == key)
+        {
+            return Err(routes::Failure::Api(
+                StatusCode::CONFLICT,
+                "the target listener already has a site with the same key",
+            ));
+        }
+    }
+    // 收集站点（倒序删除保持索引有效）。
+    let mut moved = Vec::with_capacity(indices.len());
+    for &(l, s) in indices.iter().rev() {
+        if l != target_index {
+            moved.push(file.listeners[l].sites.remove(s));
+        }
+    }
+    let count = moved.len();
+    file.listeners[target_index].sites.extend(moved);
+    Ok((
+        Json(SiteBatchCounts {
+            changed: count,
+            unchanged: total - count,
+        }),
+        if count != 0 {
+            ConfigChange::Restart
+        } else {
+            ConfigChange::Unchanged
+        },
+    ))
+}
+
+fn update_sites_original(
+    file: &mut FileConfig,
+    indices: Vec<SiteIndex>,
+    options: SiteOptions,
+) -> Result<(Json<SiteBatchCounts>, ConfigChange), routes::Failure> {
+    let invalid = |message| routes::Failure::Api(StatusCode::BAD_REQUEST, message);
+    let total = indices.len();
+    let group = options.group.as_deref().map(str::trim);
+    if group.is_none() && options.enable.is_none() {
+        return Err(invalid("batch options must specify group or enable"));
+    }
+    if group.is_some_and(|name| name.chars().count() > 64) {
+        return Err(invalid("group name must have at most 64 characters"));
+    }
     let mut changed = 0;
     let mut changes_runtime = false;
     for (listener, site) in indices {
@@ -774,7 +1055,7 @@ fn update_sites(
     Ok((
         Json(SiteBatchCounts {
             changed,
-            unchanged: sites.len() - changed,
+            unchanged: total - changed,
         }),
         if changes_runtime {
             ConfigChange::Runtime
@@ -786,6 +1067,7 @@ fn update_sites(
     ))
 }
 
+#[allow(dead_code)]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SettingsUpdate {

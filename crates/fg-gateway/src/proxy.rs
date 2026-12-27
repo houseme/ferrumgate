@@ -143,6 +143,12 @@ struct ObservedRequest<'a> {
     route: &'a config::Route,
     started: Instant,
     active: Option<ActiveSite>,
+    /// WP-28 收尾流水线所需的请求侧字段。
+    method: Method,
+    host: String,
+    orig_path: String,
+    referer: Option<String>,
+    user_agent: Option<String>,
 }
 
 struct ResponseBytes {
@@ -536,13 +542,74 @@ impl Proxy {
                  route,
                  started,
                  active,
+                 method,
+                 host,
+                 orig_path,
+                 referer,
+                 user_agent,
              }| {
                 let elapsed = started.elapsed();
                 if let Some(log) = &route.access_log {
                     log.record(status, elapsed);
                 }
                 let active = active?;
-                let minute = passive::record(&active.0, status.as_u16(), elapsed);
+                // WP-28: 五步收尾流水线运行时由它负责分钟环与拓扑
+                // （passive 不再重复计数）；无 hub 时退回 passive。
+                let finish = self.routes.observations.is_some()
+                    && route.observation.is_some();
+                let minute = if finish {
+                    crate::web::obs::unix_minute(SystemTime::now())
+                } else {
+                    passive::record(&active.0, status.as_u16(), elapsed)
+                };
+                if finish
+                    && let Some(hub) = self.routes.observations.as_ref()
+                    && let Some(observation) = route.observation.as_ref()
+                {
+                    recorder.write_header(status);
+                    let access_log_sink = hub
+                        .access_log_sink
+                        .read()
+                        .expect("access log lock")
+                        .clone();
+                    let path_probe_hook = hub
+                        .path_probe_hook
+                        .read()
+                        .expect("probe hook lock")
+                        .clone();
+                    let geoip_holder = self.geoip.as_ref().map(Arc::clone);
+                    let geoip_lookup: Option<crate::web::obs::GeoIpLookup> =
+                        geoip_holder.map(|holder| {
+                            Arc::new(move |ip: IpAddr| {
+                                holder.get().and_then(|geo| geo.country(ip))
+                            }) as crate::web::obs::GeoIpLookup
+                        });
+                    let addr = crate::web::obs::connections::ResolvedAddr::direct(peer);
+                    let cx = crate::web::obs::FinishCtx {
+                        recorder: &recorder,
+                        site: Some(observation),
+                        listener_source: &observation.listener_key,
+                        addr: &addr,
+                        method: method.as_str(),
+                        host: &host,
+                        orig_path: &orig_path,
+                        proto: if response.version() == hyper::Version::HTTP_2 {
+                            "h2"
+                        } else {
+                            "http/1.1"
+                        },
+                        referer: referer.as_deref(),
+                        user_agent: user_agent.as_deref(),
+                        started,
+                        finished_at: SystemTime::now(),
+                        visitors: Some(&hub.visitors),
+                        access_log_sink: access_log_sink.as_ref(),
+                        path_probe_hook: path_probe_hook.as_ref(),
+                        geoip_lookup: geoip_lookup.as_ref(),
+                        step_trace: None,
+                    };
+                    let _ = crate::web::obs::finish_request(cx);
+                }
                 streaming.then(move || ResponseBytes {
                     active,
                     minute,
@@ -563,17 +630,21 @@ impl Proxy {
     }
 
     #[allow(clippy::too_many_arguments)] // the request template's wiring
-    async fn forward_request<'a>(
-        &'a self,
+    async fn forward_request<'s, 'x, 'a, 'r>(
+        &'s self,
         mut request: Request<Incoming>,
         peer: SocketAddr,
         tls_identity: Option<&ConnectionIdentity>,
         tunnel: Option<&OnceLock<UpgradedTunnel>>,
-        observed: Option<&mut Option<ObservedRequest<'a>>>,
+        observed: Option<&'x mut Option<ObservedRequest<'a>>>,
         guards: &mut ResponseGuards,
-        recorder: &'a mut crate::web::obs::Recorder,
-    ) -> Reply {
-        let request_started = Instant::now();
+        // 'r 独立于 'a：borrow 在 .await 完成后即结束，外层随即运行
+        // 收尾流水线。
+        recorder: &'r mut crate::web::obs::Recorder,
+    ) -> Reply
+    where
+        's: 'a,
+    {
         let downstream_version = request.version();
         let downstream_h2 = downstream_version == Version::HTTP_2;
         if downstream_version != Version::HTTP_11 && !downstream_h2 {
@@ -657,7 +728,6 @@ impl Proxy {
             send_proxy_protocol,
             upstream_connect_timeout,
             upstream_tls_config,
-            route_observation,
         ) = {
             if tls_identity.is_some_and(|identity| !identity.matches(&host)) {
                 return reply(StatusCode::MISDIRECTED_REQUEST);
@@ -693,6 +763,19 @@ impl Proxy {
                     route,
                     started: Instant::now(),
                     active: route.observation.as_ref().map(ActiveSite::new),
+                    method: request.method().clone(),
+                    host: host.to_string(),
+                    orig_path: target.path().to_owned(),
+                    referer: request
+                        .headers()
+                        .get(hyper::header::REFERER)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned),
+                    user_agent: request
+                        .headers()
+                        .get(hyper::header::USER_AGENT)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned),
                 });
             }
             // This listener uses the socket peer. Forwarded identity headers
@@ -1184,7 +1267,6 @@ impl Proxy {
                 return serve_panel_body(store, &panel.key, &req)
                     .map(|body| Either::Right(Either::Left(body)));
             }
-            let route_observation = route.observation.clone();
             let RouteAction::Proxy(route) = &route.action else {
                 unreachable!("direct responses return before backend selection")
             };
@@ -1308,8 +1390,7 @@ impl Proxy {
                 options.send_proxy_protocol,
                 options.connect_timeout,
                 options.upstream_tls.clone(),
-                route_observation,
-            )
+                )
         };
 
         // WAF-only decisions stay unconsumed without the feature.
@@ -1717,41 +1798,6 @@ impl Proxy {
         }
         let outcome =
             outcome.expect("the attempt plan is never empty, so the loop always concludes");
-        // WP-28 可观测性: run the fixed five-step finish sequence (visitor
-        // audit, access log, path probes, stats counters, Prometheus).
-        recorder.write_header(outcome_status(&outcome));
-        if let Some(hub) = self.routes.observations.as_ref()
-            && let Some(observation) = route_observation.as_ref()
-        {
-            let access_log_sink = hub.access_log_sink.read().expect("access log lock").clone();
-            let path_probe_hook = hub.path_probe_hook.read().expect("probe hook lock").clone();
-            let geoip_holder = self.geoip.as_ref().map(Arc::clone);
-            let geoip_lookup: Option<crate::web::obs::GeoIpLookup> = geoip_holder.map(|holder| {
-                Arc::new(move |ip: IpAddr| {
-                    holder.get().and_then(|geo| geo.country(ip))
-                }) as crate::web::obs::GeoIpLookup
-            });
-            let cx = crate::web::obs::FinishCtx {
-                recorder,
-                site: Some(observation),
-                listener_source: &observation.listener_key,
-                addr: &crate::web::obs::connections::ResolvedAddr::direct(peer),
-                method: template.method.as_str(),
-                host: &host,
-                orig_path: target.path(),
-                proto: if downstream_h2 { "h2" } else { "http/1.1" },
-                referer: None,
-                user_agent: None,
-                started: request_started,
-                finished_at: SystemTime::now(),
-                visitors: Some(&hub.visitors),
-                access_log_sink: access_log_sink.as_ref(),
-                path_probe_hook: path_probe_hook.as_ref(),
-                geoip_lookup: geoip_lookup.as_ref(),
-                step_trace: None,
-            };
-            let _ = crate::web::obs::finish_request(cx);
-        }
         let page_request = || {
             error_headers.as_ref().map(|headers| RequestMeta {
                 method: &template.method,
@@ -3005,16 +3051,6 @@ async fn send_proxy_protocol_request(
         .send_request(request)
         .await
         .map_err(|error| format!("上游请求失败：{error}"))
-}
-
-/// The response status an outcome produced (the finish pipeline's
-/// effective status input).
-fn outcome_status(outcome: &AttemptOutcome) -> StatusCode {
-    match outcome {
-        AttemptOutcome::Served(response, _) => response.status(),
-        AttemptOutcome::Failed(_) | AttemptOutcome::ProxyFailed(_) => StatusCode::BAD_GATEWAY,
-        AttemptOutcome::TimedOut => StatusCode::GATEWAY_TIMEOUT,
-    }
 }
 
 enum AttemptOutcome {

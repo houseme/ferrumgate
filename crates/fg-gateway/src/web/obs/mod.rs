@@ -36,7 +36,7 @@ use self::{
         ListenerActionMetricRow, MetricsSnapshot, SiteMetricRow, UpstreamMetricRow, listener_label,
         render_prometheus, site_label, upstream_display_url,
     },
-    minute_ring::{BackendPerfSnapshot, MinuteRing, SitePerfSnapshot, unix_minute},
+    minute_ring::{BackendPerfSnapshot, MinuteRing, SitePerfSnapshot},
     recorder::{DENY_KIND_COUNT, DenyKind, status_class_index},
     replay::{ReplaySettings, ReplayStore},
     topology::{
@@ -58,6 +58,7 @@ pub struct PathProbeReport {
     pub is_default_site: bool,
 }
 
+pub use minute_ring::unix_minute;
 pub use recorder::Recorder;
 
 /// Callback invoked in step 4 of [`finish_request`] to report potential path
@@ -1108,6 +1109,7 @@ pub fn finish_request(cx: FinishCtx<'_>) -> FinishOutcome {
     }
     if let Some(site) = cx.site {
         let country = cx.geoip_lookup.and_then(|lookup| lookup(cx.addr.ip));
+        // 分钟环匿名计数（topIps 由访客审计承载），与既有 pinned 行为一致。
         site.minute_ring.record(
             now_min,
             effective_status,
@@ -1115,16 +1117,18 @@ pub fn finish_request(cx: FinishCtx<'_>) -> FinishOutcome {
             cx.recorder.bytes_in,
             cx.recorder.bytes_out,
             recorded_latency,
-            Some(cx.addr.ip),
+            None,
             country.as_deref(),
         );
+        // 拓扑不归属访客 IP（匿名计数；最近 IP 由访客审计承载），
+        // 与 passive::record 的既有语义一致。
         site.topo.record_request(
             now_sec,
             effective_status,
             cx.recorder.deny,
             cx.recorder.bytes_out,
             cx.recorder.bytes_in,
-            Some(cx.addr.ip),
+            None,
         );
         site.cum_response_bytes
             .fetch_add(cx.recorder.bytes_out, Ordering::Relaxed);
