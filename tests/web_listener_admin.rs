@@ -1691,42 +1691,62 @@ async fn site_auth_options_toggle_and_validate_constraints() -> Result<()> {
     let mut admin = http_client(connect(address).await?).await?;
 
     // 权限：read 令牌只能读，write 才能改。
-    let options_path = |site: &str| format!("/api/webservice/listeners/edge/sites/{site}/auth-options");
+    let options_path =
+        |site: &str| format!("/api/webservice/listeners/edge/sites/{site}/auth-options");
     let (status, _, _) = api(
-        &mut admin, Method::PUT, &options_path("gated"), Some(&read),
+        &mut admin,
+        Method::PUT,
+        &options_path("gated"),
+        Some(&read),
         json!({"trustAuthUsers": true}),
-    ).await?;
+    )
+    .await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     // webAuth 站点：authOptional 与信任开关可用。
     let (status, _, body) = api(
-        &mut admin, Method::PUT, &options_path("gated"), Some(&write),
+        &mut admin,
+        Method::PUT,
+        &options_path("gated"),
+        Some(&write),
         json!({"authOptional": true, "trustAuthUsers": true}),
-    ).await?;
+    )
+    .await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["authOptional"], true);
     assert_eq!(body["trustAuthUsers"], true);
     // 约束：认证范围内的 Cookie 转发被拒绝（站点开着认证）。
     let (status, _, body) = api(
-        &mut admin, Method::PUT, &options_path("gated"), Some(&write),
+        &mut admin,
+        Method::PUT,
+        &options_path("gated"),
+        Some(&write),
         json!({"passAuthCookies": true}),
-    ).await?;
+    )
+    .await?;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     // 约束：无认证站点不能开认证范围。
     let (status, _, _) = api(
-        &mut admin, Method::PUT, &options_path("waf"), Some(&write),
+        &mut admin,
+        Method::PUT,
+        &options_path("waf"),
+        Some(&write),
         json!({"authOptional": true}),
-    ).await?;
+    )
+    .await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     // 无认证站点：Cookie 转发与信任标记可用，并写回 webservice.json。
     let (status, _, body) = api(
-        &mut admin, Method::PUT, &options_path("waf"), Some(&write),
+        &mut admin,
+        Method::PUT,
+        &options_path("waf"),
+        Some(&write),
         json!({"passAuthCookies": true, "trustBackendAuth": true}),
-    ).await?;
+    )
+    .await?;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let stored: Value = serde_json::from_slice(
-        &store.load_raw("webservice")?.context("stored file")?,
-    )?;
+    let stored: Value =
+        serde_json::from_slice(&store.load_raw("webservice")?.context("stored file")?)?;
     let waf = stored["listeners"][0]["sites"]
         .as_array()
         .context("sites")?
@@ -1737,9 +1757,13 @@ async fn site_auth_options_toggle_and_validate_constraints() -> Result<()> {
     assert_eq!(waf["trustBackendAuth"], true);
     // 未知站点 404。
     let (status, _, _) = api(
-        &mut admin, Method::PUT, &options_path("ghost"), Some(&write),
+        &mut admin,
+        Method::PUT,
+        &options_path("ghost"),
+        Some(&write),
         json!({"trustAuthUsers": true}),
-    ).await?;
+    )
+    .await?;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     child.kill().await?;

@@ -406,7 +406,6 @@ impl Backend {
     }
 }
 
-
 /// WP-23 出站 PROXY v2: the 16-byte fixed header followed by the
 /// address sequence — signature, version+command (0x21 = v2 PROXY),
 /// family+protocol, the address length, then source and destination
@@ -415,10 +414,7 @@ impl Backend {
 /// compiled site options forbid them together with SNI-from-host).
 /// 下一批次接线：proxy-protocol 站点在 http1 握手前写入该前导。
 #[allow(dead_code)] // the connection path lands next; tests pin the format
-pub fn proxy_v2_header(
-    source: std::net::SocketAddr,
-    destination: std::net::SocketAddr,
-) -> Vec<u8> {
+pub fn proxy_v2_header(source: std::net::SocketAddr, destination: std::net::SocketAddr) -> Vec<u8> {
     const SIGNATURE: [u8; 12] = [
         0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
     ];
@@ -455,9 +451,12 @@ mod proxy_v2_tests {
         );
         // 16 fixed + 8 addresses + 4 ports = 28 bytes.
         assert_eq!(header.len(), 28);
-        assert_eq!(&header[..12], &[
-            0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
-        ]);
+        assert_eq!(
+            &header[..12],
+            &[
+                0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
+            ]
+        );
         assert_eq!(&header[12..14], &[0x21, 0x11], "v2 PROXY over TCP/IPv4");
         assert_eq!(&header[14..16], &[0x00, 0x08], "8 bytes of addresses");
         assert_eq!(&header[16..20], &[198, 51, 100, 7], "source address");
@@ -475,7 +474,10 @@ mod proxy_v2_tests {
         assert_eq!(header.len(), 52);
         assert_eq!(&header[12..14], &[0x21, 0x21], "v2 PROXY over TCP/IPv6");
         assert_eq!(&header[14..16], &[0x00, 0x20], "32 bytes of addresses");
-        assert_eq!(&header[16..32], &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5]);
+        assert_eq!(
+            &header[16..32],
+            &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5]
+        );
         assert_eq!(&header[48..50], &[0xA4, 0x10], "42000");
         assert_eq!(&header[50..52], &[0x01, 0xBB], "443");
     }

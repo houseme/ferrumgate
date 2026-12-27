@@ -542,36 +542,49 @@ fn update_auth_options(
     site: &str,
     update: SiteAuthOptions,
 ) -> Result<(SiteAuthOptions, ConfigChange), routes::Failure> {
-    let invalid =
-        |message| routes::Failure::Api(StatusCode::BAD_REQUEST, message);
-    let (current, web_auth) = {
-        let sites = routes::sites(file, listener)?;
-        let target = sites
-            .iter()
-            .find(|candidate| candidate.key == site)
-            .ok_or(routes::Failure::Api(StatusCode::NOT_FOUND, "site does not exist"))?;
-        (
-            SiteAuthOptions {
-                auth_optional: Some(target.auth_optional),
-                trust_auth_users: Some(target.trust_auth_users),
-                trust_backend_auth: Some(target.trust_backend_auth),
-                pass_auth_cookies: Some(target.pass_auth_cookies),
-                admin_pass: Some(target.admin_pass),
-            },
-            target.web_auth,
-        )
-    };
+    let invalid = |message| routes::Failure::Api(StatusCode::BAD_REQUEST, message);
+    let (current, web_auth) =
+        {
+            let sites = routes::sites(file, listener)?;
+            let target = sites.iter().find(|candidate| candidate.key == site).ok_or(
+                routes::Failure::Api(StatusCode::NOT_FOUND, "site does not exist"),
+            )?;
+            (
+                SiteAuthOptions {
+                    auth_optional: Some(target.auth_optional),
+                    trust_auth_users: Some(target.trust_auth_users),
+                    trust_backend_auth: Some(target.trust_backend_auth),
+                    pass_auth_cookies: Some(target.pass_auth_cookies),
+                    admin_pass: Some(target.admin_pass),
+                },
+                target.web_auth,
+            )
+        };
     // 缺省沿用现值；约束按计划语义校验。
     let next = SiteAuthOptions {
-        auth_optional: Some(update.auth_optional.or(current.auth_optional).unwrap_or(false)),
+        auth_optional: Some(
+            update
+                .auth_optional
+                .or(current.auth_optional)
+                .unwrap_or(false),
+        ),
         trust_auth_users: Some(
-            update.trust_auth_users.or(current.trust_auth_users).unwrap_or(false),
+            update
+                .trust_auth_users
+                .or(current.trust_auth_users)
+                .unwrap_or(false),
         ),
         trust_backend_auth: Some(
-            update.trust_backend_auth.or(current.trust_backend_auth).unwrap_or(false),
+            update
+                .trust_backend_auth
+                .or(current.trust_backend_auth)
+                .unwrap_or(false),
         ),
         pass_auth_cookies: Some(
-            update.pass_auth_cookies.or(current.pass_auth_cookies).unwrap_or(false),
+            update
+                .pass_auth_cookies
+                .or(current.pass_auth_cookies)
+                .unwrap_or(false),
         ),
         admin_pass: Some(update.admin_pass.or(current.admin_pass).unwrap_or(false)),
     };

@@ -144,9 +144,7 @@ fn acme_problems(
         .filter(|cert| cert.key != candidate_key.unwrap_or_default())
         .filter(|cert| fg_gateway::certs::validate::directory_acme_opt_in(cert))
         .count();
-    if would_opt_in
-        && others > 0
-    {
+    if would_opt_in && others > 0 {
         problems.push(format!(
             "目录签发者只能有一个（已有 {others} 个启用中的 opt-in 条目）"
         ));
@@ -355,9 +353,7 @@ pub(super) fn mount(
                 with_config(
                     acme_replace_store,
                     acme_replace_workers,
-                    move |store, raw, config| {
-                        replace_acme_entry(store, raw, config, &key, entry)
-                    },
+                    move |store, raw, config| replace_acme_entry(store, raw, config, &key, entry),
                 )
             },
         )
@@ -1137,16 +1133,9 @@ mod tests {
             acme: params("http"),
             ..Cert::default()
         });
-        let problems =
-            acme_problems(&occupied, None, &["app.test".into()], &fine);
+        let problems = acme_problems(&occupied, None, &["app.test".into()], &fine);
         assert!(problems.iter().any(|text| text.contains("目录签发者")));
-        assert!(acme_problems(
-            &occupied,
-            Some("existing"),
-            &["app.test".into()],
-            &fine
-        )
-        .is_empty());
+        assert!(acme_problems(&occupied, Some("existing"), &["app.test".into()], &fine).is_empty());
     }
 
     #[test]
@@ -1164,8 +1153,7 @@ mod tests {
             ..AcmeEntry::default()
         };
         let (key, changed) =
-            create_acme_entry(&store, None, FileConfig::default(), entry)
-                .expect("create");
+            create_acme_entry(&store, None, FileConfig::default(), entry).expect("create");
         assert_eq!(key, "app.test");
         assert!(changed);
         let stored = stored_config(&store);
@@ -1187,8 +1175,7 @@ mod tests {
         let raw = store.load_raw(CONFIG).expect("load").expect("exists");
         let stored = stored_config(&store);
         let (key, changed) =
-            replace_acme_entry(&store, Some(&raw), stored, &key, entry)
-                .expect("replace");
+            replace_acme_entry(&store, Some(&raw), stored, &key, entry).expect("replace");
         assert_eq!(key, "app.test");
         assert!(changed);
         let stored = stored_config(&store);
@@ -1203,14 +1190,8 @@ mod tests {
         // 非 ACME 来源拒绝替换。
         let mut config = stored;
         config.certs[0].source = CertSource::Upload;
-        let error = replace_acme_entry(
-            &store,
-            None,
-            config,
-            "app.test",
-            AcmeEntry::default(),
-        )
-        .expect_err("upload entries refuse replacement");
+        let error = replace_acme_entry(&store, None, config, "app.test", AcmeEntry::default())
+            .expect_err("upload entries refuse replacement");
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
     }
 
