@@ -297,7 +297,7 @@ impl Proxy {
         let clients = UpstreamClients::new(connect_timeout, &tls, None, true);
         let mut overrides = HashMap::new();
         for route in routes.by_host.values_mut().flatten() {
-            if let RouteAction::Proxy(route) = &mut route.action {
+            if let crate::config::RouteAction::Proxy(route) = &mut route.action {
                 let timeout = route.options.connect_timeout.unwrap_or(connect_timeout);
                 let tls_name = &route.options.upstream_tls_name;
                 let site_tls = route.options.upstream_tls.as_ref();
@@ -492,6 +492,9 @@ impl Proxy {
         let is_head = request.method() == Method::HEAD;
         let mut observed = None;
         let mut guards = ResponseGuards::default();
+        // WP-28: the per-request recorder feeds the finish pipeline
+        // (visitor audit, access log, path probes, stats counters).
+        let mut recorder = crate::web::obs::Recorder::new();
         let response = self
             .forward_request(
                 request,
@@ -500,6 +503,7 @@ impl Proxy {
                 tunnel,
                 observe.then_some(&mut observed),
                 &mut guards,
+                &mut recorder,
             )
             .await;
         let status = response.status();
@@ -544,6 +548,7 @@ impl Proxy {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)] // the request template's wiring
     async fn forward_request<'a>(
         &'a self,
         mut request: Request<Incoming>,
@@ -552,7 +557,9 @@ impl Proxy {
         tunnel: Option<&OnceLock<UpgradedTunnel>>,
         observed: Option<&mut Option<ObservedRequest<'a>>>,
         guards: &mut ResponseGuards,
+        recorder: &'a mut crate::web::obs::Recorder,
     ) -> Reply {
+        let request_started = Instant::now();
         let downstream_version = request.version();
         let downstream_h2 = downstream_version == Version::HTTP_2;
         if downstream_version != Version::HTTP_11 && !downstream_h2 {
@@ -636,6 +643,7 @@ impl Proxy {
             send_proxy_protocol,
             upstream_connect_timeout,
             upstream_tls_config,
+            route_observation,
         ) = {
             if tls_identity.is_some_and(|identity| !identity.matches(&host)) {
                 return reply(StatusCode::MISDIRECTED_REQUEST);
@@ -815,6 +823,20 @@ impl Proxy {
                     &contains,
                 ) {
                     tracing::debug!(?reason, %host, "access decision denied");
+                    recorder.set_deny_with_detail(
+                        match reason {
+                            crate::web::access::DenyReason::Ban => crate::web::obs::recorder::DenyKind::Ban,
+                            crate::web::access::DenyReason::IpList
+                            | crate::web::access::DenyReason::DenyList => crate::web::obs::recorder::DenyKind::IpList,
+                            crate::web::access::DenyReason::Knock => crate::web::obs::recorder::DenyKind::None,
+                            crate::web::access::DenyReason::Country => crate::web::obs::recorder::DenyKind::Country,
+                        },
+                        match reason {
+                            crate::web::access::DenyReason::Knock => "knock",
+                            crate::web::access::DenyReason::DenyList => "denyList",
+                            _ => "",
+                        },
+                    );
                     return match decision.deny_mode {
                         crate::web::access::DenyMode::Close => {
                             // 444 semantics: no body at all — the
@@ -1150,6 +1172,7 @@ impl Proxy {
                 return serve_panel_body(store, &panel.key, &req)
                     .map(|body| Either::Right(Either::Left(body)));
             }
+            let route_observation = route.observation.clone();
             let RouteAction::Proxy(route) = &route.action else {
                 unreachable!("direct responses return before backend selection")
             };
@@ -1242,6 +1265,21 @@ impl Proxy {
             } else {
                 None
             };
+
+            // WP-28 访客审计: the recorder carries the visitor identity
+            // and the trusted credential flag (an adminPass identity is
+            // recorded as the management admin).
+            if authed
+                && let Some(visitor) = visitor.as_ref()
+                && !visitor.user.is_empty()
+            {
+                if visitor.user.starts_with("gately:") {
+                    recorder.set_admin(visitor.user.clone());
+                } else {
+                    recorder
+                        .set_identity(visitor.user.clone(), trusted_request || backend_trusted);
+                }
+            }
             (
                 route,
                 pool,
@@ -1258,6 +1296,7 @@ impl Proxy {
                 options.send_proxy_protocol,
                 options.connect_timeout,
                 options.upstream_tls.clone(),
+                route_observation,
             )
         };
 
@@ -1666,6 +1705,41 @@ impl Proxy {
         }
         let outcome =
             outcome.expect("the attempt plan is never empty, so the loop always concludes");
+        // WP-28 可观测性: run the fixed five-step finish sequence (visitor
+        // audit, access log, path probes, stats counters, Prometheus).
+        recorder.write_header(outcome_status(&outcome));
+        if let Some(hub) = self.routes.observations.as_ref()
+            && let Some(observation) = route_observation.as_ref()
+        {
+            let access_log_sink = hub.access_log_sink.read().expect("access log lock").clone();
+            let path_probe_hook = hub.path_probe_hook.read().expect("probe hook lock").clone();
+            let geoip_holder = self.geoip.as_ref().map(Arc::clone);
+            let geoip_lookup: Option<crate::web::obs::GeoIpLookup> = geoip_holder.map(|holder| {
+                Arc::new(move |ip: IpAddr| {
+                    holder.get().and_then(|geo| geo.country(ip))
+                }) as crate::web::obs::GeoIpLookup
+            });
+            let cx = crate::web::obs::FinishCtx {
+                recorder,
+                site: Some(observation),
+                listener_source: &observation.listener_key,
+                addr: &crate::web::obs::connections::ResolvedAddr::direct(peer),
+                method: template.method.as_str(),
+                host: &host,
+                orig_path: target.path(),
+                proto: if downstream_h2 { "h2" } else { "http/1.1" },
+                referer: None,
+                user_agent: None,
+                started: request_started,
+                finished_at: SystemTime::now(),
+                visitors: Some(&hub.visitors),
+                access_log_sink: access_log_sink.as_ref(),
+                path_probe_hook: path_probe_hook.as_ref(),
+                geoip_lookup: geoip_lookup.as_ref(),
+                step_trace: None,
+            };
+            let _ = crate::web::obs::finish_request(cx);
+        }
         let page_request = || {
             error_headers.as_ref().map(|headers| RequestMeta {
                 method: &template.method,
@@ -2919,6 +2993,16 @@ async fn send_proxy_protocol_request(
         .send_request(request)
         .await
         .map_err(|error| format!("上游请求失败：{error}"))
+}
+
+/// The response status an outcome produced (the finish pipeline's
+/// effective status input).
+fn outcome_status(outcome: &AttemptOutcome) -> StatusCode {
+    match outcome {
+        AttemptOutcome::Served(response, _) => response.status(),
+        AttemptOutcome::Failed(_) | AttemptOutcome::ProxyFailed(_) => StatusCode::BAD_GATEWAY,
+        AttemptOutcome::TimedOut => StatusCode::GATEWAY_TIMEOUT,
+    }
 }
 
 enum AttemptOutcome {

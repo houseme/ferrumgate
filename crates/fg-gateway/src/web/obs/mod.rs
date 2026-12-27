@@ -37,7 +37,7 @@ use self::{
         render_prometheus, site_label, upstream_display_url,
     },
     minute_ring::{BackendPerfSnapshot, MinuteRing, SitePerfSnapshot, unix_minute},
-    recorder::{DENY_KIND_COUNT, DenyKind, Recorder, status_class_index},
+    recorder::{DENY_KIND_COUNT, DenyKind, status_class_index},
     replay::{ReplaySettings, ReplayStore},
     topology::{
         BackendNode, ListenerActionNode, ListenerNode, MAX_TOPO_API_IPS, MAX_TOPO_SUMMARY_IPS,
@@ -57,6 +57,8 @@ pub struct PathProbeReport {
     pub site_key: String,
     pub is_default_site: bool,
 }
+
+pub use recorder::Recorder;
 
 /// Callback invoked in step 4 of [`finish_request`] to report potential path
 /// probing to WP-52 (`fg-guard`).
