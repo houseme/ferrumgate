@@ -210,6 +210,9 @@ pub(crate) struct SiteProxyOptions {
     /// Compiled now; the WAF consumption point arrives with WP-52/55.
     #[allow(dead_code)]
     pub trust_auth_users: bool,
+    /// WP-23 出站 PROXY: send a PROXY v2 preamble to the backend
+    /// (mutually exclusive with SNI-from-host per the validation).
+    pub send_proxy_protocol: bool,
     /// WP-25 认证范围: only rule-marked `auth: on` paths authenticate.
     pub auth_optional: bool,
     /// WP-25 认证标记: the outer layer admits on the inner layer's
@@ -260,6 +263,7 @@ impl Default for SiteProxyOptions {
             oauth_users: Vec::new(),
             forward_auth: None,
             trust_auth_users: false,
+            send_proxy_protocol: false,
             auth_optional: false,
             trust_backend_auth: false,
             pass_auth_cookies: false,

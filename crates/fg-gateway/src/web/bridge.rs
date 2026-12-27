@@ -365,6 +365,7 @@ fn compile_wp23_options(
         login_style: site.login_style.clone(),
         forward_auth: compile_forward_auth(site, label, errors),
         trust_auth_users: site.trust_auth_users,
+        send_proxy_protocol: site.send_proxy_protocol,
         auth_optional: site.auth_optional,
         trust_backend_auth: site.trust_backend_auth,
         pass_auth_cookies: site.pass_auth_cookies,
