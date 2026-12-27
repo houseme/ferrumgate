@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FerrumGate — Self-hosted gateway built in Rust</title>
+  <meta name="description" content="Run a reverse proxy, manage HTTPS certificates, and forward TCP and UDP traffic with FerrumGate, an open-source gateway built in Rust.">
+  <meta name="theme-color" content="#fafaf8">
+  <link rel="icon" href="asset/mark.svg" type="image/svg+xml">
+  <link rel="preload" href="asset/geist-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="asset/site.css">
+  <script src="asset/site.js" defer></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+    <symbol id="external" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="book" viewBox="0 0 24 24"><path d="M12 6C9 4 6 4 2 4.5v15c4-.5 7-.5 10 1 3-1.5 6-1.5 10-1v-15C18 4 15 4 12 6Zm0 0v14"/></symbol>
+    <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4.5" ry="10"/><path d="M2 12h20"/></symbol>
+    <symbol id="github" viewBox="0 0 24 24">
+      <path fill="currentColor" stroke="none" d="M12 .8a11.5 11.5 0 0 0-3.64 22.41c.58.11.79-.25.79-.55l-.02-2.15c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.75 2.69 1.24 3.34.95.1-.74.4-1.25.73-1.53-2.55-.29-5.23-1.28-5.23-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.16 1.18a11.1 11.1 0 0 1 5.76 0c2.19-1.49 3.16-1.18 3.16-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.42-2.69 5.4-5.25 5.68.41.36.78 1.06.78 2.13l-.01 3.16c0 .3.21.67.79.55A11.5 11.5 0 0 0 12 .8Z"/>
+    </symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2.5"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+    <symbol id="network" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="16" y="16" width="6" height="6" rx="1"/><path d="M12 8v4M5 16v-4h14v4"/></symbol>
+    <symbol id="shield" viewBox="0 0 24 24"><path d="M12 2c2.8 2 5.5 3.2 9 4v5c0 5.5-4.4 9.2-9 11-4.6-1.8-9-5.5-9-11V6a26 26 0 0 0 9-4Z"/><path d="m8 12 2.5 2.5L16 9"/></symbol>
+    <symbol id="swap" viewBox="0 0 24 24"><path d="M2 7h19l-5-5M22 17H3l5 5"/></symbol>
+    <symbol id="activity" viewBox="0 0 24 24"><path d="M1 12h5l4-10 4 20 4-10h5"/></symbol>
+    <symbol id="code" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5M17 7l5 5-5 5M14 3l-4 18"/></symbol>
+  </svg>
+  <a class="skip" href="#main" data-zh="跳到正文">Skip to content</a>
+  <header class="masthead">
+    <div class="wrap bar">
+      <a class="brand" href="#overview"><img src="asset/mark.svg" width="35" height="35" alt="">FerrumGate</a>
+      <nav id="navigation" aria-label="Main" data-zh-label="主导航">
+        <a href="#overview" aria-current="location" data-zh="概览">Overview</a>
+        <a href="#features" data-zh="功能">Features</a>
+        <a href="#configuration" data-zh="配置示例">Configuration</a>
+        <a href="#quickstart" data-zh="快速开始">Quick start</a>
+      </nav>
+      <div class="tools">
+        <details class="language">
+          <summary aria-label="Language" data-zh-label="切换语言">
+            <svg aria-hidden="true"><use href="#globe"/></svg>
+            <span data-zh="中文">EN</span>
+            <svg aria-hidden="true" viewBox="0 0 16 16"><path d="m4 6 4 4 4-4"/></svg>
+          </summary>
+          <div class="languages">
+            <button type="button" lang="en" aria-pressed="true">English<svg aria-hidden="true"><use href="#check"/></svg></button>
+            <button type="button" lang="zh-CN" aria-pressed="false">简体中文<svg aria-hidden="true"><use href="#check"/></svg></button>
+          </div>
+        </details>
+        <a class="github" href="https://github.com/houseme/ferrumgate" aria-label="GitHub">
+          <svg aria-hidden="true"><use href="#github"/></svg><span>GitHub</span>
+        </a>
+        <button class="menu" aria-label="Navigation" data-zh-label="导航菜单" aria-controls="navigation" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h18M3 16h18"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section id="overview" class="hero" aria-labelledby="headline">
+      <div class="wrap intro">
+        <div class="lead">
+          <a class="license" href="https://github.com/houseme/ferrumgate/blob/main/LICENSE">
+            <span class="dot"></span><span data-zh="开源项目">Open source</span><span class="divider"></span>Apache 2.0
+          </a>
+          <h1 id="headline"><span data-zh="一个网关，">One gateway.</span> <em data-zh="全盘掌控。">Full control.</em></h1>
+          <p><span data-zh="FerrumGate 是用 Rust 编写的自托管网关。">FerrumGate is a self-hosted gateway built in Rust.</span> <span data-zh="一个可执行文件即可提供反向代理、HTTPS 证书自动续期和 TCP/UDP 端口转发。">Run a reverse proxy, automate HTTPS, and forward TCP and UDP traffic with a single binary.</span></p>
+          <div class="actions">
+            <a class="button primary" href="#quickstart"><span data-zh="快速开始">Get started</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
+            <a class="button secondary" href="#configuration"><svg aria-hidden="true"><use href="#book"/></svg><span data-zh="查看示例">View examples</span></a>
+          </div>
+        </div>
+        <div class="diagram">
+          <img src="asset/gateway.svg" alt="" width="800" height="620" fetchpriority="high">
+        </div>
+      </div>
+    </section>
+
+    <ul class="protocols wrap" aria-label="Protocols and integrations" data-zh-label="支持的协议和集成">
+      <li><svg aria-hidden="true"><use href="#globe"/></svg>HTTP/2</li>
+      <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3v7l11 11h7v-7L10 3H3Zm0 0 8 8m2 2 8 8M3 12v5l4 4h4m10-9V7l-4-4h-4"/></svg>WebSocket</li>
+      <li><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="4" cy="8" r="2.5"/><circle cx="20" cy="16" r="2.5"/><path d="M6.5 8H21l-4-4M17.5 16H3l4 4"/></svg>gRPC</li>
+      <li><svg aria-hidden="true"><use href="#network"/></svg>TCP/UDP</li>
+      <li><svg aria-hidden="true"><use href="#shield"/></svg>TLS 1.3</li>
+      <li><svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path fill-rule="evenodd" d="M12 0a12 12 0 1 0 0 24 12 12 0 1 0 0-24Zm-3.8 18.3h7.6C14.8 22 9.1 22 8.2 18.3Zm-2-2.8h11.6v1.6H6.2Zm-.7-1.2C3 11.6 6 9 5 6c2.2 1.8 1.6 3.6 2.7 4.1-.4-2.3 2.8-4.9 1.7-8.2 3 2.4 1.6 5.3 3 7-.1-2.7 2.1-4.3 2.2-6.7 2.4 3-1.1 5.8.7 8.1.1-2.2 2.4-3.5 2.8-5.4 1.2 3-1.1 4.5-.6 6.7.8-.4 1.2-1.8 1.8-1.9.3 2.3.1 3.5-1 4.6Z"/></svg>Prometheus</li>
+    </ul>
+
+    <section id="features" class="section" aria-labelledby="features-title">
+      <div class="wrap">
+        <p class="eyebrow" data-zh="核心功能">Features</p>
+        <h2 id="features-title" data-zh="FerrumGate 能做什么">Inside FerrumGate</h2>
+        <div class="features">
+          <article>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m17 2 4 4-4 4m0 4 4 4-4 4M3 12h4c5 0 5-6 10-6h4M7 12c5 0 5 6 10 6h4"/></svg>
+            <h3 data-zh="反向代理">Reverse proxy</h3>
+            <p data-zh="按域名和路径分发 HTTP 请求。为指定路由启用 WebSocket，或通过 HTTP/2 代理双向 gRPC 流。">Route requests by hostname and path. Enable WebSocket upgrades per route or proxy bidirectional gRPC streams over HTTP/2.</p>
+          </article>
+          <article>
+            <svg aria-hidden="true"><use href="#shield"/></svg>
+            <h3 data-zh="自动 HTTPS">Automatic HTTPS</h3>
+            <p data-zh="使用 ACME 自动签发和续期证书。通过 HTTP-01 验证域名，或用 Cloudflare DNS-01 申请通配证书。">Issue and renew certificates with ACME. Use HTTP-01 for individual hosts or Cloudflare DNS-01 for wildcard certificates.</p>
+          </article>
+          <article>
+            <svg aria-hidden="true"><use href="#network"/></svg>
+            <h3 data-zh="负载均衡">Load balancing</h3>
+            <p data-zh="按权重分配后端流量，用 HTTP 或 TCP 检查服务健康状态，并在主后端不可用时切换至备用后端。">Split traffic by weight, check upstream health over HTTP or TCP, and switch to a backup when the primary pool is unavailable.</p>
+          </article>
+          <article>
+            <svg aria-hidden="true"><use href="#swap"/></svg>
+            <h3 data-zh="端口转发">Port forwarding</h3>
+            <p data-zh="转发单个 TCP 或 UDP 端口，也可映射一段端口。按来源 IP 或 CIDR 限制访问，为每个 UDP 客户端保持独立会话。">Forward individual TCP or UDP ports and port ranges. Filter by source IP or CIDR and keep each UDP client on the same upstream.</p>
+          </article>
+          <article>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11a9 9 0 0 1 15-5l3 3M21 3v6h-6m6 4a9 9 0 0 1-15 5l-3-3m0 6v-6h6"/></svg>
+            <h3 data-zh="配置热加载">Live reloads</h3>
+            <p data-zh="在 Unix 上用 SIGHUP 重载 TOML 路由。新配置未通过校验时，网关会保留上一份有效配置。">Reload TOML routes with SIGHUP on Unix. If the new configuration fails validation, the gateway keeps the last working version.</p>
+          </article>
+          <article>
+            <svg aria-hidden="true"><use href="#activity"/></svg>
+            <h3 data-zh="流量指标">Traffic metrics</h3>
+            <p data-zh="通过独立的回环监听端口为 Prometheus 提供 TCP 和 UDP 转发指标，查看连接数、双向流量及来源规则拒绝次数。">Expose Prometheus metrics on a loopback listener. Track TCP and UDP connections, bytes in both directions, and rejected traffic.</p>
+          </article>
+        </div>
+        <details class="modules">
+          <summary>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7Zm-10 10 10 5 10-5M2 17l10 5 10-5"/></svg>
+            <span data-zh="24 个可选模块">24 optional modules</span>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16"/><path d="M12 4v16"/></svg>
+          </summary>
+          <p data-zh="管理 API 可按模块导出 OpenAPI 文档。模块是否可用取决于构建选项和平台，运行时还需单独配置。">Export OpenAPI documentation for the management modules you use. Availability depends on your build and platform. Enabling a service requires separate runtime configuration.</p>
+          <dl>
+            <div><dt data-zh="网络">Network</dt><dd data-zh="协议分流、动态 DNS、入侵防护、端口敲门">Protocol routing, dynamic DNS, intrusion prevention, port knocking</dd></div>
+            <div><dt data-zh="隧道">Tunnels</dt><dd data-zh="STUN、Tailscale、NetBird、EasyTier、frp、Cloudflare 隧道">STUN, Tailscale, NetBird, EasyTier, frp, Cloudflare Tunnel</dd></div>
+            <div><dt data-zh="存储">Storage</dt><dd data-zh="WebDAV、FTP、SMB、文件浏览、存储挂载、配置备份">WebDAV, FTP, SMB, file browser, storage mounts, configuration backup</dd></div>
+            <div><dt data-zh="工具">Tools</dt><dd data-zh="网络唤醒、Web 终端、计划任务、Docker 管理、网络诊断">Wake-on-LAN, web terminal, scheduled tasks, Docker management, network diagnostics</dd></div>
+            <div><dt>Web</dt><dd data-zh="Web 应用防火墙（WAF）">Web application firewall (WAF)</dd></div>
+            <div><dt data-zh="系统">System</dt><dd data-zh="通知中心、性能监控">Notifications, performance monitoring</dd></div>
+          </dl>
+          <div class="availability"><span data-zh="查看当前构建可用的模块">Check your build</span><code>fgate api-docs --list-modules</code></div>
+        </details>
+      </div>
+    </section>
+
+    <section id="configuration" class="section" aria-labelledby="configuration-title">
+      <div class="wrap examples">
+        <div>
+          <p class="eyebrow" data-zh="配置示例">Configuration</p>
+          <h2 id="configuration-title" data-zh="用 TOML 配置路由">Routing with TOML</h2>
+          <p class="description" data-zh="选择场景，将配置保存为 ferrumgate.toml。启动前，请将示例中的地址和端口替换为实际值。">Choose a setup and save it as ferrumgate.toml. Replace the sample addresses and ports with your own before starting the gateway.</p>
+          <fieldset aria-label="Configuration examples" data-zh-label="选择配置示例">
+            <label><input type="radio" name="example" value="http" checked><span data-zh="HTTP 反向代理">HTTP reverse proxy</span><svg aria-hidden="true"><use href="#arrow"/></svg></label>
+            <label><input type="radio" name="example" value="ws"><span data-zh="WebSocket 路由">WebSocket route</span><svg aria-hidden="true"><use href="#arrow"/></svg></label>
+            <label><input type="radio" name="example" value="pool"><span data-zh="加权负载均衡">Weighted backends</span><svg aria-hidden="true"><use href="#arrow"/></svg></label>
+            <label><input type="radio" name="example" value="ports"><span data-zh="TCP 和 UDP 转发">TCP and UDP forwarding</span><svg aria-hidden="true"><use href="#arrow"/></svg></label>
+          </fieldset>
+        </div>
+        <div class="editor">
+          <div class="filename">
+            <svg aria-hidden="true"><use href="#code"/></svg>ferrumgate.toml
+            <button class="copy" type="button"><svg aria-hidden="true"><use href="#copy"/></svg><span data-zh="复制">Copy</span></button>
+          </div>
+          <pre id="http"><code>schema_version = <b>1</b>
+
+<i>[server]</i>
+listen = <samp>"127.0.0.1:8080"</samp>
+
+<i>[[routes]]</i>
+host = <samp>"app.test"</samp>
+upstream = <samp>"http://127.0.0.1:9000"</samp></code></pre>
+          <pre id="ws"><code>schema_version = <b>1</b>
+
+<i>[server]</i>
+listen = <samp>"127.0.0.1:8080"</samp>
+
+<i>[[routes]]</i>
+host = <samp>"app.test"</samp>
+path_prefix = <samp>"/ws"</samp>
+upstream = <samp>"http://127.0.0.1:9001"</samp>
+websocket = <b>true</b></code></pre>
+          <pre id="pool"><code>schema_version = <b>1</b>
+
+<i>[server]</i>
+listen = <samp>"127.0.0.1:8080"</samp>
+
+<i>[[routes]]</i>
+host = <samp>"app.test"</samp>
+
+<i>[[routes.backends]]</i>
+upstream = <samp>"http://127.0.0.1:9001"</samp>
+weight = <b>3</b>
+
+<i>[[routes.backends]]</i>
+upstream = <samp>"http://127.0.0.1:9002"</samp>
+weight = <b>1</b></code></pre>
+          <pre id="ports"><code>schema_version = <b>1</b>
+
+<i>[server]</i>
+http_enabled = <b>false</b>
+
+<i>[[tcp_forward]]</i>
+listen = <samp>"127.0.0.1:9443"</samp>
+targets = [<samp>"127.0.0.1:9444"</samp>]
+
+<i>[[udp_forward]]</i>
+listen = <samp>"127.0.0.1:5354"</samp>
+targets = [<samp>"127.0.0.1:5353"</samp>]</code></pre>
+          <div class="verify">
+            <span data-zh="校验配置">Validate the file</span>
+            <code>fgate check --config ferrumgate.toml</code>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart" class="section" aria-labelledby="start-title">
+      <div class="wrap start">
+        <div>
+          <p class="eyebrow" data-zh="快速开始">Quick start</p>
+          <h2 id="start-title" data-zh="发送第一个请求">Your first request</h2>
+          <p class="description" data-zh="用仓库自带的演示服务验证反向代理。需要 Git、Rust stable、Cargo 和 curl，请确保本机的 8080 和 9000 端口可用。">Try the included demo with Git, stable Rust, Cargo, and curl. Make sure ports 8080 and 9000 are free on your machine.</p>
+          <a class="text-link" href="https://github.com/houseme/ferrumgate/blob/main/docs/EXECUTION.md">
+            <span data-zh="阅读完整使用手册">Read the full guide (Chinese)</span><svg aria-hidden="true"><use href="#external"/></svg>
+          </a>
+        </div>
+        <ol class="steps">
+          <li>
+            <h3 data-zh="下载源码并启动演示后端">Start the demo backend</h3>
+            <p data-zh="在第一个终端中执行以下命令。后端将在端口 9000 上运行，请保持终端开启。">In your first terminal, clone the repository and leave the demo running on port 9000.</p>
+            <div class="command">
+              <pre><code><span>git clone https://github.com/houseme/ferrumgate.git</span>
+<span>cd ferrumgate</span>
+<span>cargo run --locked -p ferrumgate --example demo_origin</span></code></pre>
+              <button class="copy" type="button" aria-label="Copy backend commands" data-zh-label="复制后端命令"><svg aria-hidden="true"><use href="#copy"/></svg></button>
+            </div>
+          </li>
+          <li>
+            <h3 data-zh="校验配置并启动网关">Check the configuration and start the gateway</h3>
+            <p data-zh="在第二个终端进入仓库根目录，用自带的示例配置运行代理。">Open a second terminal at the repository root and run the proxy with the included configuration.</p>
+            <div class="command">
+              <pre><code><span>cargo build --locked -p ferrumgate</span>
+<span>./target/debug/fgate check --config ferrumgate.example.toml</span>
+<span>./target/debug/fgate serve --config ferrumgate.example.toml</span></code></pre>
+              <button class="copy" type="button" aria-label="Copy gateway commands" data-zh-label="复制网关命令"><svg aria-hidden="true"><use href="#copy"/></svg></button>
+            </div>
+          </li>
+          <li>
+            <h3 data-zh="通过网关发送请求">Send a request through FerrumGate</h3>
+            <p data-zh="在第三个终端中请求 app.test。验证完成后，在前两个终端中分别按 Ctrl+C 停止服务。">In a third terminal, request app.test. When you’re done, press Ctrl+C in each of the first two terminals.</p>
+            <div class="command">
+              <pre><code><span>curl --noproxy '*' -fsS -H 'Host: app.test' http://127.0.0.1:8080/</span></code></pre>
+              <button class="copy" type="button" aria-label="Copy curl command" data-zh-label="复制请求命令"><svg aria-hidden="true"><use href="#copy"/></svg></button>
+            </div>
+            <div class="response"><svg aria-hidden="true"><use href="#check"/></svg><span data-zh="预期响应">Expected response</span><code>hello from upstream</code></div>
+          </li>
+        </ol>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap bottom">
+      <a class="brand" href="#overview"><img src="asset/mark.svg" width="28" height="28" alt="">FerrumGate</a>
+      <a href="https://github.com/houseme/ferrumgate/blob/main/LICENSE">Apache 2.0</a>
+      <a href="https://github.com/houseme/ferrumgate/blob/main/docs/DESIGN.md" data-zh="架构设计">Architecture</a>
+      <a href="https://github.com/houseme/ferrumgate/issues" data-zh="反馈问题">Issues</a>
+      <a href="https://github.com/houseme/ferrumgate">GitHub</a>
+      <a class="back" href="#overview" aria-label="Back to top" data-zh-label="回到顶部"><svg aria-hidden="true"><use href="#arrow"/></svg></a>
+    </div>
+  </footer>
+  <div class="notice" role="status"></div>
+</body>
+</html>
