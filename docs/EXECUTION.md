@@ -6458,6 +6458,7 @@ RUST_TEST_THREADS=2 cargo test --workspace --locked --offline --no-fail-fast --j
 - 管理员 Passkey 删除（baff933）：DELETE /api/webservice/users/{id}/passkeys/{cred}——ManagementReady 增 PasskeyAdmin（代际快照句柄，与 ipLists 注册表同模式），按 id 或名定位共享用户、base64url 凭据 id 删除活体凭据并立即持久化；写回语义修复为全量删除也落盘（修复已删凭据重启复活）。全流程测试（软 Passkey 真实注册仪式→活体删除→文件核验）。
 - ACME 验收演练（2026-12-27 收尾）：本地 Pebble 全量 22 项签发验收通过（`cargo test --test gateway -- --ignored`，HTTP-01/DNS-01/Wildcard/EAB/订单恢复/CSR 与密钥复用/曲线轮换/短期档/IP 证书/IPv6 证书/到期恢复全部绿）；真实 CA 连通性核实——Let's Encrypt staging 与 production directory 均 200（生产签发演练仍需用户自备域名与 DNS 凭据，属账号资产非代码缺口）。管理台 UI 说明：ui/ 为 Leptos CSR（fg-ui，非 Vue），订阅/GeoIP/分享/认证范围的界面增量属 WP-29/86 前端工作包，待其会话推进。
 - fg-ui 界面增量（961276e、8f51f18、3ebe92f）：管理台新增「访问控制」页——订阅 IP 列表（列表/创建/启用/刷新/删除，路径键与 web_view 同约定单段校验）、GeoIP 数据库（状态摘要/URL 下载导入/删除）、分享链接（列表/创建/删除 + 由令牌合成完整访客地址 `域名+前缀?_gs=令牌`）；证书页 ACME 条目增「立即续期」按钮（POST renew 后重读表格）；路径键构造器拒绝 `.`/`..` 穿越段。宿主与 wasm32 构建零警告，487 项 ui 测试全绿。
-- 尚余：认证范围站点开关与 webservice 设置编辑面（需配套站点认证选项 PATCH 端点，后端+UI 成对落地）、生产 CA 签发演练（需用户域名与 DNS 凭据）。WP-25/26/31/32/39 计划内部项全部完成。
+- 站点认证选项端点与站点开关（1c776ea、8972721）：PUT /api/webservice/listeners/{key}/sites/{site}/auth-options 切换 authOptional/trustAuthUsers/trustBackendAuth/passAuthCookies/adminPass，按计划约束校验（认证范围要求站点开启认证、Cookie 转发与信任标记要求关闭认证）；站点摘要携全部开关；Leptos 站点表渲染开关单元（管理员可见，按 webAuth 分组切换，成功重读）。集成测试钉住权限分界、两个方向的约束、持久化与未知站点 404。
+- 尚余：OAuth 提供方设置面板（webservice 设置编辑面，后端 GET/PUT 已就绪）、生产 CA 签发演练（需用户域名与 DNS 凭据）。WP-25/26/31/32/39 计划内部项全部完成。
 
 
