@@ -113,6 +113,9 @@ impl Generation {
                 let mut proxy = Proxy::new(listener.routes, &config.settings, listener.tls.client)
                     .with_ban_table(guard.web_bans.clone())
                     .with_oidc(config.oidc.clone(), listener.startup.binding.address.port());
+                if let Some(lookup) = guard.panel_stun_lookup.clone() {
+                    proxy = proxy.with_stun_lookup(lookup);
+                }
                 if let Some(registry) = guard.web_ip_lists.clone() {
                     proxy = proxy.with_list_registry(registry);
                 }
@@ -266,10 +269,15 @@ pub struct GuardOptions {
     /// WP-27: the live per-site response caches the management API's
     /// stats/purge endpoints reach.
     pub web_caches: Option<Arc<CacheAdmin>>,
+    /// WP-29 STUN 联动: resolves `{STUN_规则名_PORT}` variables in
+    /// panel links against the live STUN runtime.
+    pub panel_stun_lookup:
+        Option<Arc<crate::web::panel::routes::StunLookupFn>>,
     pub observe_web_auth_failures: bool,
     #[cfg(feature = "waf")]
     pub waf: Option<Arc<crate::WafRuntime>>,
 }
+
 
 pub struct ManagementReady {
     pub registry: Registry,

@@ -167,6 +167,26 @@ impl ManagementModules {
         None
     }
 
+    /// WP-29 STUN 联动: resolves `{STUN_规则名_PORT}` variables in
+    /// panel links against the live STUN runtime (the mapped endpoint's
+    /// port). None when the module is off.
+    #[cfg(feature = "mod-stun")]
+    pub(super) fn panel_stun_lookup(
+        &self,
+    ) -> Option<std::sync::Arc<fg_gateway::web::panel::routes::StunLookupFn>> {
+        use fg_gateway::web::site::redirect::StunPart;
+        let runtime = self.stun.as_ref()?.runtime();
+        Some(Arc::new(move |rule: &str, part: StunPart| {
+            runtime
+                .mapped_endpoint(rule)
+                .map(|endpoint| match part {
+                    StunPart::Port => endpoint.port().to_string(),
+                    StunPart::Ip => endpoint.ip().to_string(),
+                    StunPart::Addr => endpoint.to_string(),
+                })
+        }))
+    }
+
     pub(super) fn module_selfchecks(&self) -> Option<fg_admin::ModuleSelfchecks> {
         #[cfg(feature = "mod-stun")]
         if let Some(module) = &self.stun {

@@ -391,7 +391,10 @@ pub async fn serve(
         let (ready, waiting) = oneshot::channel();
         let (request_shutdown, shutdown) = oneshot::channel();
         let gateway_events = events.clone();
-        let gateway_guard = modules.gateway_guard_options();
+        let mut gateway_guard = modules.gateway_guard_options();
+        // WP-29 STUN 联动: panel `{STUN_规则名_PORT}` variables resolve
+        // against the live STUN runtime.
+        gateway_guard.panel_stun_lookup = modules.panel_stun_lookup();
         let guarded_listener = listener_deadline.as_ref().and_then(|deadline| match deadline.config {
             GuardedConfig::Webservice => Some(fg_gateway::GuardedListener::Web),
             GuardedConfig::Portforward => Some(fg_gateway::GuardedListener::Portforward),

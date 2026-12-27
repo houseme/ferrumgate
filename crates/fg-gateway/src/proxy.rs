@@ -282,6 +282,9 @@ pub(crate) struct Proxy {
     /// WP-26 GeoIP: the shared database holder — the management import
     /// swaps it live, every access decision reads a snapshot.
     geoip: Option<Arc<fg_net::geoip::GeoIpHolder>>,
+    /// WP-29 STUN 联动: resolves `{STUN_规则名_PORT}` variables in
+    /// panel links against the live STUN runtime.
+    stun_lookup: Option<Arc<crate::web::panel::routes::StunLookupFn>>,
     /// WP-26: the knock grants registered by authenticated visitors
     /// (entry page / automatic renewal); None admits everyone.
     knock_grants: Option<Arc<crate::web::access::knock::KnockGrants>>,
@@ -342,6 +345,7 @@ impl Proxy {
             ban_table: None,
             list_registry: Arc::new(fg_net::ip_list::Registry::new()),
             geoip: None,
+            stun_lookup: None,
             knock_grants: None,
             oidc: None,
             oidc_tls_port: false,
@@ -414,6 +418,16 @@ impl Proxy {
     /// (the access tests shape decisions without going through the site
     /// model). Consuming self keeps the route table's shared ownership
     /// intact.
+    /// WP-29 STUN 联动: attaches the live STUN endpoint lookup for
+    /// panel variable substitution.
+    pub(crate) fn with_stun_lookup(
+        mut self,
+        lookup: Arc<crate::web::panel::routes::StunLookupFn>,
+    ) -> Self {
+        self.stun_lookup = Some(lookup);
+        self
+    }
+
     /// WP-26 ipLists: the shared subscription registry (the server's
     /// refresh loop fills it; without one the list checks read empty).
     pub(crate) fn with_list_registry(mut self, registry: Arc<fg_net::ip_list::Registry>) -> Self {
@@ -1165,7 +1179,7 @@ impl Proxy {
                     authed,
                     identity: &visitor.unwrap_or_default(),
                     wildcard_capture,
-                    stun_lookup: None,
+                    stun_lookup: self.stun_lookup.as_deref(),
                 };
                 return serve_panel_body(store, &panel.key, &req)
                     .map(|body| Either::Right(Either::Left(body)));
