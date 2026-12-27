@@ -6460,7 +6460,8 @@ RUST_TEST_THREADS=2 cargo test --workspace --locked --offline --no-fail-fast --j
 - fg-ui 界面增量（961276e、8f51f18、3ebe92f）：管理台新增「访问控制」页——订阅 IP 列表（列表/创建/启用/刷新/删除，路径键与 web_view 同约定单段校验）、GeoIP 数据库（状态摘要/URL 下载导入/删除）、分享链接（列表/创建/删除 + 由令牌合成完整访客地址 `域名+前缀?_gs=令牌`）；证书页 ACME 条目增「立即续期」按钮（POST renew 后重读表格）；路径键构造器拒绝 `.`/`..` 穿越段。宿主与 wasm32 构建零警告，487 项 ui 测试全绿。
 - 站点认证选项端点与站点开关（1c776ea、8972721）：PUT /api/webservice/listeners/{key}/sites/{site}/auth-options 切换 authOptional/trustAuthUsers/trustBackendAuth/passAuthCookies/adminPass，按计划约束校验（认证范围要求站点开启认证、Cookie 转发与信任标记要求关闭认证）；站点摘要携全部开关；Leptos 站点表渲染开关单元（管理员可见，按 webAuth 分组切换，成功重读）。集成测试钉住权限分界、两个方向的约束、持久化与未知站点 404。
 - OAuth 提供方设置面板（4f6d325）：Web 服务页新增「第三方登录」面板——提供方清单（键/名称/类型/ClientId/密钥状态/Issuer）随设置往返渲染，回调基址经部分更新保存（其余设置保持存量），管理员按需揭示客户密钥明文（写权限域端点）；round-trip 解析与提供方约束（oidc https issuer、键形状、必填凭据）由单测钉住。宿主与 wasm32 构建零警告，491 项 ui 测试全绿。
-- 尚余：生产 CA 签发演练（需用户域名与 DNS 凭据，账号资产）。WP-25/26/31/32/39 计划内部项（含管理台界面）全部完成。
+- 剩余尾巴盘点（2026-12-27 复核）：WP-23 的访客空闲超时（clientIdleReadSecs→client_read_idle→collect_replay_upload）已接线 ✅；出站 PROXY v2（sendProxyProtocol 模型+互斥校验已就绪，发送未接）需要架构工作——上游为 pooled hyper-util Client，无法携带每请求访客地址，须为 proxy-protocol 站点走非池化专用连接路径（手拨 TcpStream 先写 PROXY v2 前导：12 字节签名+0x21+族/协议+地址对+端口，再交给 http1 handshake），禁用该站点连接池或接受连接绑定首访客语义；站点独立 TLS 语义待与 WP-31 证书选择联动明确。WP-31 的 ACME/fnos 来源写入（cert_admin 目前仅 upload CRUD；需 ACME 参数完整校验器 + 单目录签发者唯一性约束 + fnOS 清单引用校验）。三项均为 500+ 行独立工作包，需各自完整会话。
+- 尚余：上述 WP-23/31 三项尾巴、生产 CA 签发演练（需用户域名与 DNS 凭据，账号资产）。WP-25/26/32/39 计划内部项（含管理台界面）全部完成。
 
 
 
