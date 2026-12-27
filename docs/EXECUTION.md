@@ -6461,7 +6461,8 @@ RUST_TEST_THREADS=2 cargo test --workspace --locked --offline --no-fail-fast --j
 - 站点认证选项端点与站点开关（1c776ea、8972721）：PUT /api/webservice/listeners/{key}/sites/{site}/auth-options 切换 authOptional/trustAuthUsers/trustBackendAuth/passAuthCookies/adminPass，按计划约束校验（认证范围要求站点开启认证、Cookie 转发与信任标记要求关闭认证）；站点摘要携全部开关；Leptos 站点表渲染开关单元（管理员可见，按 webAuth 分组切换，成功重读）。集成测试钉住权限分界、两个方向的约束、持久化与未知站点 404。
 - OAuth 提供方设置面板（4f6d325）：Web 服务页新增「第三方登录」面板——提供方清单（键/名称/类型/ClientId/密钥状态/Issuer）随设置往返渲染，回调基址经部分更新保存（其余设置保持存量），管理员按需揭示客户密钥明文（写权限域端点）；round-trip 解析与提供方约束（oidc https issuer、键形状、必填凭据）由单测钉住。宿主与 wasm32 构建零警告，491 项 ui 测试全绿。
 - ACME 来源写入 API 与 PROXY v2 编码器（0d266dc、d8b5349）：POST /api/ssl/certs/acme 与 PUT /api/ssl/certs/{key}/acme——写入前按目录签发者自身规则校验（keyType、challenge http/dns 形态、directoryUrl/ca 一致性、EAB 成对、单目录签发者唯一性），再经 normalize 全文件复查与 save_config 乐观并发写盘；非 ACME 来源拒绝参数替换 400、未知键 404；ConfigStore 全往返单测（创建→替换→并发快照→来源拒绝）。PROXY v2 线格式编码器（签名/版本命令/族协议/地址序列/端口，双地址族单测）作为非池化连接路径的地基。
-- 尚余：出站 PROXY v2 连接路径（编码器已就绪，非池化路径为独立会话的架构工作）、站点独立 TLS 语义（与 WP-31 证书选择联动）、生产 CA 签发演练（需用户域名与 DNS 凭据，账号资产）。WP-25/26/31/32/39 计划内部项（含管理台界面）全部完成。
+- 出站 PROXY v2 发送路径落地（d32fc46）：proxy-protocol 站点绕过池化上游客户端——每请求解析后端地址（tokio lookup_host）、按站点 connect_timeout 拨号、写入 PROXY v2 前导（访客为源、后端为目的）、可选按站点 upstream_tls 包 TLS，再交给携带 upgrades 的新 http1 连接；拨号/前导失败按连接错误跨后端重试，其余以 ProxyFailed 应答 502；sendProxyProtocol 编译进 SiteProxyOptions；非池化 Stream 枚举（Plain/Tls）统一 AsyncRead/AsyncWrite。管线测试读取原始后端上的前导并断言签名/TCP-IPv4 族字节/访客地址。517 lib + 125 e2e 全绿、Clippy 零警告。
+- 尚余：站点独立 TLS 语义（与 WP-31 证书选择联动）、生产 CA 签发演练（需用户域名与 DNS 凭据，账号资产）。WP-23/24/25/26/31/32/39 计划内部项（含管理台界面）全部完成。
 
 
 
