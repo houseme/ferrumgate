@@ -6471,7 +6471,8 @@ RUST_TEST_THREADS=2 cargo test --workspace --locked --offline --no-fail-fast --j
 - 认证站点代理压缩放行（1639df3）：按计划「压缩的是最终内容（认证之后）」，gzip 门移除认证站点排除项（webAuth/basicAuth/sharedUsers/forwardAuth/trustAuthUsers），仅由站点压缩开关决定；内容防护（已有 Content-Encoding、SSE、方法、尺寸）不变。
 - 演示模式覆盖钉住（33cc73b）：demo 规则测试覆盖本会话新增的 全部管理端点——写默认拒绝（ip-lists/cache purge/GeoIP 导入删除/分享链接/站点认证选项/ACME 条目/续期/Passkey 删除），读默认放行（清单/公开 lookup）。演示规则表的默认语义天然覆盖新端点，测试显式钉住。
 - WP-29 STUN 联动落地（697615b）：面板活体路径的 `stun_lookup: None` 硬编码移除——bootstrap 从 STUN 模块运行时构建查找闭包（`mapped_endpoint(rule)` 提供映射端点，按 StunPart 替换 `_PORT`/`_IP`/`_ADDR` 变量），经 GuardOptions.panel_stun_lookup 注入每代 Proxy（GuardOptions 回归派生 Default）。
-- 尚余：生产 CA 签发演练（需用户域名与 DNS 凭据，账号资产）、面板丰富配置与外部图标（WP-86 图标集扩充）。WP-17/23/24/25/26/27/28/29/31/32/39 计划内部项（含管理台界面）全部完成。
+- WP-30 批量操作扩展（3d2b0d9）：`POST /api/webservice/sites/batch` 增四操作——域名批量替换/增/删（校验空格/?/#，每站点至少留一个域名并去重）、批量代理选项开关（压缩启停（缺配置时建缺省）/访问日志/转发头/WAF 档）、移动站点到其他监听器（键保持、目标冲突 409、重启生效）；全部校验通过才保存（resolve_batch_references 共享）。WP-28 修正：五步流水线运行时分钟环匿名计数（topIps 保持空，与 pinned 测试一致）、passive 不再重复计数，且收尾移至外层 forward 尾部——固定文本/响应站点与拒绝路径现在同样入审计。519 lib + 125 e2e + 34 web_admin 全绿、Clippy 零警告。
+- 尚余：生产 CA 签发演练（需用户域名与 DNS 凭据，账号资产）。WP-17/23/24/25/26/27/28/29/30/31/32/39 计划内部项（含管理台界面）全部完成。
 
 
 
