@@ -649,6 +649,7 @@ fn mount_directory_routes(
     ip_lists: Option<std::sync::Arc<fg_net::ip_list::Registry>>,
     geoip: Option<std::sync::Arc<fg_net::geoip::GeoIpHolder>>,
     passkey_admin: Option<std::sync::Arc<fg_gateway::PasskeyAdmin>>,
+    cache_admin: Option<std::sync::Arc<fg_gateway::CacheAdmin>>,
 ) -> ApiRouter {
     let router = nginx_import::mount(router, store.clone());
     let router = web_admin::mount(
@@ -656,6 +657,7 @@ fn mount_directory_routes(
         store.clone(),
         preview_key,
         guarded_data_plane.clone(),
+        cache_admin,
     );
     // WP-26 GeoIP: status/upload/download/delete plus the public
     // lookup; the holder is the gateway's live one so an import takes
@@ -1037,6 +1039,7 @@ pub(crate) fn export_api_docs(
         None,
         None,
         Default::default(),
+        None,
         None,
         None,
         None,
@@ -1500,6 +1503,7 @@ impl ManagementService {
                 ready.web_ip_lists.clone(),
                 ready.web_geoip.clone(),
                 ready.passkey_admin.clone(),
+                ready.cache_admin.clone(),
             )
         } else {
             router
