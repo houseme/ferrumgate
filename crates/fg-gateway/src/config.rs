@@ -212,6 +212,8 @@ pub(crate) struct SiteProxyOptions {
     pub trust_auth_users: bool,
     /// WP-23 出站 PROXY: send a PROXY v2 preamble to the backend
     /// (mutually exclusive with SNI-from-host per the validation).
+    /// 已编译待发送路径接线（非池化连接）。
+    #[allow(dead_code)] // the send path lands in the dedicated connection batch
     pub send_proxy_protocol: bool,
     /// WP-25 认证范围: only rule-marked `auth: on` paths authenticate.
     pub auth_optional: bool,
