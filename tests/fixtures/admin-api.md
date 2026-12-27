@@ -85,6 +85,7 @@
 | POST | `/api/webservice/listeners-delete` | Remove Web listeners | webservice:write |
 | GET | `/api/webservice/listeners/{key}/sites` | List the sites on a Web listener | webservice:read |
 | PUT | `/api/webservice/listeners/{key}/sites` | Replace the sites on a Web listener | webservice:write |
+| PUT | `/api/webservice/listeners/{key}/sites/{site}/auth-options` | Toggle a site's authentication options | webservice:write |
 | POST | `/api/webservice/sites/batch` | Update multiple sites | webservice:write |
 | GET | `/api/webservice/settings` | Get Web settings | webservice:read |
 | PUT | `/api/webservice/settings` | Update Web settings | webservice:write |
@@ -130,6 +131,8 @@
 | POST | `/api/ssl/certs` | Register an uploaded certificate | ssl:write |
 | POST | `/api/ssl/certs/{key}/copy` | Copy an uploaded certificate as a disabled entry | ssl:write |
 | POST | `/api/ssl/certs/{key}/renew` | Renew an ACME certificate immediately | ssl:write |
+| POST | `/api/ssl/certs/acme` | Register an ACME certificate entry | ssl:write |
+| PUT | `/api/ssl/certs/{key}/acme` | Replace an ACME certificate entry's parameters | ssl:write |
 | PUT | `/api/ssl/certs/{key}` | Rename an uploaded certificate or rotate its PEM | ssl:write |
 | DELETE | `/api/ssl/certs/{key}` | Delete a disabled uploaded certificate without deployment targets | ssl:write |
 | POST | `/api/ssl/certs-delete` | Delete disabled uploaded certificates without deployment targets | ssl:write |
