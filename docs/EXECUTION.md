@@ -6456,6 +6456,7 @@ RUST_TEST_THREADS=2 cargo test --workspace --locked --offline --no-fail-fast --j
 - 全量验证（本批）：fg-gateway 513 lib + 根 e2e 125 全绿，fg-gateway/ferrumgate Clippy 零警告、无默认特性构建干净。
 - OAuth 提供方生产配置（04712a9）：webservice.json settings 增 oauthProviders（key 即身份前缀、kind github/google/qq/oidc、oidc 强制 https issuer、键唯一且 URL 安全、clientId/clientSecret 必填——加载期校验失败即拒绝装配）与 oauthCallbackBase（外网源部署钉住回调基址，authenticator oauth_start 的 redirect_uri 优先取它）；settings 视图对 clientSecret 脱敏、掩码回传保留存量；密钥揭示端点 GET /api/webservice/settings/secrets/oauth 与 /secrets/marker 按 scope 表写权限域应答（与方法无关，计划「写权限」语义）。
 - 管理员 Passkey 删除（baff933）：DELETE /api/webservice/users/{id}/passkeys/{cred}——ManagementReady 增 PasskeyAdmin（代际快照句柄，与 ipLists 注册表同模式），按 id 或名定位共享用户、base64url 凭据 id 删除活体凭据并立即持久化；写回语义修复为全量删除也落盘（修复已删凭据重启复活）。全流程测试（软 Passkey 真实注册仪式→活体删除→文件核验）。
-- 尚余：真实 CA 签发验收演练（外部网络）、GeoIP/订阅/分享/面板的 Vue UI（WP-29/86）。WP-25/26/31/32/39 计划内部项全部完成。
+- ACME 验收演练（2026-12-27 收尾）：本地 Pebble 全量 22 项签发验收通过（`cargo test --test gateway -- --ignored`，HTTP-01/DNS-01/Wildcard/EAB/订单恢复/CSR 与密钥复用/曲线轮换/短期档/IP 证书/IPv6 证书/到期恢复全部绿）；真实 CA 连通性核实——Let's Encrypt staging 与 production directory 均 200（生产签发演练仍需用户自备域名与 DNS 凭据，属账号资产非代码缺口）。管理台 UI 说明：ui/ 为 Leptos CSR（fg-ui，非 Vue），订阅/GeoIP/分享/认证范围的界面增量属 WP-29/86 前端工作包，待其会话推进。
+- 尚余：GeoIP/订阅/分享/认证范围的 fg-ui 界面增量（WP-29/86 前端工作包）、生产 CA 签发演练（需用户域名与 DNS 凭据）。WP-25/26/31/32/39 计划内部项全部完成。
 
 
