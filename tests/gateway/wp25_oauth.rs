@@ -7,15 +7,10 @@
 //! precedent as wp23/wp24/wp25/wp26 test modules).
 #![allow(dead_code)]
 
-use std::{
-    net::SocketAddr,
-    sync::Arc,
-    time::Duration,
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::Result;
-use http_body_util::{Full, BodyExt};
-use std::convert::Infallible;
+use http_body_util::{BodyExt, Full};
 use hyper::{
     Request, Response, StatusCode,
     body::{Bytes, Incoming},
@@ -23,6 +18,7 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use serde_json::json;
+use std::convert::Infallible;
 use tokio::{net::TcpListener, net::TcpStream, time::timeout};
 
 use super::Proxy;
@@ -163,10 +159,7 @@ fn site(domain: &str, backend: SocketAddr, allow: Vec<&str>) -> Site {
     }
 }
 
-async fn build(
-    sites: Vec<Site>,
-    providers: Vec<OAuthProvider>,
-) -> Result<SocketAddr> {
+async fn build(sites: Vec<Site>, providers: Vec<OAuthProvider>) -> Result<SocketAddr> {
     let listener = Listener {
         key: "wp25o".to_owned(),
         enable: true,
@@ -184,8 +177,8 @@ async fn build(
     .with_no_client_auth();
     let authenticator =
         Authenticator::new(b"oauth-secret", Vec::new()).with_oauth_providers(providers);
-    let proxy = Proxy::new(routes, &Settings::default(), tls)
-        .with_authenticator(Arc::new(authenticator));
+    let proxy =
+        Proxy::new(routes, &Settings::default(), tls).with_authenticator(Arc::new(authenticator));
     spawn_frontend(proxy).await
 }
 
@@ -215,8 +208,8 @@ async fn send(
     let response = timeout(DEADLINE, sender.send_request(request)).await??;
     let status = response.status();
     let headers = response.headers().clone();
-    let body = String::from_utf8_lossy(&response.into_body().collect().await?.to_bytes())
-        .into_owned();
+    let body =
+        String::from_utf8_lossy(&response.into_body().collect().await?.to_bytes()).into_owned();
     Ok((status, headers, body))
 }
 
@@ -276,7 +269,11 @@ async fn oauth_callback_exchanges_and_finish_issues_session() -> Result<()> {
         None,
     )
     .await?;
-    let authorize_url = headers.get("Location").expect("authorize").to_str()?.to_owned();
+    let authorize_url = headers
+        .get("Location")
+        .expect("authorize")
+        .to_str()?
+        .to_owned();
     let state = authorize_url
         .split("state=")
         .nth(1)
@@ -295,7 +292,11 @@ async fn oauth_callback_exchanges_and_finish_issues_session() -> Result<()> {
     )
     .await?;
     assert_eq!(status, StatusCode::FOUND, "callback redirects: {body}");
-    let finish = headers.get("Location").expect("finish redirect").to_str()?.to_owned();
+    let finish = headers
+        .get("Location")
+        .expect("finish redirect")
+        .to_str()?
+        .to_owned();
     assert!(
         finish.starts_with("https://app.test/__gately_auth/oauth/finish?ticket="),
         "ticket redirect to the origin: {finish}"
@@ -306,7 +307,9 @@ async fn oauth_callback_exchanges_and_finish_issues_session() -> Result<()> {
     assert_eq!(status, StatusCode::FOUND);
     let cookies: Vec<_> = headers.get_all("Set-Cookie").iter().collect();
     assert!(
-        cookies.iter().any(|c| c.to_str().unwrap().contains("gately_site_")),
+        cookies
+            .iter()
+            .any(|c| c.to_str().unwrap().contains("gately_site_")),
         "session cookie issued: {cookies:?}"
     );
     // The session value is signed and carries the third-party identity.
@@ -321,10 +324,17 @@ async fn oauth_callback_exchanges_and_finish_issues_session() -> Result<()> {
         .and_then(|pair| pair.split_once('='))
         .map(|(_, value)| value.to_owned())
         .expect("cookie value");
-    let session =
-        crate::web::auth::session::verify(b"oauth-secret", &value, "app.test", std::time::SystemTime::now())
-            .expect("session verifies");
-    assert_eq!(session.u, "github:octocat", "third-party identity in the session");
+    let session = crate::web::auth::session::verify(
+        b"oauth-secret",
+        &value,
+        "app.test",
+        std::time::SystemTime::now(),
+    )
+    .expect("session verifies");
+    assert_eq!(
+        session.u, "github:octocat",
+        "third-party identity in the session"
+    );
     // The authenticated visitor now proxies through.
     let (status, _, body) = send(
         gateway,
@@ -357,7 +367,11 @@ async fn oauth_callback_rejects_identity_outside_allow_list() -> Result<()> {
         None,
     )
     .await?;
-    let authorize_url = headers.get("Location").expect("authorize").to_str()?.to_owned();
+    let authorize_url = headers
+        .get("Location")
+        .expect("authorize")
+        .to_str()?
+        .to_owned();
     let state = authorize_url
         .split("state=")
         .nth(1)
@@ -394,7 +408,11 @@ async fn oauth_callback_replay_is_rejected() -> Result<()> {
         None,
     )
     .await?;
-    let authorize_url = headers.get("Location").expect("authorize").to_str()?.to_owned();
+    let authorize_url = headers
+        .get("Location")
+        .expect("authorize")
+        .to_str()?
+        .to_owned();
     let state = authorize_url
         .split("state=")
         .nth(1)

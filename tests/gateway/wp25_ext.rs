@@ -33,7 +33,7 @@ use tokio::{
 use super::Proxy;
 use crate::config::Settings;
 use crate::web::{
-    auth::{shared::AuthUser, Authenticator},
+    auth::{Authenticator, shared::AuthUser},
     compile_routes,
     model::{ForwardAuthSite, Listener, Site},
 };
@@ -438,9 +438,8 @@ async fn auth_optional_rules_and_cookie_passing() -> Result<()> {
         groups: Vec::new(),
     }];
     let gateway = spawn_frontend(
-        Proxy::new(routes, &Settings::default(), tls).with_authenticator(Arc::new(
-            Authenticator::new(b"scope-secret", shared),
-        )),
+        Proxy::new(routes, &Settings::default(), tls)
+            .with_authenticator(Arc::new(Authenticator::new(b"scope-secret", shared))),
     )
     .await?;
     // No rule covers /: authOptional waives authentication.

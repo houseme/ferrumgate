@@ -121,7 +121,8 @@ pub(super) fn mount(
     let (batch_delete_store, batch_delete_workers) = (store.clone(), workers.clone());
     let (copy_store, copy_workers) = (store.clone(), workers.clone());
     let (enable_store, enable_workers) = (store.clone(), workers.clone());
-    let (renew_store, renew_workers, renew_runtime) = (store.clone(), workers.clone(), runtime.clone());
+    let (renew_store, renew_workers, renew_runtime) =
+        (store.clone(), workers.clone(), runtime.clone());
     let (order_store, order_workers) = (store.clone(), workers.clone());
     let (group_store, group_workers) = (store.clone(), workers.clone());
     let (settings_store, settings_workers) = (store.clone(), workers.clone());
@@ -224,12 +225,9 @@ pub(super) fn mount(
                                 "the directory issuer is not ready",
                             ))
                         }
-                        Err(fg_gateway::certs::RenewRequestError::NotConfigured) => {
-                            Err(ApiError::new(
-                                StatusCode::CONFLICT,
-                                "issuance is not configured",
-                            ))
-                        }
+                        Err(fg_gateway::certs::RenewRequestError::NotConfigured) => Err(
+                            ApiError::new(StatusCode::CONFLICT, "issuance is not configured"),
+                        ),
                     }
                 })
             },

@@ -13,8 +13,7 @@ use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 use anyhow::Result;
 use http_body_util::{BodyExt, Full};
 use hyper::{
-    Response,
-    Request, StatusCode,
+    Request, Response, StatusCode,
     body::{Bytes, Incoming},
     service::service_fn,
 };
@@ -100,8 +99,8 @@ async fn build(shared: Vec<AuthUser>, self_service: bool) -> Result<SocketAddr> 
     .with_root_certificates(rustls::RootCertStore::empty())
     .with_no_client_auth();
     let authenticator = Authenticator::new(b"pw-secret", shared).with_self_service(self_service);
-    let proxy = Proxy::new(routes, &Settings::default(), tls)
-        .with_authenticator(Arc::new(authenticator));
+    let proxy =
+        Proxy::new(routes, &Settings::default(), tls).with_authenticator(Arc::new(authenticator));
     spawn_frontend(proxy).await
 }
 
@@ -129,8 +128,8 @@ async fn post_form(
     let response = timeout(DEADLINE, sender.send_request(request)).await??;
     let status = response.status();
     let headers = response.headers().clone();
-    let body = String::from_utf8_lossy(&response.into_body().collect().await?.to_bytes())
-        .into_owned();
+    let body =
+        String::from_utf8_lossy(&response.into_body().collect().await?.to_bytes()).into_owned();
     Ok((status, headers, body))
 }
 
@@ -159,8 +158,8 @@ async fn send(
     let response = timeout(DEADLINE, sender.send_request(request)).await??;
     let status = response.status();
     let headers = response.headers().clone();
-    let body = String::from_utf8_lossy(&response.into_body().collect().await?.to_bytes())
-        .into_owned();
+    let body =
+        String::from_utf8_lossy(&response.into_body().collect().await?.to_bytes()).into_owned();
     Ok((status, headers, body))
 }
 
@@ -190,7 +189,10 @@ async fn self_service_changes_password_and_kills_sessions() -> Result<()> {
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "login page with error: {body}");
-    assert!(body.contains("用户名或密码"), "old password refused: {body}");
+    assert!(
+        body.contains("用户名或密码"),
+        "old password refused: {body}"
+    );
     let (status, _, body) = post_form(
         gateway,
         "/__gately_auth",
@@ -470,8 +472,7 @@ async fn self_service_change_persists_into_webservice_json() -> Result<()> {
         .with_config_dir(dir.path().to_path_buf())
         .with_self_service(true);
     let gateway = spawn_frontend(
-        Proxy::new(routes, &Settings::default(), tls)
-            .with_authenticator(Arc::new(authenticator)),
+        Proxy::new(routes, &Settings::default(), tls).with_authenticator(Arc::new(authenticator)),
     )
     .await?;
     let (status, _, _) = post_form(
@@ -484,8 +485,7 @@ async fn self_service_change_persists_into_webservice_json() -> Result<()> {
     assert_eq!(status, StatusCode::OK);
     // The change persisted into webservice.json: the stored hash now
     // verifies the new password.
-    let persisted =
-        std::fs::read_to_string(dir.path().join("webservice.json"))?;
+    let persisted = std::fs::read_to_string(dir.path().join("webservice.json"))?;
     let value: serde_json::Value = serde_json::from_str(&persisted)?;
     let stored = value["settings"]["authUsers"][0]["password"]
         .as_str()
@@ -550,10 +550,7 @@ async fn sso_cookie_issues_at_login_and_covers_siblings() -> Result<()> {
     let listener = crate::web::model::Listener {
         key: "sso".to_owned(),
         enable: true,
-        sites: vec![
-            make("a.example.test", "a"),
-            make("b.example.test", "b"),
-        ],
+        sites: vec![make("a.example.test", "a"), make("b.example.test", "b")],
         ..crate::web::model::Listener::default()
     };
     let routes = crate::web::compile_routes(&listener)
@@ -566,11 +563,10 @@ async fn sso_cookie_issues_at_login_and_covers_siblings() -> Result<()> {
     .with_root_certificates(rustls::RootCertStore::empty())
     .with_no_client_auth();
     let shared = vec![shared_user("sso-user", "ss-pass", "")];
-    let authenticator = Authenticator::new(b"sso-secret", shared)
-        .with_sso_domains(vec!["example.test".to_owned()]);
+    let authenticator =
+        Authenticator::new(b"sso-secret", shared).with_sso_domains(vec!["example.test".to_owned()]);
     let gateway = spawn_frontend(
-        Proxy::new(routes, &Settings::default(), tls)
-            .with_authenticator(Arc::new(authenticator)),
+        Proxy::new(routes, &Settings::default(), tls).with_authenticator(Arc::new(authenticator)),
     )
     .await?;
     // Login at a.example.test: the reply carries both the site cookie
@@ -672,12 +668,10 @@ async fn admin_bridge_authenticates_management_cookie() -> Result<()> {
             .find(|value| **value == "live-admin-token")
             .map(|_| "root".to_owned())
     };
-    let authenticator = Authenticator::new(b"pw-secret", Vec::new())
-        .with_self_service(true);
+    let authenticator = Authenticator::new(b"pw-secret", Vec::new()).with_self_service(true);
     authenticator.attach_admin_bridge(Arc::new(validator));
     let gateway = spawn_frontend(
-        Proxy::new(routes, &Settings::default(), tls)
-            .with_authenticator(Arc::new(authenticator)),
+        Proxy::new(routes, &Settings::default(), tls).with_authenticator(Arc::new(authenticator)),
     )
     .await?;
     // The valid gately_admin cookie authenticates without a password.
@@ -744,9 +738,8 @@ async fn share_link_redeems_and_bounds_access() -> Result<()> {
     .with_no_client_auth();
     let shared = vec![shared_user("alice", "pw123456", "")];
     let gateway = spawn_frontend(
-        Proxy::new(routes, &Settings::default(), tls).with_authenticator(Arc::new(
-            Authenticator::new(b"share-secret", shared),
-        )),
+        Proxy::new(routes, &Settings::default(), tls)
+            .with_authenticator(Arc::new(Authenticator::new(b"share-secret", shared))),
     )
     .await?;
     // Redemption: 302 with the share cookie; the redirect keeps the
@@ -805,13 +798,10 @@ async fn share_link_redeems_and_bounds_access() -> Result<()> {
         "invalid token lands on the login, got {location}"
     );
     assert!(
-        headers
-            .get_all("Set-Cookie")
-            .iter()
-            .all(|value| !value
-                .to_str()
-                .unwrap_or_default()
-                .starts_with("gately_site_")),
+        headers.get_all("Set-Cookie").iter().all(|value| !value
+            .to_str()
+            .unwrap_or_default()
+            .starts_with("gately_site_")),
         "no share cookie for an invalid token"
     );
     Ok(())
@@ -857,28 +847,16 @@ async fn share_link_max_uses_caps_redemptions() -> Result<()> {
     .with_no_client_auth();
     let shared = vec![shared_user("bob", "pw123456", "")];
     let gateway = spawn_frontend(
-        Proxy::new(routes, &Settings::default(), tls).with_authenticator(Arc::new(
-            Authenticator::new(b"once-secret", shared),
-        )),
+        Proxy::new(routes, &Settings::default(), tls)
+            .with_authenticator(Arc::new(Authenticator::new(b"once-secret", shared))),
     )
     .await?;
-    let (status, _, _) = send(
-        gateway,
-        "/?_gs=onetimetoken01234567",
-        "once.test",
-        None,
-    )
-    .await?;
+    let (status, _, _) = send(gateway, "/?_gs=onetimetoken01234567", "once.test", None).await?;
     assert_eq!(status, StatusCode::FOUND, "first redeem succeeds");
     // The cap is reached: the same token reads as a normal visit (the
     // login bounce) and issues nothing.
-    let (status, headers, _) = send(
-        gateway,
-        "/?_gs=onetimetoken01234567",
-        "once.test",
-        None,
-    )
-    .await?;
+    let (status, headers, _) =
+        send(gateway, "/?_gs=onetimetoken01234567", "once.test", None).await?;
     assert_eq!(status, StatusCode::FOUND, "the login bounce redirects");
     let location = headers
         .get("Location")
@@ -889,13 +867,10 @@ async fn share_link_max_uses_caps_redemptions() -> Result<()> {
         "the capped redeem lands on the login, got {location}"
     );
     assert!(
-        headers
-            .get_all("Set-Cookie")
-            .iter()
-            .all(|value| !value
-                .to_str()
-                .unwrap_or_default()
-                .starts_with("gately_site_")),
+        headers.get_all("Set-Cookie").iter().all(|value| !value
+            .to_str()
+            .unwrap_or_default()
+            .starts_with("gately_site_")),
         "no cookie past the cap"
     );
     Ok(())
@@ -906,8 +881,8 @@ async fn share_link_max_uses_caps_redemptions() -> Result<()> {
 /// to leave the JSON untouched and resurrect the passkey on restart).
 #[tokio::test]
 async fn admin_passkey_removal_persists_the_full_removal() -> Result<()> {
-    use webauthn_authenticator_rs::softpasskey::SoftPasskey;
     use webauthn_authenticator_rs::WebauthnAuthenticator as _;
+    use webauthn_authenticator_rs::softpasskey::SoftPasskey;
 
     let dir = tempfile::tempdir()?;
     let user = crate::web::model::AuthUserSite {
@@ -939,9 +914,8 @@ async fn admin_passkey_removal_persists_the_full_removal() -> Result<()> {
         groups: Vec::new(),
     }];
     let origin = url::Url::parse("https://app.test/")?;
-    let shared_passkeys = std::sync::Arc::new(
-        crate::web::auth::passkey::SharedPasskeys::new(&origin)?,
-    );
+    let shared_passkeys =
+        std::sync::Arc::new(crate::web::auth::passkey::SharedPasskeys::new(&origin)?);
     let authenticator = Authenticator::new(b"pw-secret", shared)
         .with_config_dir(dir.path().to_path_buf())
         .with_self_service(true)
