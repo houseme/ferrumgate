@@ -386,6 +386,7 @@ fn compile_wp23_options(
         upstream_tls_name: None,
         upstream_tls: None,
         disable_keep_alives: site.disable_keep_alives,
+        cache: site.cache.clone(),
         upstream_clients: None,
         response_header_timeout,
         upstream_read_idle,

@@ -360,6 +360,11 @@ pub struct Site {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub upstream_ca_file: String,
     pub pass_auth_cookies: bool,
+    /// WP-27 内存响应缓存：per-site LRU with path rules (proxy sites
+    /// only; the proxy consults it between authentication and the
+    /// forward).
+    #[serde(default)]
+    pub cache: crate::web::cache::CacheConfig,
     /// WP-25 认证范围: authentication applies only to paths whose rule
     /// marks `auth: on` (the reserved auth paths and the knock page
     /// always answer).
@@ -543,6 +548,7 @@ impl Default for Site {
             upstream_tls_server_name: String::new(),
             upstream_ca_file: String::new(),
             pass_auth_cookies: false,
+        cache: crate::web::cache::CacheConfig::default(),
             auth_optional: false,
             trust_backend_auth: false,
             admin_pass: false,

@@ -158,6 +158,11 @@ pub(crate) struct SiteProxyOptions {
     /// (the plan's disableKeepAlives; insecureSkipVerify is baked into
     /// the site's upstream_tls config by the bridge).
     pub disable_keep_alives: bool,
+    /// WP-27 内存响应缓存: the compiled per-site cache settings (the
+    /// proxy consults the shared ResponseCache between authentication
+    /// and the forward — the hit/miss integration is the next batch).
+    #[allow(dead_code)] // wired when the proxy hit/miss lands
+    pub cache: crate::web::cache::CacheConfig,
     /// Shared by routes with matching overrides within the generation.
     pub upstream_clients: Option<Arc<crate::proxy::UpstreamClients>>,
     /// Per-site response header deadline; None falls back to the
@@ -247,6 +252,7 @@ impl Default for SiteProxyOptions {
             upstream_tls_name: None,
             upstream_tls: None,
             disable_keep_alives: false,
+            cache: crate::web::cache::CacheConfig::default(),
             upstream_clients: None,
             response_header_timeout: None,
             upstream_read_idle: None,
