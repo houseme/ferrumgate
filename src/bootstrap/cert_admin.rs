@@ -31,6 +31,8 @@ const CERTS: &str = "/api/ssl/certs";
 const CERT_ENTRY: &str = "/api/ssl/certs/{key}";
 const CERT_COPY: &str = "/api/ssl/certs/{key}/copy";
 const CERT_RENEW: &str = "/api/ssl/certs/{key}/renew";
+const CERT_ACME_CREATE: &str = "/api/ssl/certs/acme";
+const CERT_ACME_ENTRY: &str = "/api/ssl/certs/{key}/acme";
 const CERT_ENABLE: &str = "/api/ssl/certs/{key}/enable";
 const CERT_BATCH_DELETE: &str = "/api/ssl/certs-delete";
 const SETTINGS: &str = "/api/ssl/settings";
@@ -51,6 +53,105 @@ struct UploadCert {
     key_pem: String,
     #[serde(default)]
     issuer_pem: String,
+}
+
+/// WP-31 其他来源写入: an ACME entry's management payload — the
+/// parameters ride the same `acme` map the directory issuer reads.
+#[derive(Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct AcmeEntry {
+    key: String,
+    remark: String,
+    group: String,
+    enable: Option<bool>,
+    domains: Vec<String>,
+    acme: serde_json::Map<String, Value>,
+}
+
+impl Default for AcmeEntry {
+    fn default() -> Self {
+        Self {
+            key: String::new(),
+            remark: String::new(),
+            group: String::new(),
+            enable: None,
+            domains: Vec::new(),
+            acme: serde_json::Map::new(),
+        }
+    }
+}
+
+/// Mirrors the directory issuer's load-time checks so the API fails
+/// fast: key type, challenge shape, directory consistency, EAB pairing
+/// and the single-issuer rule.
+fn acme_problems(
+    config: &FileConfig,
+    candidate_key: Option<&str>,
+    domains: &[String],
+    params: &serde_json::Map<String, Value>,
+) -> Vec<String> {
+    let string = |field: &str| {
+        params
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
+    let mut problems = Vec::new();
+    match params.get("keyType").and_then(Value::as_str) {
+        None | Some("P256") | Some("P384") => {}
+        Some(other) => problems.push(format!("keyType 必须是 P256 或 P384（{other}）")),
+    }
+    if domains.is_empty() {
+        problems.push("domains 至少需要一个域名或 IP".to_owned());
+    }
+    match string("challenge") {
+        Some("http") => {
+            if let Some(port) = params.get("httpPort")
+                && !port
+                    .as_u64()
+                    .is_some_and(|port| (1..=65535).contains(&port))
+            {
+                problems.push("httpPort 必须是 1..=65535".to_owned());
+            }
+        }
+        Some("dns") => {
+            if params.get("httpPort").is_some() {
+                problems.push("httpPort 只属于 HTTP-01".to_owned());
+            }
+            if params.get("dns01").is_none() {
+                problems.push("DNS-01 需要 dns01 提供方配置".to_owned());
+            }
+        }
+        _ => problems.push("challenge 必须是 http 或 dns".to_owned()),
+    }
+    match (string("directoryUrl"), string("ca").unwrap_or("")) {
+        (Some(_), _) => {}
+        (None, "letsencrypt" | "letsencrypt-staging") => {}
+        (None, "") => problems.push("需要 directoryUrl 或 ca（letsencrypt 系列之外）".to_owned()),
+        (None, other) => problems.push(format!("未知 ca：{other}")),
+    }
+    if string("eabKid").is_some() != string("eabHmac").is_some() {
+        problems.push("eabKid 与 eabHmac 必须成对提供".to_owned());
+    }
+    // 单目录签发者：插入/替换后 opt-in 的条目至多一个。
+    let would_opt_in = matches!(
+        params.get("challenge").and_then(Value::as_str),
+        Some("http" | "dns")
+    );
+    let others = config
+        .certs
+        .iter()
+        .filter(|cert| cert.key != candidate_key.unwrap_or_default())
+        .filter(|cert| fg_gateway::certs::validate::directory_acme_opt_in(cert))
+        .count();
+    if would_opt_in
+        && others > 0
+    {
+        problems.push(format!(
+            "目录签发者只能有一个（已有 {others} 个启用中的 opt-in 条目）"
+        ));
+    }
+    problems
 }
 
 #[derive(Deserialize)]
@@ -123,6 +224,8 @@ pub(super) fn mount(
     let (enable_store, enable_workers) = (store.clone(), workers.clone());
     let (renew_store, renew_workers, renew_runtime) =
         (store.clone(), workers.clone(), runtime.clone());
+    let (acme_create_store, acme_create_workers) = (store.clone(), workers.clone());
+    let (acme_replace_store, acme_replace_workers) = (store.clone(), workers.clone());
     let (order_store, order_workers) = (store.clone(), workers.clone());
     let (group_store, group_workers) = (store.clone(), workers.clone());
     let (settings_store, settings_workers) = (store.clone(), workers.clone());
@@ -230,6 +333,32 @@ pub(super) fn mount(
                         ),
                     }
                 })
+            },
+        )
+        .route(
+            Method::POST,
+            CERT_ACME_CREATE,
+            "Register an ACME certificate entry",
+            move |ApiJson(entry): ApiJson<AcmeEntry>| {
+                with_config(
+                    acme_create_store,
+                    acme_create_workers,
+                    move |store, raw, config| create_acme_entry(store, raw, config, entry),
+                )
+            },
+        )
+        .route(
+            Method::PUT,
+            CERT_ACME_ENTRY,
+            "Replace an ACME certificate entry's parameters",
+            move |Path(key): Path<String>, ApiJson(entry): ApiJson<AcmeEntry>| {
+                with_config(
+                    acme_replace_store,
+                    acme_replace_workers,
+                    move |store, raw, config| {
+                        replace_acme_entry(store, raw, config, &key, entry)
+                    },
+                )
             },
         )
         .route(
@@ -360,6 +489,108 @@ fn save_settings(
         save_config(store, raw, &config)?;
     }
     Ok(json!({"ok": true}))
+}
+
+/// WP-31 ACME 来源写入: creates an ACME entry from the management
+/// payload. The key defaults to the first domain (the file-name
+/// convention material); the single-directory-issuer rule and the
+/// parameter shapes are validated before the write.
+fn create_acme_entry(
+    store: &ConfigStore,
+    raw: Option<&[u8]>,
+    mut config: FileConfig,
+    entry: AcmeEntry,
+) -> Result<(String, bool), ApiError> {
+    let problems = acme_problems(&config, None, &entry.domains, &entry.acme);
+    if !problems.is_empty() {
+        let message: &'static str = Box::leak(problems.join("；").into_boxed_str());
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, message));
+    }
+    let key = match entry.key.trim() {
+        "" => entry
+            .domains
+            .first()
+            .map(|domain| domain.replace('*', "_"))
+            .unwrap_or_default(),
+        key => key.to_owned(),
+    };
+    if key.is_empty() || config.certs.iter().any(|cert| cert.key == key) {
+        return Err(ApiError::new(StatusCode::CONFLICT, "证书键缺失或已存在"));
+    }
+    let mut params = entry.acme.clone();
+    params.insert(
+        "domains".to_owned(),
+        serde_json::to_value(&entry.domains).expect("domains serialize"),
+    );
+    let enable = entry.enable.unwrap_or(true);
+    let cert = Cert {
+        key: key.clone(),
+        remark: entry.remark,
+        group: entry.group,
+        enable,
+        source: CertSource::Acme,
+        acme: params,
+        ..Cert::default()
+    };
+    config.certs.push(cert);
+    if let Err(error) = fg_gateway::certs::validate::normalize(&mut config) {
+        let message: &'static str = Box::leak(error.to_string().into_boxed_str());
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, message));
+    }
+    save_config(store, raw, &config)?;
+    Ok((key, true))
+}
+
+/// WP-31 ACME 来源写入: replaces an existing ACME entry's remark,
+/// domains and parameters; the key and enable state stay unless the
+/// payload carries an explicit enable.
+fn replace_acme_entry(
+    store: &ConfigStore,
+    raw: Option<&[u8]>,
+    mut config: FileConfig,
+    key: &str,
+    entry: AcmeEntry,
+) -> Result<(String, bool), ApiError> {
+    let existing = config
+        .certs
+        .iter()
+        .find(|cert| cert.key == key)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "certificate entry not found"))?;
+    if existing.source != CertSource::Acme {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "only ACME entries accept parameter replacement",
+        ));
+    }
+    let problems = acme_problems(&config, Some(key), &entry.domains, &entry.acme);
+    if !problems.is_empty() {
+        let message: &'static str = Box::leak(problems.join("；").into_boxed_str());
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, message));
+    }
+    let mut params = entry.acme.clone();
+    params.insert(
+        "domains".to_owned(),
+        serde_json::to_value(&entry.domains).expect("domains serialize"),
+    );
+    {
+        let target = config
+            .certs
+            .iter_mut()
+            .find(|cert| cert.key == key)
+            .expect("the entry existed a moment ago");
+        target.remark = entry.remark;
+        target.group = entry.group;
+        if let Some(enable) = entry.enable {
+            target.enable = enable;
+        }
+        target.acme = params;
+    }
+    if let Err(error) = fg_gateway::certs::validate::normalize(&mut config) {
+        let message: &'static str = Box::leak(error.to_string().into_boxed_str());
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, message));
+    }
+    save_config(store, raw, &config)?;
+    Ok((key.to_owned(), true))
 }
 
 fn create_upload(
@@ -870,6 +1101,118 @@ async fn with_config<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stored ssl.json parsed back from the store.
+    fn stored_config(store: &ConfigStore) -> FileConfig {
+        let raw = store
+            .load_raw(CONFIG)
+            .expect("load")
+            .expect("the file exists");
+        serde_json::from_slice(&raw).expect("parse")
+    }
+
+    #[test]
+    fn acme_problems_enforce_shape_and_single_issuer() {
+        let config = FileConfig::default();
+        let params = |challenge: &str| {
+            let mut map = serde_json::Map::new();
+            map.insert("challenge".to_owned(), Value::String(challenge.to_owned()));
+            map.insert("acceptTerms".to_owned(), Value::Bool(true));
+            map
+        };
+        // 缺 domains + 缺 directory。
+        let problems = acme_problems(&config, None, &[], &params("http"));
+        assert!(problems.iter().any(|text| text.contains("domains")));
+        assert!(problems.iter().any(|text| text.contains("directoryUrl")));
+        // letsencrypt ca 放行。
+        let mut fine = params("http");
+        fine.insert("ca".to_owned(), Value::String("letsencrypt".into()));
+        assert!(acme_problems(&config, None, &["app.test".into()], &fine).is_empty());
+        // 单签发者：已有 opt-in 条目时第二个被拒；替换同一键不算冲突。
+        let mut occupied = FileConfig::default();
+        occupied.certs.push(Cert {
+            key: "existing".into(),
+            enable: true,
+            source: CertSource::Acme,
+            acme: params("http"),
+            ..Cert::default()
+        });
+        let problems =
+            acme_problems(&occupied, None, &["app.test".into()], &fine);
+        assert!(problems.iter().any(|text| text.contains("目录签发者")));
+        assert!(acme_problems(
+            &occupied,
+            Some("existing"),
+            &["app.test".into()],
+            &fine
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn acme_entry_create_and_replace_persist_through_the_store() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = ConfigStore::open(dir.path()).expect("store");
+        let mut params = serde_json::Map::new();
+        params.insert("challenge".to_owned(), Value::String("http".into()));
+        params.insert("acceptTerms".to_owned(), Value::Bool(true));
+        params.insert("ca".to_owned(), Value::String("letsencrypt".into()));
+        let entry = AcmeEntry {
+            remark: "app.test".into(),
+            domains: vec!["app.test".into()],
+            acme: params.clone(),
+            ..AcmeEntry::default()
+        };
+        let (key, changed) =
+            create_acme_entry(&store, None, FileConfig::default(), entry)
+                .expect("create");
+        assert_eq!(key, "app.test");
+        assert!(changed);
+        let stored = stored_config(&store);
+        assert_eq!(stored.certs.len(), 1);
+        assert_eq!(stored.certs[0].source, CertSource::Acme);
+        // 替换参数（换 issuer 域并加一个域名）。
+        let mut params2 = params.clone();
+        params2.insert(
+            "directoryUrl".to_owned(),
+            Value::String("https://acme.example.test/dir".into()),
+        );
+        let entry = AcmeEntry {
+            remark: "app.test.v2".into(),
+            domains: vec!["app.test".into(), "www.app.test".into()],
+            acme: params2,
+            ..AcmeEntry::default()
+        };
+        // 替换需要当前快照做乐观并发校验。
+        let raw = store.load_raw(CONFIG).expect("load").expect("exists");
+        let stored = stored_config(&store);
+        let (key, changed) =
+            replace_acme_entry(&store, Some(&raw), stored, &key, entry)
+                .expect("replace");
+        assert_eq!(key, "app.test");
+        assert!(changed);
+        let stored = stored_config(&store);
+        assert_eq!(stored.certs.len(), 1, "no duplicate entries");
+        assert_eq!(
+            stored.certs[0]
+                .acme
+                .get("directoryUrl")
+                .and_then(Value::as_str),
+            Some("https://acme.example.test/dir")
+        );
+        // 非 ACME 来源拒绝替换。
+        let mut config = stored;
+        config.certs[0].source = CertSource::Upload;
+        let error = replace_acme_entry(
+            &store,
+            None,
+            config,
+            "app.test",
+            AcmeEntry::default(),
+        )
+        .expect_err("upload entries refuse replacement");
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    }
 
     #[test]
     fn upload_rename_rejects_a_stale_config_snapshot() -> anyhow::Result<()> {

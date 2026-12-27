@@ -320,7 +320,7 @@ pub fn normalize(config: &mut FileConfig) -> Result<(), CertError> {
     Ok(())
 }
 
-pub(crate) fn directory_acme_opt_in(cert: &Cert) -> bool {
+pub fn directory_acme_opt_in(cert: &Cert) -> bool {
     cert.enable
         && cert.source == CertSource::Acme
         && matches!(

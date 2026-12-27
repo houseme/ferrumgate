@@ -413,9 +413,8 @@ impl Backend {
 /// addresses and ports. The visitor is the source, the backend the
 /// destination. Non-IP transports have no representation here (the
 /// compiled site options forbid them together with SNI-from-host).
-/// 下一批次接线：proxy-protocol 站点在 http1 握手前写入该前导；
-/// 连接路径落地前仅测试使用。
-#[cfg(any(test, feature = "waf"))]
+/// 下一批次接线：proxy-protocol 站点在 http1 握手前写入该前导。
+#[allow(dead_code)] // the connection path lands next; tests pin the format
 pub fn proxy_v2_header(
     source: std::net::SocketAddr,
     destination: std::net::SocketAddr,
