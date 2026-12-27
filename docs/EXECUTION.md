@@ -6464,7 +6464,8 @@ RUST_TEST_THREADS=2 cargo test --workspace --locked --offline --no-fail-fast --j
 - 出站 PROXY v2 发送路径落地（d32fc46）：proxy-protocol 站点绕过池化上游客户端——每请求解析后端地址（tokio lookup_host）、按站点 connect_timeout 拨号、写入 PROXY v2 前导（访客为源、后端为目的）、可选按站点 upstream_tls 包 TLS，再交给携带 upgrades 的新 http1 连接；拨号/前导失败按连接错误跨后端重试，其余以 ProxyFailed 应答 502；sendProxyProtocol 编译进 SiteProxyOptions；非池化 Stream 枚举（Plain/Tls）统一 AsyncRead/AsyncWrite。管线测试读取原始后端上的前导并断言签名/TCP-IPv4 族字节/访客地址。517 lib + 125 e2e 全绿、Clippy 零警告。
 - 站点独立 TLS 开关落地（1abfce2）：复核发现上游方向已接线（UpstreamClients 按站点 upstream_tls/upstream_tls_name/connect_timeout 组合编译专用客户端池，bridge 经 upstreamCaFile→read_upstream_tls 注入）——真正缺口是两个开关：insecureSkipVerify 无消费点（现落地为 skip_verify_tls 自定义证书校验器，接受任意服务端证书与签名；有 CA 文件时保持校验路径）；disableKeepAlives 无消费点（现编入 SiteProxyOptions 并作为 overrides 键维度，UpstreamClients 按 keep_alives 取池参数——空连接 1 秒关闭且每主机驻留 0）。517 lib + 125 e2e + ACME 单测全绿、Clippy 零警告。
 - WP-27 缓存地基盘点与管道（a9cdb0b）：web/cache 模块（key 可缓存判定/新鲜度、rule 通配匹配与校验、store LRU，共 1,764 行含测试）已完整但零接线；Site 模型增 cache 段（enabled/ttl/maxMb/rules，serde 缺省）并编译进 SiteProxyOptions——下一批次只差 proxy 的命中/回填路径（GET 且 is_request_cacheable→CacheKey 查找→HIT 带 X-Cache/Age；MISS 转发后按 is_response_cacheable+compute_freshness 回填，条目上限 4 MiB）与 GET/POST purge 端点（ManagementReady 通道取活体 ResponseCache）。
-- 尚余：WP-27 缓存接线（proxy 命中/回填 + purge 端点，下一批次）、生产 CA 签发演练（需用户域名与 DNS 凭据，账号资产）。WP-23/24/25/26/31/32/39 其余计划内部项（含管理台界面）全部完成。
+- WP-27 缓存命中/回填接线（dc61041）：可缓存 GET（地基判定：无凭据/无 Range/无特殊路径字节，Gately 自有 Cookie 豁免）在上游触碰前由站点 LRU 服务——HIT 携带 X-Cache: HIT 与 Age；MISS 正常转发后按响应判定 + 新鲜度（含规则 override）回填（条目上限内），回放即存字节并标 X-Cache: MISS；缓存响应跳过站点压缩按原样回放。管线测试以计数后端钉住「首请求 MISS、次请求 HIT 且后端不再被访问」。517 lib（新增 1）+ 125 e2e 全绿、Clippy 零警告。purge 端点（GET stats/POST purge，ManagementReady 通道）随管理批次落地。
+- 尚余：缓存 purge 端点（管理面）、生产 CA 签发演练（需用户域名与 DNS 凭据，账号资产）。WP-23/24/25/26/31/32/39 其余计划内部项（含管理台界面）全部完成。
 
 
 
