@@ -130,6 +130,9 @@ pub(crate) struct ProxyRoute {
     /// WP-23 per-site options. The TOML path uses the legacy behavior:
     /// always send the target host, always forward, nothing else.
     pub options: Box<SiteProxyOptions>,
+    /// WP-27 内存响应缓存: the site's live LRU when the cache is
+    /// enabled (the forward path consults it on GETs).
+    pub cache_store: Option<Arc<crate::web::cache::store::ResponseCache>>,
 }
 
 pub(crate) struct ProxyLocation {
@@ -610,6 +613,7 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
                 // Legacy behavior: Host is the target authority and the
                 // forwarding headers are always written.
                 options: Box::default(),
+                cache_store: None,
             })
         };
         let list = by_host.entry(host).or_default();

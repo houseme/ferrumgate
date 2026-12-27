@@ -1428,6 +1428,51 @@ impl Proxy {
         } else {
             Version::HTTP_11
         };
+        // WP-27 内存响应缓存: a cacheable GET served from the site's
+        // LRU skips the upstream entirely (the Age rides the entry).
+        let cache_key = if template.method == Method::GET
+            && route.cache_store.is_some()
+            && crate::web::cache::key::is_request_cacheable(
+                &template.method,
+                &template.uri,
+                &template.headers,
+                &crate::web::cache::key::OwnCookiePolicy::default(),
+            )
+        {
+            let accept_encoding = template
+                .headers
+                .get(hyper::header::ACCEPT_ENCODING)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            Some(crate::web::cache::key::CacheKey::new(
+                &host,
+                template.uri.to_string(),
+                accept_encoding,
+                None,
+                Vec::new(),
+            ))
+        } else {
+            None
+        };
+        if let Some(key) = &cache_key
+            && let Some(cache) = route.cache_store.as_ref()
+            && let Some((entry, age)) = cache.lookup(key, SystemTime::now())
+        {
+            let mut builder = Response::builder()
+                .version(downstream_version)
+                .status(entry.status);
+            for (name, value) in &entry.headers {
+                builder = builder.header(name, value);
+            }
+            let built = builder
+                .body(Either::Right(Either::Left(Full::new(entry.body.clone()))))
+                .expect("static cache hit");
+            let mut reply = built;
+            crate::web::cache::store::apply_cache_hit_headers(reply.headers_mut(), age);
+            return reply;
+        }
+
         // Streaming bodies cannot be resent, so they cap the plan at one
         // attempt; bodyless requests need no replay and small exact-sized
         // bodies are buffered for it.
@@ -1688,6 +1733,92 @@ impl Proxy {
                 };
                 if strip_hop_headers(response.headers_mut()).is_err() {
                     return gateway_error(StatusCode::BAD_GATEWAY);
+                }
+                // WP-27 缓存回填: cacheable GET responses are buffered
+                // (bounded by the entry cap) and handed to the site's
+                // LRU; the reply serves the buffered bytes with
+                // `X-Cache: MISS`. Cached responses skip the site
+                // compression (they replay as stored).
+                if let Some(cache) = route.cache_store.as_ref()
+                    .filter(|_| template.method == Method::GET)
+                    && response.status() == StatusCode::OK
+                    && let Some(key) = &cache_key
+                {
+                    // The body moves into the collection; the headers and
+                    // status are snapshotted first.
+                    let stored_headers = response.headers().clone();
+                    let stored_status = response.status();
+                    let collected = timeout(
+                        header_timeout,
+                        http_body_util::BodyExt::collect(response.into_body()),
+                    )
+                    .await;
+                    let collected = match collected {
+                        Ok(collected) => collected,
+                        Err(_) => return gateway_error(StatusCode::GATEWAY_TIMEOUT),
+                    };
+                    let bytes = match collected {
+                        Ok(bytes) => bytes.to_bytes(),
+                        Err(_) => return gateway_error(StatusCode::BAD_GATEWAY),
+                    };
+                    let normalized = crate::web::cache::rule::normalize_path(
+                        template.uri.path(),
+                    );
+                    let rule = crate::web::cache::rule::select_rule(
+                        &route.options.cache.rules,
+                        &normalized,
+                    );
+                    let cors_enabled = route.options.cors.is_some();
+                    let cacheable = crate::web::cache::key::is_response_cacheable(
+                        stored_status,
+                        &stored_headers,
+                        cors_enabled,
+                        rule.is_some_and(|rule| rule.override_),
+                    ) && crate::web::cache::key::compute_freshness(
+                        &stored_headers,
+                        route.options.cache.ttl,
+                        rule,
+                    )
+                    .is_some_and(|freshness| !freshness.is_zero())
+                        && bytes.len() <= cache.max_entry_bytes();
+                    if cacheable
+                        && let Some(freshness) = crate::web::cache::key::compute_freshness(
+                            &stored_headers,
+                            route.options.cache.ttl,
+                            rule,
+                        )
+                    {
+                        let entry = crate::web::cache::store::Entry {
+                            status: stored_status,
+                            headers: stored_headers.clone(),
+                            body: bytes.clone(),
+                            stored_at: SystemTime::now(),
+                            ttl: freshness,
+                            vary_origin: crate::web::cache::key::response_varies_on_origin(
+                                &stored_headers,
+                            ),
+                        };
+                        cache.store(key.clone(), entry, SystemTime::now());
+                    }
+                    let mut builder = Response::builder()
+                        .version(downstream_version)
+                        .status(stored_status);
+                    for (name, value) in &stored_headers {
+                        builder = builder.header(name, value);
+                    }
+                    let mut reply = builder
+                        .body(Either::Right(Either::Left(Full::new(bytes))))
+                        .expect("static cache backfill");
+                    crate::web::cache::store::apply_cache_miss_header(reply.headers_mut());
+                    if let Some(origin) = cors_origin.as_deref()
+                        && let Some(cors) = route.options.cors.as_ref()
+                    {
+                        let fields = reply.headers_mut();
+                        for (name, value) in cors.response_headers(origin) {
+                            fields.insert(name, value);
+                        }
+                    }
+                    return reply;
                 }
                 let status = response.status();
                 let intercepted = error_page

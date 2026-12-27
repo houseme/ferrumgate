@@ -261,6 +261,62 @@ async fn send_proxy_protocol_writes_the_v2_preamble() -> Result<()> {
     Ok(())
 }
 
+/// WP-27 内存响应缓存: the first GET stores (MISS), the second is
+/// served from the site's LRU (HIT + Age) without touching the
+/// backend again.
+#[tokio::test]
+async fn response_cache_hit_and_miss() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let backend_addr = listener.local_addr()?;
+    let hits_for_backend = hits.clone();
+    let backend = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let connection = hyper::server::conn::http1::Builder::new()
+            .serve_connection(
+                TokioIo::new(stream),
+                service_fn(move |_request: Request<Incoming>| {
+                    hits_for_backend.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from_static(br#"{"cached":true}"#)))
+                                .expect("static"),
+                        )
+                    }
+                }),
+            )
+            .await;
+        let _ = connection;
+        Ok::<_, std::io::Error>(())
+    });
+    let gateway = spawn_gateway(vec![proxy_site("cache.test", backend_addr, |site| {
+        site.cache.enabled = true;
+        site.cache.ttl = std::time::Duration::from_secs(60);
+    })])
+    .await?;
+
+    // 首次：MISS，后端计数 1。
+    let (status, fields, body) = send_request(gateway, "GET", "/", "cache.test", &[]).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(header(&fields, "x-cache"), Some("MISS"));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 二次：HIT，后端不再被访问。
+    let (status, fields, body) = send_request(gateway, "GET", "/", "cache.test", &[]).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(header(&fields, "x-cache"), Some("HIT"));
+    assert!(header(&fields, "age").is_some(), "the HIT carries an Age");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "the backend was not hit again");
+    assert_eq!(body["cached"], true, "{body}");
+
+    backend.abort();
+    Ok(())
+}
+
 #[tokio::test]
 async fn use_target_host_switch() -> Result<()> {
     let backend = echo_backend(Duration::ZERO).await?;

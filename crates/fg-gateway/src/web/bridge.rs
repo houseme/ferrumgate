@@ -846,6 +846,9 @@ fn compile_proxy_site(
             .is_some_and(|compression| compression.enabled),
         health,
         options: Box::new(options),
+        cache_store: site.cache.enabled.then(|| {
+            Arc::new(crate::web::cache::store::ResponseCache::new(&site.cache))
+        }),
     }))
 }
 
