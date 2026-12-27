@@ -41,6 +41,31 @@ const PREVIEW_DOMAIN: &[u8] = b"ferrumgate:web-listeners-enable:v1\0";
 const CONFIG: &str = "webservice";
 const ACTIVATION: &str = "x-ferrumgate-activation";
 const SETTINGS: &str = "/api/webservice/settings";
+const CACHE: &str = "/api/webservice/cache";
+const CACHE_PURGE: &str = "/api/webservice/cache/purge";
+
+/// Parses `?listener=&site=` from the raw query.
+fn cache_query(request: &axum::extract::Request) -> Option<(String, String)> {
+    let query = request.uri().query()?;
+    let mut listener = None;
+    let mut site = None;
+    for pair in query.split('&') {
+        match pair.split_once('=').map(|(key, value)| (key, value.to_owned())) {
+            Some(("listener", value)) if !value.is_empty() => listener = Some(value),
+            Some(("site", value)) if !value.is_empty() => site = Some(value),
+            _ => {}
+        }
+    }
+    Some((listener?, site?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CachePurge {
+    listener: String,
+    site: String,
+    path: Option<String>,
+}
 const SETTINGS_SECRETS_OAUTH: &str = "/api/webservice/settings/secrets/oauth";
 const SETTINGS_SECRETS_MARKER: &str = "/api/webservice/settings/secrets/marker";
 const SITES: &str = "/api/webservice/listeners/{key}/sites";
@@ -157,6 +182,7 @@ pub(super) fn mount(
     store: Arc<ConfigStore>,
     preview_key: Option<[u8; 32]>,
     guarded: Option<(Arc<SettingsState>, Arc<AccountManager>)>,
+    cache_admin: Option<std::sync::Arc<fg_gateway::CacheAdmin>>,
 ) -> ApiRouter {
     let state = Arc::new(WebAdmin {
         store,
@@ -408,6 +434,49 @@ pub(super) fn mount(
                 }
             },
         )
+        .route(Method::GET, CACHE, "Show a site's response-cache stats", {
+            let cache_admin = cache_admin.clone();
+            move |request: axum::extract::Request| async move {
+                let Some((listener, site)) = cache_query(&request) else {
+                    return ApiError::new(StatusCode::BAD_REQUEST, "listener and site are required")
+                        .into_response();
+                };
+                match cache_admin.as_ref().and_then(|admin| admin.stats(&listener, &site)) {
+                    Some(stats) => Json(serde_json::json!({
+                        "enabled": stats.enabled,
+                        "entries": stats.entries,
+                        "bytes": stats.bytes,
+                        "maxBytes": stats.max_bytes,
+                    }))
+                    .into_response(),
+                    None => ApiError::new(StatusCode::NOT_FOUND, "site cache not found")
+                        .into_response(),
+                }
+            }
+        })
+        .route(Method::POST, CACHE_PURGE, "Purge a site's response cache", {
+            let cache_admin = cache_admin.clone();
+            move |ApiJson(purge): ApiJson<CachePurge>| async move {
+                let Some(admin) = cache_admin.as_ref() else {
+                    return ApiError::new(StatusCode::NOT_FOUND, "site cache not found")
+                        .into_response();
+                };
+                match admin.purge(&purge.listener, &purge.site, purge.path.as_deref()) {
+                    Some(removed) => {
+                        let stats = admin.stats(&purge.listener, &purge.site);
+                        Json(serde_json::json!({
+                            "removed": removed,
+                            "enabled": stats.as_ref().is_some_and(|stats| stats.enabled),
+                            "entries": stats.as_ref().map(|stats| stats.entries),
+                            "bytes": stats.as_ref().map(|stats| stats.bytes),
+                        }))
+                        .into_response()
+                    }
+                    None => ApiError::new(StatusCode::NOT_FOUND, "site cache not found")
+                        .into_response(),
+                }
+            }
+        })
         .route(Method::GET, SETTINGS, "Get Web settings", {
             let state = state.clone();
             move || async move {

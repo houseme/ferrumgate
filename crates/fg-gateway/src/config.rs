@@ -133,6 +133,9 @@ pub(crate) struct ProxyRoute {
     /// WP-27 内存响应缓存: the site's live LRU when the cache is
     /// enabled (the forward path consults it on GETs).
     pub cache_store: Option<Arc<crate::web::cache::store::ResponseCache>>,
+    /// The owning site's key (the management plane keys cache stats
+    /// and purges by it).
+    pub site_key: String,
 }
 
 pub(crate) struct ProxyLocation {
@@ -614,6 +617,7 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
                 // forwarding headers are always written.
                 options: Box::default(),
                 cache_store: None,
+                site_key: String::new(),
             })
         };
         let list = by_host.entry(host).or_default();

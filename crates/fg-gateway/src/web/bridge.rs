@@ -849,6 +849,7 @@ fn compile_proxy_site(
         cache_store: site.cache.enabled.then(|| {
             Arc::new(crate::web::cache::store::ResponseCache::new(&site.cache))
         }),
+        site_key: site.key.clone(),
     }))
 }
 

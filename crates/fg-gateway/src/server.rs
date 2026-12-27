@@ -94,6 +94,22 @@ impl Generation {
             .into_iter()
             .enumerate()
             .map(|(index, listener)| {
+                // WP-27: register the generation's live caches (a swap
+                // re-registers the whole live set per listener).
+                if let Some(registry) = guard.web_caches.as_ref() {
+                    registry.clear_listener(&listener.startup.key);
+                    for route in listener.routes.by_host.values().flatten() {
+                        if let crate::config::RouteAction::Proxy(proxy_route) = &route.action
+                            && let Some(cache) = proxy_route.cache_store.as_ref()
+                        {
+                            registry.register(
+                                &listener.startup.key,
+                                &proxy_route.site_key,
+                                Arc::clone(cache),
+                            );
+                        }
+                    }
+                }
                 let mut proxy = Proxy::new(listener.routes, &config.settings, listener.tls.client)
                     .with_ban_table(guard.web_bans.clone())
                     .with_oidc(config.oidc.clone(), listener.startup.binding.address.port());
@@ -247,6 +263,9 @@ pub struct GuardOptions {
     /// WP-26 GeoIP: the shared database holder (None = the feature is
     /// off; an absent file simply leaves it empty).
     pub web_geoip: Option<Arc<fg_net::geoip::GeoIpHolder>>,
+    /// WP-27: the live per-site response caches the management API's
+    /// stats/purge endpoints reach.
+    pub web_caches: Option<Arc<CacheAdmin>>,
     pub observe_web_auth_failures: bool,
     #[cfg(feature = "waf")]
     pub waf: Option<Arc<crate::WafRuntime>>,
@@ -271,6 +290,70 @@ pub struct ManagementReady {
     pub web_geoip: Option<Arc<fg_net::geoip::GeoIpHolder>>,
     /// WP-25: the passkey removal channel to the live authenticators.
     pub passkey_admin: Option<Arc<PasskeyAdmin>>,
+    /// WP-27: the live per-site response caches for the management
+    /// plane.
+    pub cache_admin: Option<Arc<CacheAdmin>>,
+}
+
+/// WP-27: the live per-site response caches the management API's
+/// stats/purge endpoints reach (keyed by listener and site key).
+#[derive(Default)]
+pub struct CacheAdmin(
+    std::sync::Mutex<std::collections::HashMap<(String, String), Arc<crate::web::cache::store::ResponseCache>>>,
+);
+
+impl CacheAdmin {
+    /// 已注册的活体缓存（由代际切换维护；测试直呼验证作用域）。
+    #[allow(dead_code)] // registration rides the generation swap
+    fn register(&self, listener: &str, site: &str, cache: Arc<crate::web::cache::store::ResponseCache>) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((listener.to_owned(), site.to_owned()), cache);
+    }
+
+    /// Drops every registration of one listener (a generation swap
+    /// re-registers the live set).
+    #[allow(dead_code)] // same
+    fn clear_listener(&self, listener: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|key, _| key.0 != listener);
+    }
+
+    /// The stats snapshot; None when the site has no live cache.
+    pub fn stats(
+        &self,
+        listener: &str,
+        site: &str,
+    ) -> Option<crate::web::cache::store::CacheStats> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(listener.to_owned(), site.to_owned()))
+            .map(|cache| cache.stats())
+    }
+
+    /// Purges the whole site or one path; `None` when the site has no
+    /// live cache, otherwise the removed-entry count.
+    pub fn purge(
+        &self,
+        listener: &str,
+        site: &str,
+        path: Option<&str>,
+    ) -> Option<usize> {
+        let cache = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(listener.to_owned(), site.to_owned()))
+            .cloned()?;
+        Some(match path {
+            Some(path) => cache.purge_path(path),
+            None => cache.purge_all(),
+        })
+    }
 }
 
 /// WP-25: removes a shared user's passkey from the current
@@ -550,6 +633,7 @@ async fn serve_management_only_until(
             web_ip_lists: None,
             web_geoip: None,
             passkey_admin: None,
+            cache_admin: None,
         })
         .is_err()
     {
@@ -958,6 +1042,7 @@ async fn serve_gateway(
             web_ip_lists: guard.web_ip_lists.clone(),
             web_geoip: guard.web_geoip.clone(),
             passkey_admin: Some(Arc::new(PasskeyAdmin(Arc::clone(&state)))),
+            cache_admin: guard.web_caches.clone(),
         });
     }
 
@@ -1442,5 +1527,57 @@ mod tests {
         .await??;
         assert_eq!(budget.available_permits(), 1);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cache_admin_tests {
+    use super::*;
+    use crate::web::cache::key::CacheKey;
+    use crate::web::cache::store::{CacheConfig, Entry, ResponseCache};
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn cache_admin_scopes_stats_and_purge_by_listener_and_site() {
+        let admin = CacheAdmin::default();
+        let config = CacheConfig {
+            enabled: true,
+            ttl: Duration::from_secs(60),
+            max_mb: 1,
+            rules: Vec::new(),
+        };
+        let cache = Arc::new(ResponseCache::new(&config));
+        admin.register("edge", "app", Arc::clone(&cache));
+
+        // HIT-seeded entry: store one via the store's own API.
+        let key = CacheKey::new("app.test", "/x", "", None, Vec::new());
+        cache.store(
+            key,
+            Entry {
+                status: hyper::StatusCode::OK,
+                headers: Default::default(),
+                body: hyper::body::Bytes::from_static(b"body"),
+                stored_at: SystemTime::now(),
+                ttl: Duration::from_secs(60),
+                vary_origin: false,
+            },
+            SystemTime::now(),
+        );
+        let stats = admin.stats("edge", "app").expect("stats");
+        assert_eq!(stats.entries, 1);
+        // 其他站点/监听器不可见。
+        assert!(admin.stats("edge", "other").is_none());
+        assert!(admin.stats("other", "app").is_none());
+        // 按站点清空。
+        let removed = admin.purge("edge", "app", None).expect("purge");
+        assert_eq!(removed, 1);
+        assert_eq!(admin.stats("edge", "app").expect("stats").entries, 0);
+        // 未知站点 purge 返回 None。
+        assert!(admin.purge("edge", "ghost", None).is_none());
+        // clear_listener 清除整组注册。
+        admin.register("edge2", "app", Arc::clone(&cache));
+        admin.clear_listener("edge");
+        assert!(admin.stats("edge", "app").is_none());
+        assert!(admin.stats("edge2", "app").is_some());
     }
 }
