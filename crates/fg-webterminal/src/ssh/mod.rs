@@ -597,12 +597,10 @@ pub async fn connect_ssh(
         let banner = Arc::new(Mutex::new(None));
         let sniffer = BannerSniffer::new(stream, Arc::clone(&banner));
 
-        let mut cfg = russh::client::Config {
-            keepalive_interval: target.keep_alive,
-            inactivity_timeout: None,
-            nodelay: true,
-            ..Default::default()
-        };
+        let mut cfg = russh::client::Config::default();
+        cfg.keepalive_interval = target.keep_alive;
+        cfg.inactivity_timeout = None;
+        cfg.nodelay = true;
         if let Some(restrict) = attempt.restrict {
             let algos = algorithms_of(restrict);
             if algos.is_empty() {

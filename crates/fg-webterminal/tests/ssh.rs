@@ -530,12 +530,11 @@ async fn start_ssh_server(
         sftp_log: Arc::clone(&sftp_log),
     };
 
-    let cfg = Arc::new(russh::server::Config {
-        keys: host_keys,
-        auth_rejection_time: Duration::from_millis(10),
-        auth_rejection_time_initial: Some(Duration::from_millis(10)),
-        ..Default::default()
-    });
+    let mut cfg = russh::server::Config::default();
+    cfg.keys = host_keys;
+    cfg.auth_rejection_time = Duration::from_millis(10);
+    cfg.auth_rejection_time_initial = Some(Duration::from_millis(10));
+    let cfg = Arc::new(cfg);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

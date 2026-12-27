@@ -7,7 +7,7 @@
 use std::net::IpAddr;
 use std::path::Path;
 
-use maxminddb::Reader;
+use maxminddb::{Reader, path};
 
 /// The database size cap (§3.4: 数据库 ≤256 MiB).
 pub const MAX_DATABASE_BYTES: u64 = 256 * 1024 * 1024;
@@ -54,9 +54,7 @@ impl GeoIp {
         }
         let reader = Reader::open_readfile(path)
             .map_err(|error| GeoIpError::Unreadable(format!("{error}")))?;
-        let loaded_bytes = std::fs::metadata(path)
-            .map(|meta| meta.len())
-            .unwrap_or(0);
+        let loaded_bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
         Ok(Self {
             reader,
             loaded_bytes,
@@ -70,12 +68,11 @@ impl GeoIp {
         if is_local(ip) {
             return None;
         }
-        let record: Option<maxminddb::geoip2::Country> = self.reader.lookup(ip).ok()?;
-        let record = record?;
-        record
-            .country
-            .and_then(|country| country.iso_code)
-            .map(str::to_owned)
+        self.reader
+            .lookup(ip)
+            .ok()?
+            .decode_path(&path!["country", "iso_code"])
+            .ok()?
     }
 
     /// The loaded database size in bytes (the database file size at
@@ -93,35 +90,27 @@ impl GeoIp {
         if is_local(ip) {
             return None;
         }
-        let record: Option<maxminddb::geoip2::City> = self.reader.lookup(ip).ok()?;
-        let record = record?;
+        let record = self.reader.lookup(ip).ok()?;
+        if !record.has_data() {
+            return None;
+        }
+        // Decode the name maps directly to support arbitrary DB-IP locale keys.
         Some(LookupRecord {
-            country: record
-                .country
-                .as_ref()
-                .and_then(|country| country.iso_code.map(str::to_owned)),
-            country_name: pick_name(
+            country: record.decode_path(&path!["country", "iso_code"]).ok()?,
+            country_name: pick_name(record.decode_path(&path!["country", "names"]).ok()?, lang),
+            province: pick_name(
                 record
-                    .country
-                    .as_ref()
-                    .and_then(|country| country.names.as_ref()),
+                    .decode_path(&path!["subdivisions", 0, "names"])
+                    .ok()?,
                 lang,
             ),
-            province: record
-                .subdivisions
-                .as_ref()
-                .and_then(|list| list.first())
-                .and_then(|first| pick_name(first.names.as_ref(), lang)),
-            city: record
-                .city
-                .as_ref()
-                .and_then(|city| pick_name(city.names.as_ref(), lang)),
+            city: pick_name(record.decode_path(&path!["city", "names"]).ok()?, lang),
         })
     }
 }
 
 /// Picks a display name in the wanted language with English fallback.
-fn pick_name(names: Option<&std::collections::BTreeMap<&str, &str>>, lang: &str) -> Option<String> {
+fn pick_name(names: Option<std::collections::BTreeMap<&str, &str>>, lang: &str) -> Option<String> {
     let names = names?;
     names
         .get(lang)
@@ -203,17 +192,41 @@ mod tests {
     fn holder_swaps_clears_and_keeps_the_last_good_database() {
         let holder = GeoIpHolder::new();
         assert!(holder.get().is_none());
-        // A failed load (garbage) changes nothing.
-        let dir = std::env::temp_dir().join(format!("fgnet-geoip-holder-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let garbage = dir.join("garbage.mmdb");
-        std::fs::write(&garbage, b"not a database").expect("write");
-        assert!(holder.load(&garbage).is_err());
-        assert!(holder.get().is_none());
-        // clear() on an empty holder is fine.
+        // One IPv4 node: the left child points past the 16-byte separator
+        // to a synthetic City record. The right child has no data.
+        let mut db = vec![0, 0, 17, 0, 0, 1];
+        db.extend_from_slice(&[0; 16]);
+        db.extend_from_slice(
+            b"\xe3\x47country\xe2\x48iso_code\x42SE\x45names\xe2\x42en\x46Sweden\x42sv\x47Sverige\
+              \x4csubdivisions\x01\x04\xe1\x45names\xe1\x42en\x45Skane\
+              \x44city\xe1\x45names\xe1\x42en\x44Lund\
+              \xab\xcd\xefMaxMind.com\xe8\
+              \x5bbinary_format_major_version\xa1\x02\x5bbinary_format_minor_version\xa0\
+              \x4bbuild_epoch\x01\x02\x01\x4ddatabase_type\x44Test\x4bdescription\xe0\
+              \x4aip_version\xa1\x04\x4anode_count\xc1\x01\x4brecord_size\xa1\x18",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("geoip.mmdb");
+        std::fs::write(&path, db).unwrap();
+        holder.load(&path).unwrap();
+        std::fs::write(&path, b"not a database").unwrap();
+        assert!(holder.load(&path).is_err());
+
+        let loaded = holder.get().unwrap();
+        let ip = "8.8.8.8".parse().unwrap();
+        assert_eq!(loaded.country(ip).as_deref(), Some("SE"));
+        let record = loaded.lookup(ip, "sv").unwrap();
+        assert_eq!(record.country, loaded.country(ip));
+        assert_eq!(record.country_name.as_deref(), Some("Sverige"));
+        assert_eq!(record.province.as_deref(), Some("Skane"));
+        assert_eq!(record.city.as_deref(), Some("Lund"));
+        for ip in ["10.0.0.1", "203.0.113.1"] {
+            let addr = ip.parse().unwrap();
+            assert_eq!(loaded.country(addr), None);
+            assert_eq!(loaded.lookup(addr, "en"), None);
+        }
         holder.clear();
         assert!(holder.get().is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

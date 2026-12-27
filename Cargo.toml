@@ -129,11 +129,12 @@ instant-acme = { version = "0.8", default-features = false, features = ["hyper-r
 ipnet = "2"
 jiff-tzdb = "1"
 libc = "0.2"
-maxminddb = "0.26"
+maxminddb = "0.34"
 md-5 = "0.11"
 mime = "0.3"
 mime_guess = "2"
-openidconnect = { version = "4.1", default-features = false }
+# The published 4.1.0 still requires rsa 0.9. Pin upstream PR #259 until the next release.
+openidconnect = { git = "https://github.com/ramosbugs/openidconnect-rs", rev = "b2ed575efc89cce89a7e6dfc8a51362d9fa98fd4", default-features = false }
 pem = "4"
 percent-encoding = "2"
 pkcs8 = "0.11"
@@ -144,7 +145,7 @@ rsa = "0.10"
 scrypt = "0.12"
 # WP-61 web terminal: async SSH client/server (keys module merged since 0.50).
 # russh 0.66 gates the previous negotiation defaults and encrypted keys separately.
-russh = { version = "0.66", default-features = false, features = [
+russh = { version = "0.67", default-features = false, features = [
     "aws-lc-rs", "flate2",
     "cipher-aes-ctr", "cipher-aes-gcm",
     "kex-dh", "kex-mlkem",
@@ -152,7 +153,7 @@ russh = { version = "0.66", default-features = false, features = [
 ] }
 # WP-61 web terminal: SFTP client for ssh_push and remote file management.
 russh-sftp = "4"
-rpassword = "7"
+rpassword = "8"
 rustix = { version = "1", features = ["fs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 schemars = "1"

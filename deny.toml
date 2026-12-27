@@ -4,7 +4,7 @@
 # in the dependency tree; extend it only with a new dependency's license and
 # a comment naming it. Duplicate crates are informational (`cargo tree
 # --duplicates`, bans.multiple-versions = warn); security advisories come
-# from the RustSec database; sources are restricted to crates.io.
+# from the RustSec database. The only Git source is pinned by revision.
 
 [graph]
 # Every target is checked (targets unset = all), so platform-specific
@@ -49,6 +49,8 @@ allow = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/ramosbugs/openidconnect-rs"]
+required-git-spec = "rev"
 
 [bans]
 # Duplicates stay informational here; the job additionally runs
@@ -57,9 +59,4 @@ multiple-versions = "warn"
 
 [advisories]
 version = 2
-# Vulnerabilities and unmaintained warnings fail via `cargo deny check`'s
-# default severity handling except for the recorded advisory exception.
 yanked = "deny"
-ignore = [
-    { id = "RUSTSEC-2023-0071", reason = "Accepted for the rsa 0.9 dependency of openidconnect 4.1.0. FerrumGate uses this client path for public-key ID token verification. Revisit when the upstream client can use rsa 0.10 or newer." },
-]
