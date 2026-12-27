@@ -1882,7 +1882,7 @@ pub(crate) async fn read_saved(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 /// WP-32 签发网络: the CA outbound client pinned to one address family
-/// — binding the local socket (0.0.0.0 / [::]) forces every connect
+/// — binding the local socket (`0.0.0.0` / `[::]`) forces every connect
 /// attempt onto that family, IPv6 or IPv4.
 struct FamilyClient {
     client: hyper_util::client::legacy::Client<

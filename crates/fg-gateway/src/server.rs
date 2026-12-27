@@ -271,13 +271,11 @@ pub struct GuardOptions {
     pub web_caches: Option<Arc<CacheAdmin>>,
     /// WP-29 STUN 联动: resolves `{STUN_规则名_PORT}` variables in
     /// panel links against the live STUN runtime.
-    pub panel_stun_lookup:
-        Option<Arc<crate::web::panel::routes::StunLookupFn>>,
+    pub panel_stun_lookup: Option<Arc<crate::web::panel::routes::StunLookupFn>>,
     pub observe_web_auth_failures: bool,
     #[cfg(feature = "waf")]
     pub waf: Option<Arc<crate::WafRuntime>>,
 }
-
 
 pub struct ManagementReady {
     pub registry: Registry,
@@ -307,13 +305,20 @@ pub struct ManagementReady {
 /// stats/purge endpoints reach (keyed by listener and site key).
 #[derive(Default)]
 pub struct CacheAdmin(
-    std::sync::Mutex<std::collections::HashMap<(String, String), Arc<crate::web::cache::store::ResponseCache>>>,
+    std::sync::Mutex<
+        std::collections::HashMap<(String, String), Arc<crate::web::cache::store::ResponseCache>>,
+    >,
 );
 
 impl CacheAdmin {
     /// 已注册的活体缓存（由代际切换维护；测试直呼验证作用域）。
     #[allow(dead_code)] // registration rides the generation swap
-    fn register(&self, listener: &str, site: &str, cache: Arc<crate::web::cache::store::ResponseCache>) {
+    fn register(
+        &self,
+        listener: &str,
+        site: &str,
+        cache: Arc<crate::web::cache::store::ResponseCache>,
+    ) {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -345,12 +350,7 @@ impl CacheAdmin {
 
     /// Purges the whole site or one path; `None` when the site has no
     /// live cache, otherwise the removed-entry count.
-    pub fn purge(
-        &self,
-        listener: &str,
-        site: &str,
-        path: Option<&str>,
-    ) -> Option<usize> {
+    pub fn purge(&self, listener: &str, site: &str, path: Option<&str>) -> Option<usize> {
         let cache = self
             .0
             .lock()

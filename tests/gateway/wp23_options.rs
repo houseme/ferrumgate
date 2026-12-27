@@ -254,7 +254,9 @@ async fn send_proxy_protocol_writes_the_v2_preamble() -> Result<()> {
     let preamble = timeout(DEADLINE, reader).await???;
     assert_eq!(
         &preamble[..12],
-        &[0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A]
+        &[
+            0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A
+        ]
     );
     assert_eq!(&preamble[12..14], &[0x21, 0x11], "v2 PROXY over TCP/IPv4");
     assert_eq!(&preamble[16..20], &[127, 0, 0, 1], "the visitor address");
@@ -310,7 +312,11 @@ async fn response_cache_hit_and_miss() -> Result<()> {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(header(&fields, "x-cache"), Some("HIT"));
     assert!(header(&fields, "age").is_some(), "the HIT carries an Age");
-    assert_eq!(hits.load(Ordering::SeqCst), 1, "the backend was not hit again");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "the backend was not hit again"
+    );
     assert_eq!(body["cached"], true, "{body}");
 
     backend.abort();

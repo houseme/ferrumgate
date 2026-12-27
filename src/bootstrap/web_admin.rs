@@ -50,7 +50,10 @@ fn cache_query(request: &axum::extract::Request) -> Option<(String, String)> {
     let mut listener = None;
     let mut site = None;
     for pair in query.split('&') {
-        match pair.split_once('=').map(|(key, value)| (key, value.to_owned())) {
+        match pair
+            .split_once('=')
+            .map(|(key, value)| (key, value.to_owned()))
+        {
             Some(("listener", value)) if !value.is_empty() => listener = Some(value),
             Some(("site", value)) if !value.is_empty() => site = Some(value),
             _ => {}
@@ -759,7 +762,10 @@ fn update_sites(
             let references = resolve_batch_references(file, sites)?;
             apply_proxy_options(file, references, options)
         }
-        SiteBatch::Move { sites, target_listener } => {
+        SiteBatch::Move {
+            sites,
+            target_listener,
+        } => {
             let references = resolve_batch_references(file, sites)?;
             apply_move(file, references, &target_listener)
         }
@@ -845,7 +851,9 @@ fn apply_domains(
             || trimmed.contains('#')
         {
             let _ = domain;
-            return Err(invalid("domains must be non-empty and contain no spaces, ? or #"));
+            return Err(invalid(
+                "domains must be non-empty and contain no spaces, ? or #",
+            ));
         }
     }
     let mut changed = 0;
@@ -913,7 +921,10 @@ fn apply_proxy_options(
         let site = &mut file.listeners[l].sites[s];
         let mut touched = false;
         if let Some(enable) = update.compression_enabled {
-            let current = site.compression.as_ref().is_some_and(|config| config.enabled);
+            let current = site
+                .compression
+                .as_ref()
+                .is_some_and(|config| config.enabled);
             if enable != current {
                 match site.compression.as_mut() {
                     Some(config) => config.enabled = enable,
@@ -977,9 +988,7 @@ fn apply_move(
         .listeners
         .iter()
         .position(|listener| listener.key == target_listener)
-        .ok_or({
-            routes::Failure::Api(StatusCode::NOT_FOUND, "target listener does not exist")
-        })?;
+        .ok_or({ routes::Failure::Api(StatusCode::NOT_FOUND, "target listener does not exist") })?;
     // 目标监听器不得已有同名站点。
     let moved_keys: Vec<String> = indices
         .iter()

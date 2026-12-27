@@ -6484,5 +6484,21 @@ RUST_TEST_THREADS=2 cargo test --workspace --locked --offline --no-fail-fast --j
 - Lucky 导入落地（b4550d0，Web 服务部分）：`POST /api/import/lucky`（import:write）——JSON 请求体，文件内容为 base64 或内联 JSON；lkcf v1（AES-256-CBC，明文可 gzip）/ v2（`LKCF` 头部 CRC16 + 载荷 CRC32 + AES-256-GCM，尾部签名忽略）/ 明文 JSON / 整站 zip（只读 `.lkcf`/`.json`，限 256 条目、32 MiB 单条、128 MiB 合计）。映射与上游 lucky.go 逐字段对齐（含 `TLSMinVersion`/`ListenIP`/`EnableTLS`/`CorazaWAFInstance`/`AddRemoteIPToHeader`/`SafeIPMode` 六个缩写键的显式 rename——serde 的 PascalCase 生成不了这种拼写，测试逐键核对 33 个上游字段）：ProxyList 的反向代理/重定向/固定文本子规则 + DefaultProxy 作兜底站点（`*`，排最后）；经共用规划器 `plan_candidate` 落盘（同套接字合并、域名冲突跳过、校验失败按条报告、HTTP/3 监听标人工迁移）。默认预览、`apply` 停用保存、`enable` 保留启用状态（API 令牌强制停用；端口被占的规则保持停用）、Web 服务关闭时只报告「该功能模块已关闭，未导入」不写入；站点用户保存前 bcrypt 散列，认证无法迁移的站点停用。v2 解码以 Lucky 3.0.0 真实导出样本（tests/fixtures/lucky）核对。539 lib + 127 e2e（+2：lucky_import_web_parts / lucky_import_disabled_module_reported）全绿，工作区 261 个测试二进制 3566 通过、0 失败，Clippy 零警告，API 目录快照已刷新。
 - 尚余：面板丰富配置与外部图标（WP-86）、生产 CA 签发演练（需用户域名与 DNS 凭据，账号资产）。WP-17/23/24/25/26/27/28/29/30/31/32/39 计划内部项（数据面、管理面、管理台界面与 Lucky 导入）全部完成；各模块自身的 Lucky 导入（端口转发、STUN、DDNS、证书、WAF、第三方身份表等）归各模块工作包，`/api/import/lucky` 已按文件返回各模块报告位，接入时在 `plan_files` 旁分发即可。
 
+### 2026-12-28 依赖更新与 CI 复验
 
+根工作区和独立的 `ui/` 工作区分别执行 `cargo update --verbose && cargo upgrade --verbose && cargo upgrade --verbose --incompatible`。管理台固定的 `wasm-bindgen` 与 CLI 同步至 0.2.131，配套 Trunk 0.22.3。上传校验仍使用小写十六进制 SHA-256。CI 与发布流程共用同一组 UI 工具版本和归档校验值。
 
+- `maxminddb 0.34.1` 继续使用只读入内存的数据库。回归测试用最小 MMDB 验证国家代码、本地化、英文回退、未命中和重载失败后保留可用数据。
+- crates.io 发布的 `openidconnect 4.1.0` 依赖 `rsa 0.9`。暂时固定到[上游合入 RSA 升级的提交](https://github.com/ramosbugs/openidconnect-rs/commit/b2ed575efc89cce89a7e6dfc8a51362d9fa98fd4)，根锁文件仅包含 `rsa 0.10.0`。已移除两份审计配置中的 `RUSTSEC-2023-0071` 豁免。待正式版包含该修复后，切回注册表依赖并删除相应 Git 来源许可。
+- STUN 回调在构建网关选项时按特性启用。无默认特性和 minimal 构建无需链接 STUN 模块。运行时未配置 STUN 时仍使用空回调。
+
+首次构建需能从 GitHub 获取上述固定提交。离线验证前，在仓库根目录运行以下命令准备两份锁文件的依赖。
+
+```bash
+cargo fetch --locked
+cargo fetch --locked --manifest-path ui/Cargo.toml
+```
+
+`cargo test --workspace --locked`、`cargo run --locked -p xtask -- ci matrix --variant minimal` 和 `cargo run --locked -p xtask -- ci ui --browser` 会使用不同特性集构建同一路径的 `fgate`。本地共用目标目录时应串行执行，避免集成测试误用另一种构建。
+
+本地在 macOS arm64、Rust stable 1.101.0 上串行复跑，工作区 3,566 项通过、40 项忽略，另跑 22 项 Pebble 测试全部通过。minimal 变体 298 项通过，24 个模块分别单独启用和叠加默认特性均通过。管理台 491 项单元测试、Wasm 严格 Clippy、Trunk 构建和 Chrome 回环测试通过。格式、严格 Clippy、文档、API 目录、Actionlint 及供应链检查通过。审计仍提示间接依赖 `chrono 0.4.46` 已停止维护。

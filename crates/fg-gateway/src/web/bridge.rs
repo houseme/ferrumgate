@@ -158,11 +158,9 @@ const MAX_CA_CERTIFICATES: usize = 16;
 /// server-certificate check accepts everything — the backend identity
 /// is the site operator's responsibility.
 fn skip_verify_tls() -> ClientConfig {
-    use rustls::client::danger::{
-        HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-    };
-    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
     use rustls::SignatureScheme;
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 
     #[derive(Debug)]
     struct AcceptAnyServerCert;
@@ -588,9 +586,7 @@ pub(crate) async fn compile_routes_with_state(
         // WP-23 站点独立 TLS: insecureSkipVerify accepts any backend
         // certificate (the plan's dangerous switch).
         let upstream_tls = match upstream_tls {
-            None if site.insecure_skip_verify => {
-                Some(Arc::new(skip_verify_tls()))
-            }
+            None if site.insecure_skip_verify => Some(Arc::new(skip_verify_tls())),
             other => other,
         };
         let access_log = if site.access_log {
@@ -846,9 +842,10 @@ fn compile_proxy_site(
             .is_some_and(|compression| compression.enabled),
         health,
         options: Box::new(options),
-        cache_store: site.cache.enabled.then(|| {
-            Arc::new(crate::web::cache::store::ResponseCache::new(&site.cache))
-        }),
+        cache_store: site
+            .cache
+            .enabled
+            .then(|| Arc::new(crate::web::cache::store::ResponseCache::new(&site.cache))),
         site_key: site.key.clone(),
     }))
 }

@@ -310,8 +310,11 @@ fn linux_reader(parent: Option<u32>, baselines: LinuxBaselines) -> RawReader {
                     }
                     let elapsed = now.duration_since(at).as_secs_f64();
                     let ticks = stat.cpu_delta(previous)?;
-                    (elapsed > 0.0 && clock_ticks_per_second > 0.0)
-                        .then(|| ticks as f64 / clock_ticks_per_second / elapsed * 100.0)
+                    if elapsed > 0.0 && clock_ticks_per_second > 0.0 {
+                        Some(ticks as f64 / clock_ticks_per_second / elapsed * 100.0)
+                    } else {
+                        None
+                    }
                 });
         RawProc {
             cpu_percent,

@@ -35,7 +35,7 @@ use tokio::{
 };
 
 use crate::{
-    backend::{proxy_v2_header, BackendAttempt},
+    backend::{BackendAttempt, proxy_v2_header},
     config::{self, RouteAction, Routes, Settings, milliseconds},
     static_files::LocalBody,
     tls::ConnectionIdentity,
@@ -555,8 +555,7 @@ impl Proxy {
                 let active = active?;
                 // WP-28: 五步收尾流水线运行时由它负责分钟环与拓扑
                 // （passive 不再重复计数）；无 hub 时退回 passive。
-                let finish = self.routes.observations.is_some()
-                    && route.observation.is_some();
+                let finish = self.routes.observations.is_some() && route.observation.is_some();
                 let minute = if finish {
                     crate::web::obs::unix_minute(SystemTime::now())
                 } else {
@@ -567,22 +566,15 @@ impl Proxy {
                     && let Some(observation) = route.observation.as_ref()
                 {
                     recorder.write_header(status);
-                    let access_log_sink = hub
-                        .access_log_sink
-                        .read()
-                        .expect("access log lock")
-                        .clone();
-                    let path_probe_hook = hub
-                        .path_probe_hook
-                        .read()
-                        .expect("probe hook lock")
-                        .clone();
+                    let access_log_sink =
+                        hub.access_log_sink.read().expect("access log lock").clone();
+                    let path_probe_hook =
+                        hub.path_probe_hook.read().expect("probe hook lock").clone();
                     let geoip_holder = self.geoip.as_ref().map(Arc::clone);
                     let geoip_lookup: Option<crate::web::obs::GeoIpLookup> =
                         geoip_holder.map(|holder| {
-                            Arc::new(move |ip: IpAddr| {
-                                holder.get().and_then(|geo| geo.country(ip))
-                            }) as crate::web::obs::GeoIpLookup
+                            Arc::new(move |ip: IpAddr| holder.get().and_then(|geo| geo.country(ip)))
+                                as crate::web::obs::GeoIpLookup
                         });
                     let addr = crate::web::obs::connections::ResolvedAddr::direct(peer);
                     let cx = crate::web::obs::FinishCtx {
@@ -871,8 +863,7 @@ impl Proxy {
             };
             // WP-27: compression acts on the final content (after
             // authentication), so authenticated proxy sites gzip too.
-            let gzip_enabled =
-                matches!(&route.action, RouteAction::Proxy(proxy) if proxy.gzip);
+            let gzip_enabled = matches!(&route.action, RouteAction::Proxy(proxy) if proxy.gzip);
             let gzip_request = gzip_enabled
                 && request.method() == Method::GET
                 && compress::accepts_gzip(request.method(), request.headers())
@@ -920,11 +911,19 @@ impl Proxy {
                     tracing::debug!(?reason, %host, "access decision denied");
                     recorder.set_deny_with_detail(
                         match reason {
-                            crate::web::access::DenyReason::Ban => crate::web::obs::recorder::DenyKind::Ban,
+                            crate::web::access::DenyReason::Ban => {
+                                crate::web::obs::recorder::DenyKind::Ban
+                            }
                             crate::web::access::DenyReason::IpList
-                            | crate::web::access::DenyReason::DenyList => crate::web::obs::recorder::DenyKind::IpList,
-                            crate::web::access::DenyReason::Knock => crate::web::obs::recorder::DenyKind::None,
-                            crate::web::access::DenyReason::Country => crate::web::obs::recorder::DenyKind::Country,
+                            | crate::web::access::DenyReason::DenyList => {
+                                crate::web::obs::recorder::DenyKind::IpList
+                            }
+                            crate::web::access::DenyReason::Knock => {
+                                crate::web::obs::recorder::DenyKind::None
+                            }
+                            crate::web::access::DenyReason::Country => {
+                                crate::web::obs::recorder::DenyKind::Country
+                            }
                         },
                         match reason {
                             crate::web::access::DenyReason::Knock => "knock",
@@ -1370,8 +1369,7 @@ impl Proxy {
                 if visitor.user.starts_with("gately:") {
                     recorder.set_admin(visitor.user.clone());
                 } else {
-                    recorder
-                        .set_identity(visitor.user.clone(), trusted_request || backend_trusted);
+                    recorder.set_identity(visitor.user.clone(), trusted_request || backend_trusted);
                 }
             }
             (
@@ -1390,7 +1388,7 @@ impl Proxy {
                 options.send_proxy_protocol,
                 options.connect_timeout,
                 options.upstream_tls.clone(),
-                )
+            )
         };
 
         // WAF-only decisions stay unconsumed without the feature.
@@ -1569,8 +1567,7 @@ impl Proxy {
                 &template.uri,
                 &template.headers,
                 &crate::web::cache::key::OwnCookiePolicy::default(),
-            )
-        {
+            ) {
             let accept_encoding = template
                 .headers
                 .get(hyper::header::ACCEPT_ENCODING)
@@ -1688,10 +1685,7 @@ impl Proxy {
             // non-pooled one-shot path — the preamble binds one
             // connection to one request, so pooling is bypassed and
             // dial/preamble failures retry like plain connect errors.
-            if send_proxy_protocol
-                && handshake.is_none()
-                && !route.upstream_h2c
-            {
+            if send_proxy_protocol && handshake.is_none() && !route.upstream_h2c {
                 let pending = send_proxy_protocol_request(
                     &backend.authority,
                     peer.ip(),
@@ -1871,7 +1865,9 @@ impl Proxy {
                 // LRU; the reply serves the buffered bytes with
                 // `X-Cache: MISS`. Cached responses skip the site
                 // compression (they replay as stored).
-                if let Some(cache) = route.cache_store.as_ref()
+                if let Some(cache) = route
+                    .cache_store
+                    .as_ref()
                     .filter(|_| template.method == Method::GET)
                     && response.status() == StatusCode::OK
                     && let Some(key) = &cache_key
@@ -1893,9 +1889,7 @@ impl Proxy {
                         Ok(bytes) => bytes.to_bytes(),
                         Err(_) => return gateway_error(StatusCode::BAD_GATEWAY),
                     };
-                    let normalized = crate::web::cache::rule::normalize_path(
-                        template.uri.path(),
-                    );
+                    let normalized = crate::web::cache::rule::normalize_path(template.uri.path());
                     let rule = crate::web::cache::rule::select_rule(
                         &route.options.cache.rules,
                         &normalized,
@@ -3027,13 +3021,10 @@ async fn send_proxy_protocol_request(
         let connector = tokio_rustls::TlsConnector::from(Arc::clone(config));
         let name = rustls::pki_types::ServerName::try_from(host.clone())
             .map_err(|error| format!("后端 SNI 无效：{error}"))?;
-        let tls = tokio::time::timeout(
-            Duration::from_secs(10),
-            connector.connect(name, stream),
-        )
-        .await
-        .map_err(|_| "TLS 握手超时".to_owned())?
-        .map_err(|error| format!("TLS 握手失败：{error}"))?;
+        let tls = tokio::time::timeout(Duration::from_secs(10), connector.connect(name, stream))
+            .await
+            .map_err(|_| "TLS 握手超时".to_owned())?
+            .map_err(|error| format!("TLS 握手失败：{error}"))?;
         Stream::Tls(tls)
     } else {
         Stream::Plain(stream)

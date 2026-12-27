@@ -1048,40 +1048,6 @@ fn webdav_stream_range(
     Ok(Some(start..end + 1))
 }
 
-#[cfg(test)]
-mod webdav_stream_range_tests {
-    use super::*;
-
-    const REVISION: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-    #[test]
-    fn stream_resolves_one_suffix_and_checks_all_validator_headers() {
-        let mut headers = HeaderMap::new();
-        headers.insert(RANGE, HeaderValue::from_static("bytes=-4"));
-        headers.insert(IF_RANGE, webdav_stream_etag(REVISION));
-        assert_eq!(
-            webdav_stream_range(&headers, 20, REVISION).expect("valid suffix request"),
-            Some(16..20),
-        );
-
-        headers.append(IF_RANGE, webdav_stream_etag(REVISION));
-        assert_eq!(
-            webdav_stream_range(&headers, 20, REVISION)
-                .expect_err("repeated validators must be rejected")
-                .status(),
-            StatusCode::PRECONDITION_FAILED,
-        );
-        headers.remove(IF_RANGE);
-        headers.append(RANGE, HeaderValue::from_static("bytes=2-3"));
-        assert_eq!(
-            webdav_stream_range(&headers, 20, REVISION)
-                .expect_err("repeated ranges must be rejected")
-                .status(),
-            StatusCode::RANGE_NOT_SATISFIABLE,
-        );
-    }
-}
-
 #[derive(serde::Serialize, schemars::JsonSchema)]
 struct WebDavFileDigest {
     name: String,
@@ -3066,5 +3032,39 @@ fn fs_error_response(err: FsError) -> Response {
         FsError::Backend(msg) => {
             (StatusCode::BAD_GATEWAY, Json(json!({ "error": msg }))).into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod webdav_stream_range_tests {
+    use super::*;
+
+    const REVISION: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn stream_resolves_one_suffix_and_checks_all_validator_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RANGE, HeaderValue::from_static("bytes=-4"));
+        headers.insert(IF_RANGE, webdav_stream_etag(REVISION));
+        assert_eq!(
+            webdav_stream_range(&headers, 20, REVISION).expect("valid suffix request"),
+            Some(16..20),
+        );
+
+        headers.append(IF_RANGE, webdav_stream_etag(REVISION));
+        assert_eq!(
+            webdav_stream_range(&headers, 20, REVISION)
+                .expect_err("repeated validators must be rejected")
+                .status(),
+            StatusCode::PRECONDITION_FAILED,
+        );
+        headers.remove(IF_RANGE);
+        headers.append(RANGE, HeaderValue::from_static("bytes=2-3"));
+        assert_eq!(
+            webdav_stream_range(&headers, 20, REVISION)
+                .expect_err("repeated ranges must be rejected")
+                .status(),
+            StatusCode::RANGE_NOT_SATISFIABLE,
+        );
     }
 }

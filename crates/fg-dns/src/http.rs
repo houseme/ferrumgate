@@ -71,7 +71,7 @@ impl OutboundHttp {
     }
 
     /// 地址族受限的出站客户端（WP-32 签发网络）：`ipv6_only` 把本机绑定到
-    /// [::]（否则 0.0.0.0），对 IPv6/IPv4 目标的连接随之只能走对应地址族。
+    /// `[::]`（否则 `0.0.0.0`），对 IPv6/IPv4 目标的连接随之只能走对应地址族。
     pub fn with_family(timeout: Duration, ipv6_only: bool) -> anyhow::Result<Self> {
         use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
         let mut connector = hyper_util::client::legacy::connect::HttpConnector::new();

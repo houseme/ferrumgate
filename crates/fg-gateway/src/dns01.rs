@@ -202,7 +202,7 @@ pub(crate) enum OutboundFamily {
 
 impl OutboundFamily {
     /// The local bind address that pins outbound connections to the
-    /// family (0.0.0.0 / [::]).
+    /// family (`0.0.0.0` / `[::]`).
     pub fn local_address(self) -> std::net::IpAddr {
         match self {
             Self::V4 => std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),

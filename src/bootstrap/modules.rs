@@ -171,19 +171,17 @@ impl ManagementModules {
     /// panel links against the live STUN runtime (the mapped endpoint's
     /// port). None when the module is off.
     #[cfg(feature = "mod-stun")]
-    pub(super) fn panel_stun_lookup(
+    fn panel_stun_lookup(
         &self,
     ) -> Option<std::sync::Arc<fg_gateway::web::panel::routes::StunLookupFn>> {
         use fg_gateway::web::site::redirect::StunPart;
         let runtime = self.stun.as_ref()?.runtime();
         Some(Arc::new(move |rule: &str, part: StunPart| {
-            runtime
-                .mapped_endpoint(rule)
-                .map(|endpoint| match part {
-                    StunPart::Port => endpoint.port().to_string(),
-                    StunPart::Ip => endpoint.ip().to_string(),
-                    StunPart::Addr => endpoint.to_string(),
-                })
+            runtime.mapped_endpoint(rule).map(|endpoint| match part {
+                StunPart::Port => endpoint.port().to_string(),
+                StunPart::Ip => endpoint.ip().to_string(),
+                StunPart::Addr => endpoint.to_string(),
+            })
         }))
     }
 
@@ -371,6 +369,8 @@ impl ManagementModules {
 
     pub(super) fn gateway_guard_options(&self) -> fg_gateway::GuardOptions {
         let options = fg_gateway::GuardOptions {
+            #[cfg(feature = "mod-stun")]
+            panel_stun_lookup: self.panel_stun_lookup(),
             #[cfg(feature = "mod-waf")]
             waf: self.waf.as_ref().and_then(|waf| waf.runtime.clone()),
             ..Default::default()

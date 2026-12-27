@@ -548,7 +548,7 @@ impl Default for Site {
             upstream_tls_server_name: String::new(),
             upstream_ca_file: String::new(),
             pass_auth_cookies: false,
-        cache: crate::web::cache::CacheConfig::default(),
+            cache: crate::web::cache::CacheConfig::default(),
             auth_optional: false,
             trust_backend_auth: false,
             admin_pass: false,
