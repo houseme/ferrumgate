@@ -180,7 +180,7 @@ fn lists_section(reload: RwSignal<u32>, feedback: Feedback) -> impl IntoView + u
                 return;
             }
             let result = api::post::<serde_json::Value>(
-                &format!("{LISTS_PATH}"), &payload,
+                LISTS_PATH, &payload,
             ).await;
             match result {
                 Ok(_) => {
@@ -272,9 +272,9 @@ fn list_row(
     name: String,
     url: String,
 ) -> impl IntoView + use<> {
-    let feedback_toggle = feedback.clone();
-    let feedback_refresh = feedback.clone();
-    let feedback_remove = feedback.clone();
+    let feedback_toggle = feedback;
+    let feedback_refresh = feedback;
+    let feedback_remove = feedback;
     let reload_toggle = reload;
     let reload_refresh = reload;
     let reload_remove = reload;
@@ -292,7 +292,7 @@ fn list_row(
                     on:click=move |_| {
                         let Some(path) = list_enable_path(&key_toggle) else { return };
                         let reload = reload_toggle;
-                        let feedback = feedback_toggle.clone();
+                        let feedback = feedback_toggle;
                         spawn_local(async move {
                             let payload = serde_json::json!({ "enable": true });
                             match api::put::<serde_json::Value>(&path, &payload).await {
@@ -311,7 +311,7 @@ fn list_row(
                     on:click=move |_| {
                         let Some(path) = list_refresh_path(&key_refresh) else { return };
                         let reload = reload_refresh;
-                        let feedback = feedback_refresh.clone();
+                        let feedback = feedback_refresh;
                         spawn_local(async move {
                             match api::post::<serde_json::Value>(
                                 &path,
@@ -331,7 +331,7 @@ fn list_row(
                     on:click=move |_| {
                         let Some(path) = list_path(&key_remove) else { return };
                         let reload = reload_remove;
-                        let feedback = feedback_remove.clone();
+                        let feedback = feedback_remove;
                         spawn_local(async move {
                             match api::delete::<serde_json::Value>(&path).await {
                                 Ok(_) => {
@@ -380,7 +380,7 @@ fn geoip_section(reload: RwSignal<u32>, feedback: Feedback) -> impl IntoView + u
             }
         }
     });
-    let feedback_remove = feedback.clone();
+    let feedback_remove = feedback;
     let reload_remove = reload;
     view! {
         <section class="module-panel configuration-panel">
@@ -414,7 +414,7 @@ fn geoip_section(reload: RwSignal<u32>, feedback: Feedback) -> impl IntoView + u
             <button type="button" class="quiet"
                 on:click=move |_| {
                     let reload = reload_remove;
-                    let feedback = feedback_remove.clone();
+                    let feedback = feedback_remove;
                     spawn_local(async move {
                         match api::delete::<serde_json::Value>(GEOIP_PATH).await {
                             Ok(_) => {
@@ -536,7 +536,7 @@ fn share_row(
     prefix: String,
     token: String,
 ) -> impl IntoView + use<> {
-    let feedback_remove = feedback.clone();
+    let feedback_remove = feedback;
     let reload_remove = reload;
     let key_remove = key.to_owned();
     let share_url = (!token.is_empty())
@@ -555,7 +555,7 @@ fn share_row(
                     on:click=move |_| {
                         let Some(path) = share_path(&key_remove) else { return };
                         let reload = reload_remove;
-                        let feedback = feedback_remove.clone();
+                        let feedback = feedback_remove;
                         spawn_local(async move {
                             match api::delete::<serde_json::Value>(&path).await {
                                 Ok(_) => {

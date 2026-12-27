@@ -58,7 +58,21 @@ struct Site {
     enable: bool,
     domains: Vec<String>,
     site_type: String,
+    /// WP-25 认证范围与信任开关（旧配置文件缺省为 false）。
+    #[serde(default)]
+    web_auth: bool,
+    #[serde(default)]
+    auth_optional: bool,
+    #[serde(default)]
+    trust_auth_users: bool,
+    #[serde(default)]
+    trust_backend_auth: bool,
+    #[serde(default)]
+    pass_auth_cookies: bool,
+    #[serde(default)]
+    admin_pass: bool,
 }
+
 
 #[derive(Deserialize)]
 struct PanelSummary {
@@ -294,6 +308,17 @@ pub fn WebView(administrator: bool) -> impl IntoView {
     let site_query = RwSignal::new(String::new());
     let listener_page = RwSignal::new(1_usize);
     let site_page = RwSignal::new(1_usize);
+    // WP-25 认证选项：toggle 动作存下该监听器的站点路径，由顶层效果
+    // 触发一次重读。
+    let auth_reload = RwSignal::new(None::<String>);
+    let auth_feedback = RwSignal::new(None::<String>);
+    Effect::new(move |_| {
+        if let Some(path) = auth_reload.get()
+            && !busy.get_untracked()
+        {
+            load(sites, busy, path);
+        }
+    });
 
     Effect::new(move |_| {
         let previous = selected.get_untracked();
@@ -482,6 +507,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                     let name = name.clone();
                     let listener = key.clone();
                     let ca_listener = listener.clone();
+                    let sites_listener = listener.clone();
                     let timeout_listener = listener.clone();
                     let balancing_listener = listener.clone();
                     let enabled = *enabled;
@@ -511,7 +537,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                         {move || sites.with(|result| {
                             sites_table(result, &site_query.get(), site_page, enabled, SitePanels {
                                 statistics_site, ca_site, timeout_site, balancing_site,
-                            })
+                            }, sites_listener.clone(), administrator, auth_reload, auth_feedback)
                         })}
                         {move || statistics_site.get().map(|(site, name)| {
                             view! { <site_stats::SiteStats listener=listener.clone() site name/> }
@@ -1698,6 +1724,7 @@ struct SitePanels {
     balancing_site: RwSignal<Option<(String, String)>>,
 }
 
+#[allow(clippy::too_many_arguments)] // the site table carries its toggles and panels
 fn sites_table(
     result: &Load<Vec<Site>>,
     query: &str,
@@ -1709,6 +1736,10 @@ fn sites_table(
         timeout_site,
         balancing_site,
     }: SitePanels,
+    listener: String,
+    administrator: bool,
+    auth_reload: RwSignal<Option<String>>,
+    auth_feedback: RwSignal<Option<String>>,
 ) -> AnyView {
     let rows = match result {
         Load::Pending => return status("正在读取站点…").into_any(),
@@ -1721,6 +1752,7 @@ fn sites_table(
     if page.rows.is_empty() {
         return status("没有匹配的站点。").into_any();
     }
+    let listener_key = listener.clone();
     let rendered = page
         .rows
         .iter()
@@ -1809,6 +1841,60 @@ fn sites_table(
                     <td>{kind}</td>
                     <td>{enabled_badge(site.enable)}</td>
                     <td>{statistics}{trust}{timeout_actions}{balancing}</td>
+                    {administrator.then(|| {
+                        let key = site.key.clone();
+                        let reload = auth_reload;
+                        let feedback = auth_feedback;
+                        let toggles: [(&str, bool, &str); 3] = if site.web_auth {
+                            [
+                                ("认证范围", site.auth_optional, "authOptional"),
+                                ("信任已登录", site.trust_auth_users, "trustAuthUsers"),
+                                ("后台免认证", site.admin_pass, "adminPass"),
+                            ]
+                        } else {
+                            [
+                                ("Cookie 转发", site.pass_auth_cookies, "passAuthCookies"),
+                                ("信任标记", site.trust_backend_auth, "trustBackendAuth"),
+                                ("", false, ""),
+                            ]
+                        };
+                        let base = format!(
+                            "api/webservice/listeners/{}/sites",
+                            web_view_safe_segment(&listener_key).unwrap_or_default(),
+                        );
+                        toggles.iter().filter(|(label, _, _)| !label.is_empty()).map(|(label, on, field)| {
+                            let key = web_view_safe_segment(&key)
+                                .map(str::to_owned)
+                                .unwrap_or_default();
+                            let base = base.clone();
+                            let reload = reload;
+                            let feedback = feedback;
+                            let label = *label;
+                            let field = *field;
+                            let current = *on;
+                            view! {
+                                <button type="button" class="quiet" aria-pressed=current.to_string()
+                                    on:click=move |_| {
+                                        let path = format!("{base}/{key}/auth-options");
+                                        let payload = serde_json::json!({ field: !current });
+                                        let base = base.clone();
+                                        spawn_local(async move {
+                                            match api::put::<serde_json::Value>(&path, &payload).await {
+                                                Ok(_) => {
+                                                    feedback.set(Some("已更新站点认证选项".to_owned()));
+                                                    reload.set(Some(base.to_string()));
+                                                }
+                                                Err(error) => {
+                                                    feedback.set(Some(error.notice().to_owned()));
+                                                }
+                                            }
+                                        });
+                                    }>
+                                    {format!("{label} {}", if current { "开" } else { "关" })}
+                                </button>
+                            }
+                        }).collect_view()
+                    })}
                 </tr>
             }
         })
@@ -1821,6 +1907,7 @@ fn sites_table(
                 <tbody>{rendered}</tbody>
             </table>
         </div>
+        {move || auth_feedback.get().map(|text| view! { <p class="help">{text}</p> })}
         {page_controls("站点分页", page.number, page.count, move |next| requested.set(next))}
     }
     .into_any()
@@ -1871,9 +1958,43 @@ fn page_controls(
     .into_any()
 }
 
+/// 单段安全键（web_view 的站点路径共用约定）。
+fn web_view_safe_segment(key: &str) -> Option<&str> {
+    (!key.is_empty()
+        && key.len() <= 64
+        && key != "."
+        && key != ".."
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')))
+    .then_some(key)
+}
+
+/// 仅测试使用：行内开关直接拼接同形路径（base/{key}/auth-options）。
+#[cfg(test)]
+fn auth_options_path(listener: &str, site: &str) -> Option<String> {
+    Some(format!(
+        "api/webservice/listeners/{}/sites/{}/auth-options",
+        web_view_safe_segment(listener)?,
+        web_view_safe_segment(site)?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_option_routes_accept_only_safe_segments() {
+        assert_eq!(
+            auth_options_path("edge-1", "app"),
+            Some("api/webservice/listeners/edge-1/sites/app/auth-options".into())
+        );
+        for invalid in ["", "x/y", "..", ".", "x?y", "键"] {
+            assert_eq!(auth_options_path(invalid, "app"), None, "{invalid}");
+            assert_eq!(auth_options_path("edge-1", invalid), None, "{invalid}");
+        }
+    }
 
     #[test]
     fn listener_key_is_a_single_safe_path_segment() {

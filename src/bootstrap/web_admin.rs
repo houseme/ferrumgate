@@ -44,6 +44,7 @@ const SETTINGS: &str = "/api/webservice/settings";
 const SETTINGS_SECRETS_OAUTH: &str = "/api/webservice/settings/secrets/oauth";
 const SETTINGS_SECRETS_MARKER: &str = "/api/webservice/settings/secrets/marker";
 const SITES: &str = "/api/webservice/listeners/{key}/sites";
+const SITE_AUTH_OPTIONS: &str = "/api/webservice/listeners/{key}/sites/{site}/auth-options";
 const MAX_BATCH_SITES: usize = 200;
 const LOGIN_PREVIEW_LIMIT: u64 = 4 * 1024;
 const LOGIN_PREVIEW_POLICY: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">\n";
@@ -377,6 +378,26 @@ pub(super) fn mount(
             }
         })
         .route(
+            Method::PUT,
+            SITE_AUTH_OPTIONS,
+            "Toggle a site's authentication options",
+            {
+                let state = state.clone();
+                move |path: Path<(String, String)>,
+                      ApiJson(update): ApiJson<SiteAuthOptions>| {
+                    let (listener, site) = path.0;
+                    change_config(state, move |file| {
+                        let (options, changed) =
+                            update_auth_options(file, &listener, &site, update)?;
+                        Ok((
+                            Json(options),
+                            changed != ConfigChange::Unchanged,
+                        ))
+                    })
+                }
+            },
+        )
+        .route(
             Method::POST,
             "/api/webservice/sites/batch",
             "Update multiple sites",
@@ -499,6 +520,100 @@ struct SiteOptions {
 struct SiteBatchCounts {
     changed: usize,
     unchanged: usize,
+}
+
+/// WP-25 认证范围与信任: the per-site auth switches with the plan's
+/// mutual constraints — the cookie forwarding and the backend marker
+/// only make sense without site-level authentication, and the auth
+/// scopes apply to Gately-authenticated sites only.
+#[derive(Deserialize, Serialize, PartialEq, Clone, Copy, Default)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct SiteAuthOptions {
+    auth_optional: Option<bool>,
+    trust_auth_users: Option<bool>,
+    trust_backend_auth: Option<bool>,
+    pass_auth_cookies: Option<bool>,
+    admin_pass: Option<bool>,
+}
+
+fn update_auth_options(
+    file: &mut FileConfig,
+    listener: &str,
+    site: &str,
+    update: SiteAuthOptions,
+) -> Result<(SiteAuthOptions, ConfigChange), routes::Failure> {
+    let invalid =
+        |message| routes::Failure::Api(StatusCode::BAD_REQUEST, message);
+    let (current, web_auth) = {
+        let sites = routes::sites(file, listener)?;
+        let target = sites
+            .iter()
+            .find(|candidate| candidate.key == site)
+            .ok_or_else(|| routes::Failure::Api(StatusCode::NOT_FOUND, "site does not exist"))?;
+        (
+            SiteAuthOptions {
+                auth_optional: Some(target.auth_optional),
+                trust_auth_users: Some(target.trust_auth_users),
+                trust_backend_auth: Some(target.trust_backend_auth),
+                pass_auth_cookies: Some(target.pass_auth_cookies),
+                admin_pass: Some(target.admin_pass),
+            },
+            target.web_auth,
+        )
+    };
+    // 缺省沿用现值；约束按计划语义校验。
+    let next = SiteAuthOptions {
+        auth_optional: Some(update.auth_optional.or(current.auth_optional).unwrap_or(false)),
+        trust_auth_users: Some(
+            update.trust_auth_users.or(current.trust_auth_users).unwrap_or(false),
+        ),
+        trust_backend_auth: Some(
+            update.trust_backend_auth.or(current.trust_backend_auth).unwrap_or(false),
+        ),
+        pass_auth_cookies: Some(
+            update.pass_auth_cookies.or(current.pass_auth_cookies).unwrap_or(false),
+        ),
+        admin_pass: Some(update.admin_pass.or(current.admin_pass).unwrap_or(false)),
+    };
+    if next.auth_optional == Some(true) && !web_auth {
+        return Err(invalid(
+            "authOptional applies only to sites with site authentication",
+        ));
+    }
+    if next.pass_auth_cookies == Some(true) && web_auth {
+        return Err(invalid(
+            "passAuthCookies requires the site to turn authentication off",
+        ));
+    }
+    if next.trust_backend_auth == Some(true) && web_auth {
+        return Err(invalid(
+            "trustBackendAuth requires the site to turn authentication off",
+        ));
+    }
+    let changed = next != current;
+    let listener_index = file
+        .listeners
+        .iter()
+        .position(|entry| entry.key == listener)
+        .expect("the listener existed a moment ago");
+    let target = file.listeners[listener_index]
+        .sites
+        .iter_mut()
+        .find(|candidate| candidate.key == site)
+        .expect("the site existed a moment ago");
+    target.auth_optional = next.auth_optional.expect("applied");
+    target.trust_auth_users = next.trust_auth_users.expect("applied");
+    target.trust_backend_auth = next.trust_backend_auth.expect("applied");
+    target.pass_auth_cookies = next.pass_auth_cookies.expect("applied");
+    target.admin_pass = next.admin_pass.expect("applied");
+    Ok((
+        next,
+        if changed {
+            ConfigChange::Runtime
+        } else {
+            ConfigChange::Unchanged
+        },
+    ))
 }
 
 fn update_sites(
@@ -745,6 +860,14 @@ struct SiteSummary {
     group: String,
     domains: Vec<String>,
     site_type: String,
+    /// WP-25 认证范围与信任：the auth switches the access-control page
+    /// toggles.
+    web_auth: bool,
+    auth_optional: bool,
+    trust_auth_users: bool,
+    trust_backend_auth: bool,
+    pass_auth_cookies: bool,
+    admin_pass: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     login_branding: Option<LoginBranding>,
 }
@@ -759,6 +882,12 @@ fn site_summaries(sites: &[Site]) -> Vec<SiteSummary> {
             group: site.group.clone(),
             domains: site.domains.clone(),
             site_type: site.site_type.clone(),
+            web_auth: site.web_auth,
+            auth_optional: site.auth_optional,
+            trust_auth_users: site.trust_auth_users,
+            trust_backend_auth: site.trust_backend_auth,
+            pass_auth_cookies: site.pass_auth_cookies,
+            admin_pass: site.admin_pass,
             login_branding: site.login_branding.clone(),
         })
         .collect()

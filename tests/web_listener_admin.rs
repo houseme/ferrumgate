@@ -1137,7 +1137,9 @@ async fn site_admin_replaces_atomically_and_reloads_the_live_listener() -> Resul
         sites,
         json!([{
             "key": "base", "name": "", "enable": true, "group": "", "domains": ["base.test"],
-            "siteType": "text"
+            "siteType": "text",
+            "webAuth": false, "authOptional": false, "trustAuthUsers": false,
+            "trustBackendAuth": false, "passAuthCookies": false, "adminPass": false
         }])
     );
     for (access, body, expected) in [
@@ -1647,5 +1649,99 @@ async fn protected_site_stats_reports_live_health_without_backend_details() -> R
         mixed["statusCounts"],
         json!({"2xx": 2, "3xx": 1, "4xx": 1, "5xx": 1})
     );
+    Ok(())
+}
+
+/// WP-25 认证选项：the per-site auth switches round-trip through the
+/// dedicated endpoint, honor the plan's constraints (the cookie
+/// forwarding and the backend marker require site authentication off,
+/// the auth scopes require it on) and persist into webservice.json.
+#[tokio::test]
+async fn site_auth_options_toggle_and_validate_constraints() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let tokens = TokenManager::open(store.clone(), ["webservice".into()], Instant::now())?;
+    let read = token(&tokens, "read")?;
+    let write = token(&tokens, "write")?;
+    drop(tokens);
+    let port = free_tcp_ports(1)?[0];
+    let origin = common::Origin::spawn(|stream| async move {
+        common::serve_http(stream, |_request| async move {
+            hyper::Response::new(full("ready"))
+        })
+        .await
+    })
+    .await?;
+    let initial = json!({
+        "settings": {"enable": true},
+        "listeners": [{
+            "key": "edge", "enable": true, "listenIp": "127.0.0.1", "port": port,
+            "sites": [{
+                "key": "gated", "domains": ["gated.test"], "siteType": "proxy",
+                "webAuth": true, "sharedUsers": true,
+                "targets": [format!("http://{}", origin.addr)]
+            }, {
+                "key": "waf", "domains": ["waf.test"], "siteType": "proxy",
+                "targets": [format!("http://{}", origin.addr)]
+            }]
+        }]
+    });
+    store.save("webservice", &initial)?;
+    let (mut child, _lines, address) = start(directory.path()).await?;
+    let mut admin = http_client(connect(address).await?).await?;
+
+    // 权限：read 令牌只能读，write 才能改。
+    let options_path = |site: &str| format!("/api/webservice/listeners/edge/sites/{site}/auth-options");
+    let (status, _, _) = api(
+        &mut admin, Method::PUT, &options_path("gated"), Some(&read),
+        json!({"trustAuthUsers": true}),
+    ).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // webAuth 站点：authOptional 与信任开关可用。
+    let (status, _, body) = api(
+        &mut admin, Method::PUT, &options_path("gated"), Some(&write),
+        json!({"authOptional": true, "trustAuthUsers": true}),
+    ).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["authOptional"], true);
+    assert_eq!(body["trustAuthUsers"], true);
+    // 约束：认证范围内的 Cookie 转发被拒绝（站点开着认证）。
+    let (status, _, body) = api(
+        &mut admin, Method::PUT, &options_path("gated"), Some(&write),
+        json!({"passAuthCookies": true}),
+    ).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // 约束：无认证站点不能开认证范围。
+    let (status, _, _) = api(
+        &mut admin, Method::PUT, &options_path("waf"), Some(&write),
+        json!({"authOptional": true}),
+    ).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // 无认证站点：Cookie 转发与信任标记可用，并写回 webservice.json。
+    let (status, _, body) = api(
+        &mut admin, Method::PUT, &options_path("waf"), Some(&write),
+        json!({"passAuthCookies": true, "trustBackendAuth": true}),
+    ).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored: Value = serde_json::from_slice(
+        &store.load_raw("webservice")?.context("stored file")?,
+    )?;
+    let waf = stored["listeners"][0]["sites"]
+        .as_array()
+        .context("sites")?
+        .iter()
+        .find(|site| site["key"] == "waf")
+        .context("waf site")?;
+    assert_eq!(waf["passAuthCookies"], true);
+    assert_eq!(waf["trustBackendAuth"], true);
+    // 未知站点 404。
+    let (status, _, _) = api(
+        &mut admin, Method::PUT, &options_path("ghost"), Some(&write),
+        json!({"trustAuthUsers": true}),
+    ).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    child.kill().await?;
     Ok(())
 }
