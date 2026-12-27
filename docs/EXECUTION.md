@@ -6467,7 +6467,8 @@ RUST_TEST_THREADS=2 cargo test --workspace --locked --offline --no-fail-fast --j
 - WP-27 缓存命中/回填接线（dc61041）：可缓存 GET（地基判定：无凭据/无 Range/无特殊路径字节，Gately 自有 Cookie 豁免）在上游触碰前由站点 LRU 服务——HIT 携带 X-Cache: HIT 与 Age；MISS 正常转发后按响应判定 + 新鲜度（含规则 override）回填（条目上限内），回放即存字节并标 X-Cache: MISS；缓存响应跳过站点压缩按原样回放。管线测试以计数后端钉住「首请求 MISS、次请求 HIT 且后端不再被访问」。517 lib（新增 1）+ 125 e2e 全绿、Clippy 零警告。purge 端点（GET stats/POST purge，ManagementReady 通道）随管理批次落地。
 - 缓存 stats/purge 端点（dab5e64、0d44801）：CacheAdmin 经 ManagementReady 管理面（代际切换重注册整组活体缓存、清退陈旧集）——GET /api/webservice/cache?listener=&site= 回答 stats 快照（enabled/entries/bytes/maxBytes），POST /api/webservice/cache/purge 按站点全清或按路径清除并返回删除数与清后状态；未知站点/无活体缓存 404。CacheAdmin 单测钉住跨监听器/跨站点/未知站点隔离与按监听器代际重注册。519 lib + 125 e2e 全绿、Clippy 零警告。
 - WP-28 五步收尾流水线接入活体路径（952a685）：转发路径贯穿逐请求 Recorder——访问控制拒绝映射到 WP-28 拒绝种类（ban/ip-list/deny-list/knock/country，detail 区分 knock/denyList）、认证身份落 Recorder（信任凭据标记随 trusted_request/backend_trusted、adminPass 记为管理管理员）、响应状态经 outcome_status 回填；响应头时刻构建 FinishCtx（访客库/访问日志接收器/路径探测钩子自锁克隆 + GeoIP 查询闭包）并执行 finish_request 五步（访客审计/访问日志/路径探测上报/分钟与拓扑/Prometheus）。519 lib + 125 e2e 全绿、Clippy 零警告。
-- 尚余：生产 CA 签发演练（需用户域名与 DNS 凭据，账号资产）。WP-23/24/25/26/27/28/31/32/39 计划内部项（含管理台界面）全部完成——连接追踪、拓扑与访客审计的「待接」至此清偿。
+- WP-17 GeoIP 自检覆盖（cd87bb5）：系统自检增 geoip.database 项——经 module_selfchecks 组合闭包（逐调用克隆 Arc 保持 Fn）读取共享 holder，已加载报 Ok + 数据库字节数（GeoIp 在 open 时记录文件大小），未加载报 Info not-loaded；admin_docs 快照随之刷新。
+- 尚余：生产 CA 签发演练（需用户域名与 DNS 凭据，账号资产）。WP-17/23/24/25/26/27/28/31/32/39 计划内部项（含管理台界面）全部完成——连接追踪、拓扑与访客审计的「待接」至此清偿。
 
 
 
