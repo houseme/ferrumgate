@@ -772,12 +772,10 @@ impl Proxy {
                     };
                 }
             };
-            let gzip_enabled = matches!(&route.action, RouteAction::Proxy(proxy) if proxy.gzip)
-                && !options.basic_auth
-                && !options.web_auth
-                && !options.shared_users
-                && options.forward_auth.is_none()
-                && !options.trust_auth_users;
+            // WP-27: compression acts on the final content (after
+            // authentication), so authenticated proxy sites gzip too.
+            let gzip_enabled =
+                matches!(&route.action, RouteAction::Proxy(proxy) if proxy.gzip);
             let gzip_request = gzip_enabled
                 && request.method() == Method::GET
                 && compress::accepts_gzip(request.method(), request.headers())
