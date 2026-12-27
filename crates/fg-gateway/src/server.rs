@@ -223,7 +223,17 @@ impl Generation {
 
 /// Run the configured data plane until a process shutdown signal arrives.
 pub async fn serve(path: PathBuf) -> Result<()> {
-    serve_gateway(path, &[], None, None, None, GuardOptions::default(), None, None).await
+    serve_gateway(
+        path,
+        &[],
+        None,
+        None,
+        None,
+        GuardOptions::default(),
+        None,
+        None,
+    )
+    .await
 }
 
 /// Optional Guard integration for managed directory-mode data-plane listeners.
@@ -272,11 +282,11 @@ impl PasskeyAdmin {
     /// Removes `credential_id` from `user_id` (shared user id or
     /// name); false when no live authenticator knows either.
     pub fn remove(&self, user_id: &str, credential_id: &str) -> bool {
-        self.0
-            .load()
-            .web
-            .iter()
-            .any(|web| web.proxy.authenticator().remove_shared_passkey(user_id, credential_id))
+        self.0.load().web.iter().any(|web| {
+            web.proxy
+                .authenticator()
+                .remove_shared_passkey(user_id, credential_id)
+        })
     }
 }
 
@@ -442,7 +452,7 @@ pub async fn serve_with_management(
         None,
         GuardOptions::default(),
         None,
-            None,
+        None,
     )
     .await
 }
@@ -462,7 +472,7 @@ pub async fn serve_with_management_events(
         None,
         GuardOptions::default(),
         None,
-            None,
+        None,
     )
     .await
 }
@@ -482,17 +492,8 @@ pub async fn serve_managed(
     shutdown: oneshot::Receiver<()>,
     guard: GuardOptions,
 ) -> Result<()> {
-    serve_managed_with_confirmation(
-        path,
-        disabled,
-        ready,
-        events,
-        shutdown,
-        guard,
-        None,
-        None,
-    )
-    .await
+    serve_managed_with_confirmation(path, disabled, ready, events, shutdown, guard, None, None)
+        .await
 }
 
 /// Requires every listener in the selected guarded topology before publishing readiness.
@@ -617,7 +618,14 @@ async fn serve_gateway(
     let directory_config = path.is_dir();
     let config = if directory_config {
         let bridge_for_load = admin_bridge.clone();
-        crate::dir_config::load(&path, managed.clone(), None, web_auth_events.as_ref(), bridge_for_load).await?
+        crate::dir_config::load(
+            &path,
+            managed.clone(),
+            None,
+            web_auth_events.as_ref(),
+            bridge_for_load,
+        )
+        .await?
     } else {
         config::load(&path, managed.clone()).await?
     };
@@ -687,9 +695,7 @@ async fn serve_gateway(
     // the config primes it, the import endpoints swap it.
     let geoip_holder = Arc::new(fg_net::geoip::GeoIpHolder::new());
     if let Some(config_dir) = &config.config_dir
-        && geoip_holder
-            .load(&config_dir.join("geoip.mmdb"))
-            .is_ok()
+        && geoip_holder.load(&config_dir.join("geoip.mmdb")).is_ok()
     {
         tracing::info!("geoip database loaded");
     }
@@ -698,10 +704,7 @@ async fn serve_gateway(
     // WP-26 ipLists: one shared registry serves every generation; the
     // caches prime it for the restart case, the loop keeps it current.
     if let Some(config_dir) = config.config_dir.clone()
-        && config
-            .ip_list_feeds
-            .iter()
-            .any(|feed| feed.enable)
+        && config.ip_list_feeds.iter().any(|feed| feed.enable)
     {
         // The bootstrap passes its own registry when the management API
         // shares it (a manual refresh lands in the same table); the

@@ -55,7 +55,9 @@ enum ProviderKind {
     TencentCloud,
     /// WP-32 通用 DNS：经 fg-dns 注册表按名称构造（36 适配项），凭据
     /// 来自条目的 credentials 对象（id/secret/…extra）。
-    Generic { name: String },
+    Generic {
+        name: String,
+    },
 }
 
 impl ProviderKind {
@@ -585,8 +587,8 @@ impl Dns01 {
         let bytes = tokio::fs::read(&self.token_file)
             .await
             .context("missing DNS provider credentials file")?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes)
-            .context("DNS provider credentials must be JSON")?;
+        let value: serde_json::Value =
+            serde_json::from_slice(&bytes).context("DNS provider credentials must be JSON")?;
         let mut extra = std::collections::BTreeMap::new();
         if let Some(fields) = value["extra"].as_object() {
             for (key, field) in fields {
@@ -1133,11 +1135,8 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                dir.join("token"),
-                std::fs::Permissions::from_mode(0o600),
-            )
-            .expect("token permissions");
+            std::fs::set_permissions(dir.join("token"), std::fs::Permissions::from_mode(0o600))
+                .expect("token permissions");
         }
         let raw = || RawDns01 {
             provider: ProviderKind::Cloudflare,
@@ -1171,8 +1170,14 @@ mod tests {
 
     #[test]
     fn network_values_map_to_families() {
-        assert_eq!(OutboundFamily::from_network("tcp4"), Some(OutboundFamily::V4));
-        assert_eq!(OutboundFamily::from_network("tcp6"), Some(OutboundFamily::V6));
+        assert_eq!(
+            OutboundFamily::from_network("tcp4"),
+            Some(OutboundFamily::V4)
+        );
+        assert_eq!(
+            OutboundFamily::from_network("tcp6"),
+            Some(OutboundFamily::V6)
+        );
         assert_eq!(OutboundFamily::from_network("auto"), None);
         assert_eq!(OutboundFamily::from_network("tcp5"), None);
     }

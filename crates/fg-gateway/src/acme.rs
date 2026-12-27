@@ -985,9 +985,7 @@ impl AcmeConfig {
             );
             (
                 None,
-                Some(
-                    Dns01::compile(raw_dns, dir, &domains, outbound_family).await?,
-                ),
+                Some(Dns01::compile(raw_dns, dir, &domains, outbound_family).await?),
             )
         } else {
             (
@@ -1269,9 +1267,9 @@ impl AcmeConfig {
         let builder = match (&self.outbound_family, &self.ca_file) {
             // 签发网络: the family-pinned client loads the custom root
             // itself (builder_with_http replaces the default client).
-            (Some(family), root) => Account::builder_with_http(Box::new(
-                FamilyClient::new(root.as_deref(), *family)?,
-            )),
+            (Some(family), root) => {
+                Account::builder_with_http(Box::new(FamilyClient::new(root.as_deref(), *family)?))
+            }
             (None, Some(root)) => Account::builder_with_root(root)?,
             (None, None) => Account::builder()?,
         };
@@ -1894,10 +1892,7 @@ struct FamilyClient {
 }
 
 impl FamilyClient {
-    fn new(
-        root: Option<&Path>,
-        family: crate::dns01::OutboundFamily,
-    ) -> Result<Self> {
+    fn new(root: Option<&Path>, family: crate::dns01::OutboundFamily) -> Result<Self> {
         let mut connector = hyper_util::client::legacy::connect::HttpConnector::new();
         // build() 默认放开 https；手工构造的连接器要显式放开。
         connector.enforce_http(false);
@@ -1907,8 +1902,8 @@ impl FamilyClient {
             Some(path) => {
                 use rustls::pki_types::{CertificateDer, pem::PemObject};
                 let pem = std::fs::read(path).context("read ACME CA file")?;
-                let der = CertificateDer::from_pem_slice(&pem)
-                    .context("parse ACME CA certificate")?;
+                let der =
+                    CertificateDer::from_pem_slice(&pem).context("parse ACME CA certificate")?;
                 roots.add(der).context("trust the ACME CA certificate")?;
             }
             None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
@@ -1924,11 +1919,10 @@ impl FamilyClient {
             .https_or_http()
             .enable_http1()
             .wrap_connector(connector);
-        let client = hyper_util::client::legacy::Client::builder(
-            hyper_util::rt::TokioExecutor::new(),
-        )
-        .retry_canceled_requests(false)
-        .build(https);
+        let client =
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+                .retry_canceled_requests(false)
+                .build(https);
         Ok(Self { client })
     }
 }
@@ -1940,10 +1934,7 @@ impl instant_acme::HttpClient for FamilyClient {
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
-                    Output = std::result::Result<
-                        instant_acme::BytesResponse,
-                        instant_acme::Error,
-                    >,
+                    Output = std::result::Result<instant_acme::BytesResponse, instant_acme::Error>,
                 > + Send,
         >,
     > {

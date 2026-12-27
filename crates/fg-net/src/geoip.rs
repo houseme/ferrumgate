@@ -42,9 +42,8 @@ impl GeoIp {
     /// caller keeps the previous database in both cases (§3.3: 保存时校验
     /// 可读，失败不覆盖已有文件).
     pub fn open(path: &Path) -> Result<Self, GeoIpError> {
-        let meta = std::fs::metadata(path).map_err(|error| {
-            GeoIpError::NotUsable(format!("{} ({error})", path.display()))
-        })?;
+        let meta = std::fs::metadata(path)
+            .map_err(|error| GeoIpError::NotUsable(format!("{} ({error})", path.display())))?;
         if meta.len() > MAX_DATABASE_BYTES {
             return Err(GeoIpError::NotUsable(format!(
                 "{} 超过 256 MiB 上限",
@@ -88,7 +87,10 @@ impl GeoIp {
                 .as_ref()
                 .and_then(|country| country.iso_code.map(str::to_owned)),
             country_name: pick_name(
-                record.country.as_ref().and_then(|country| country.names.as_ref()),
+                record
+                    .country
+                    .as_ref()
+                    .and_then(|country| country.names.as_ref()),
                 lang,
             ),
             province: record
@@ -105,10 +107,7 @@ impl GeoIp {
 }
 
 /// Picks a display name in the wanted language with English fallback.
-fn pick_name(
-    names: Option<&std::collections::BTreeMap<&str, &str>>,
-    lang: &str,
-) -> Option<String> {
+fn pick_name(names: Option<&std::collections::BTreeMap<&str, &str>>, lang: &str) -> Option<String> {
     let names = names?;
     names
         .get(lang)

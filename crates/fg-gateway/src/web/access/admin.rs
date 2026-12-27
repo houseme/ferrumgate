@@ -7,10 +7,10 @@ use std::path::PathBuf;
 
 use axum::body::Bytes;
 use axum::extract::Path;
-use hyper::{header::CONTENT_TYPE, StatusCode};
-use serde_json::{json, Value};
+use hyper::{StatusCode, header::CONTENT_TYPE};
+use serde_json::{Value, json};
 
-use crate::web::model::{IpListSite, ShareLinkSite, Settings};
+use crate::web::model::{IpListSite, Settings, ShareLinkSite};
 
 pub struct AccessAdminState {
     pub config_dir: PathBuf,
@@ -38,10 +38,12 @@ fn read_settings(dir: &std::path::Path) -> Settings {
     }
 }
 
-fn persist_config(dir: &std::path::Path, config: &crate::web::model::FileConfig) -> Result<(), String> {
+fn persist_config(
+    dir: &std::path::Path,
+    config: &crate::web::model::FileConfig,
+) -> Result<(), String> {
     let path = dir.join("webservice.json");
-    let bytes = serde_json::to_string_pretty(config)
-        .map_err(|error| error.to_string())?;
+    let bytes = serde_json::to_string_pretty(config).map_err(|error| error.to_string())?;
     let temp = path.with_extension("json.tmp");
     std::fs::write(&temp, bytes).map_err(|error| error.to_string())?;
     std::fs::rename(&temp, &path).map_err(|error| error.to_string())
@@ -66,13 +68,20 @@ fn token() -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-
-pub async fn lists_all(state: std::sync::Arc<AccessAdminState>) -> hyper::Response<axum::body::Body> {
+pub async fn lists_all(
+    state: std::sync::Arc<AccessAdminState>,
+) -> hyper::Response<axum::body::Body> {
     let settings = read_settings(&state.config_dir);
-    reply(StatusCode::OK, serde_json::to_value(&settings.ip_lists).unwrap_or_else(|_| json!([])))
+    reply(
+        StatusCode::OK,
+        serde_json::to_value(&settings.ip_lists).unwrap_or_else(|_| json!([])),
+    )
 }
 
-pub async fn lists_create(state: std::sync::Arc<AccessAdminState>, body: Bytes) -> hyper::Response<axum::body::Body> {
+pub async fn lists_create(
+    state: std::sync::Arc<AccessAdminState>,
+    body: Bytes,
+) -> hyper::Response<axum::body::Body> {
     let Ok(mut entry) = serde_json::from_slice::<IpListSite>(&body) else {
         return error(StatusCode::BAD_REQUEST, "订阅列表格式无效");
     };
@@ -95,7 +104,11 @@ pub async fn lists_create(state: std::sync::Arc<AccessAdminState>, body: Bytes) 
     }
 }
 
-pub async fn lists_replace(state: std::sync::Arc<AccessAdminState>, path: Path<String>, body: Bytes) -> hyper::Response<axum::body::Body> {
+pub async fn lists_replace(
+    state: std::sync::Arc<AccessAdminState>,
+    path: Path<String>,
+    body: Bytes,
+) -> hyper::Response<axum::body::Body> {
     let Ok(entry) = serde_json::from_slice::<IpListSite>(&body) else {
         return error(StatusCode::BAD_REQUEST, "订阅列表格式无效");
     };
@@ -119,7 +132,10 @@ pub async fn lists_replace(state: std::sync::Arc<AccessAdminState>, path: Path<S
     }
 }
 
-pub async fn lists_remove(state: std::sync::Arc<AccessAdminState>, path: Path<String>) -> hyper::Response<axum::body::Body> {
+pub async fn lists_remove(
+    state: std::sync::Arc<AccessAdminState>,
+    path: Path<String>,
+) -> hyper::Response<axum::body::Body> {
     let mut config = read_config(&state.config_dir);
     let before = config.settings.ip_lists.len();
     config
@@ -137,9 +153,16 @@ pub async fn lists_remove(state: std::sync::Arc<AccessAdminState>, path: Path<St
 
 /// Manual refresh: run one download pass immediately and report the
 /// outcome; the scheduled loop continues on its own interval.
-pub async fn lists_refresh(state: std::sync::Arc<AccessAdminState>, path: Path<String>) -> hyper::Response<axum::body::Body> {
+pub async fn lists_refresh(
+    state: std::sync::Arc<AccessAdminState>,
+    path: Path<String>,
+) -> hyper::Response<axum::body::Body> {
     let settings = read_settings(&state.config_dir);
-    let Some(entry) = settings.ip_lists.iter().find(|list| list.key == path.as_str()) else {
+    let Some(entry) = settings
+        .ip_lists
+        .iter()
+        .find(|list| list.key == path.as_str())
+    else {
         return error(StatusCode::NOT_FOUND, "订阅列表不存在");
     };
     let feed = fg_net::ip_list_feed::Feed {
@@ -160,23 +183,25 @@ pub async fn lists_refresh(state: std::sync::Arc<AccessAdminState>, path: Path<S
     // cached answer through its injected fetch. An http(s) URL goes
     // through the shared outbound client; a local path (tests) reads
     // from disk.
-    let fetched: Result<Vec<u8>, String> = if feed.url.starts_with("http://")
-        || feed.url.starts_with("https://")
-    {
-        let Ok(http) = fg_dns::OutboundHttp::new() else {
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "出站客户端不可用");
+    let fetched: Result<Vec<u8>, String> =
+        if feed.url.starts_with("http://") || feed.url.starts_with("https://") {
+            let Ok(http) = fg_dns::OutboundHttp::new() else {
+                return error(StatusCode::INTERNAL_SERVER_ERROR, "出站客户端不可用");
+            };
+            let url = feed.url.clone();
+            http.send(hyper::Method::GET, &url, &[], None)
+                .await
+                .map(|reply| reply.body.to_vec())
+                .map_err(|fail| fail.detail())
+        } else {
+            std::fs::read(&feed.url).map_err(|error| error.to_string())
         };
-        let url = feed.url.clone();
-        http.send(hyper::Method::GET, &url, &[], None)
-            .await
-            .map(|reply| reply.body.to_vec())
-            .map_err(|fail| fail.detail())
-    } else {
-        std::fs::read(&feed.url).map_err(|error| error.to_string())
-    };
-    let outcome = fg_net::ip_list_feed::refresh_once(&feed, &state.config_dir, &move |_| {
-        fetched.clone()
-    }, &store);
+    let outcome = fg_net::ip_list_feed::refresh_once(
+        &feed,
+        &state.config_dir,
+        &move |_| fetched.clone(),
+        &store,
+    );
     reply(
         StatusCode::OK,
         json!({
@@ -379,7 +404,9 @@ fn share_links_of<'a>(
         .ok_or_else(|| format!("site {site_key:?} 不存在"))
 }
 
-pub async fn links_all(state: std::sync::Arc<AccessAdminState>) -> hyper::Response<axum::body::Body> {
+pub async fn links_all(
+    state: std::sync::Arc<AccessAdminState>,
+) -> hyper::Response<axum::body::Body> {
     let mut config = read_config(&state.config_dir);
     let site_key = match share_site_of(&config) {
         Ok(key) => key,
@@ -389,10 +416,16 @@ pub async fn links_all(state: std::sync::Arc<AccessAdminState>) -> hyper::Respon
         Ok(links) => links.clone(),
         Err(reason) => return error(StatusCode::NOT_FOUND, &reason),
     };
-    reply(StatusCode::OK, serde_json::to_value(links).unwrap_or_else(|_| json!([])))
+    reply(
+        StatusCode::OK,
+        serde_json::to_value(links).unwrap_or_else(|_| json!([])),
+    )
 }
 
-pub async fn links_create(state: std::sync::Arc<AccessAdminState>, body: Bytes) -> hyper::Response<axum::body::Body> {
+pub async fn links_create(
+    state: std::sync::Arc<AccessAdminState>,
+    body: Bytes,
+) -> hyper::Response<axum::body::Body> {
     let Ok(mut link) = serde_json::from_slice::<ShareLinkSite>(&body) else {
         return error(StatusCode::BAD_REQUEST, "分享链接格式无效");
     };
@@ -422,7 +455,11 @@ pub async fn links_create(state: std::sync::Arc<AccessAdminState>, body: Bytes) 
     }
 }
 
-pub async fn links_replace(state: std::sync::Arc<AccessAdminState>, path: Path<String>, body: Bytes) -> hyper::Response<axum::body::Body> {
+pub async fn links_replace(
+    state: std::sync::Arc<AccessAdminState>,
+    path: Path<String>,
+    body: Bytes,
+) -> hyper::Response<axum::body::Body> {
     let Ok(submitted) = serde_json::from_slice::<ShareLinkSite>(&body) else {
         return error(StatusCode::BAD_REQUEST, "分享链接格式无效");
     };
@@ -435,10 +472,7 @@ pub async fn links_replace(state: std::sync::Arc<AccessAdminState>, path: Path<S
         Ok(links) => links,
         Err(reason) => return error(StatusCode::NOT_FOUND, &reason),
     };
-    let Some(existing) = links
-        .iter_mut()
-        .find(|link| link.key == path.as_str())
-    else {
+    let Some(existing) = links.iter_mut().find(|link| link.key == path.as_str()) else {
         return error(StatusCode::NOT_FOUND, "分享链接不存在");
     };
     // Merge: an empty submitted token keeps the stored one (the API
@@ -456,7 +490,10 @@ pub async fn links_replace(state: std::sync::Arc<AccessAdminState>, path: Path<S
     }
 }
 
-pub async fn links_remove(state: std::sync::Arc<AccessAdminState>, path: Path<String>) -> hyper::Response<axum::body::Body> {
+pub async fn links_remove(
+    state: std::sync::Arc<AccessAdminState>,
+    path: Path<String>,
+) -> hyper::Response<axum::body::Body> {
     let mut config = read_config(&state.config_dir);
     let site_key = match share_site_of(&config) {
         Ok(key) => key,
@@ -482,8 +519,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("fgnet-access-admin-{}-{name}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("fgnet-access-admin-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
     }
@@ -503,7 +540,12 @@ mod tests {
         let bytes = futures_executor_block(http_body_util::BodyExt::collect(body))
             .expect("body")
             .to_bytes();
-        assert_eq!(parts.status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&bytes));
+        assert_eq!(
+            parts.status,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
         let raw = std::fs::read_to_string(dir.join("webservice.json")).expect("file written");
         eprintln!("DEBUG raw: {raw}");
         if let Err(error) = serde_json::from_str::<crate::web::model::FileConfig>(&raw) {
@@ -516,7 +558,8 @@ mod tests {
         let body = Bytes::from(
             json!({"key": "feeds", "name": "renamed", "enable": false, "url": "https://feeds.test/v2"}).to_string(),
         );
-        let _ = futures_executor_block(lists_replace(state.clone(), Path("feeds".to_owned()), body));
+        let _ =
+            futures_executor_block(lists_replace(state.clone(), Path("feeds".to_owned()), body));
         let settings = read_settings(&dir);
         assert_eq!(settings.ip_lists[0].name, "renamed");
         // Remove.

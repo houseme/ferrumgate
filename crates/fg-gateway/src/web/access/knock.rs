@@ -86,7 +86,11 @@ impl KnockGrants {
         if !grantable(address) {
             return false;
         }
-        let prefix = if address.is_ipv6() { v6_prefix.min(128) } else { 32 };
+        let prefix = if address.is_ipv6() {
+            v6_prefix.min(128)
+        } else {
+            32
+        };
         let bucket = Self::bucket(address, prefix);
         let expires = now + Duration::from_secs(u64::from(minutes) * 60);
         let mut table = self.entries.lock().expect("knock grants");
@@ -121,13 +125,11 @@ impl KnockGrants {
     /// Is the address covered by an unexpired grant for the rule?
     pub fn open(&self, rule: &str, address: IpAddr, now: SystemTime) -> bool {
         let table = self.entries.lock().expect("knock grants");
-        table
-            .get(rule)
-            .is_some_and(|grants| {
-                grants
-                    .iter()
-                    .any(|grant| grant.expires > now && Self::covers(grant, address))
-            })
+        table.get(rule).is_some_and(|grants| {
+            grants
+                .iter()
+                .any(|grant| grant.expires > now && Self::covers(grant, address))
+        })
     }
 
     /// Does the grant's bucket contain the address?
@@ -171,7 +173,14 @@ impl KnockGrants {
     /// Revokes the owner's grant covering the address's bucket; returns
     /// how many were removed.
     pub fn revoke(&self, rule: &str, address: IpAddr, owner: &str, v6_prefix: u8) -> usize {
-        let bucket = Self::bucket(address, if address.is_ipv6() { v6_prefix.min(128) } else { 32 });
+        let bucket = Self::bucket(
+            address,
+            if address.is_ipv6() {
+                v6_prefix.min(128)
+            } else {
+                32
+            },
+        );
         let mut table = self.entries.lock().expect("knock grants");
         table
             .get_mut(rule)
@@ -281,7 +290,10 @@ mod tests {
         grants.register("gate", ip("198.51.100.99"), "alice", 60, 32, now);
         let listed = grants.list("gate", Some("alice"), now);
         assert_eq!(listed.len(), MAX_PER_USER);
-        assert!(!grants.open("gate", ip("198.51.100.0"), now), "oldest replaced");
+        assert!(
+            !grants.open("gate", ip("198.51.100.0"), now),
+            "oldest replaced"
+        );
         assert!(grants.open("gate", ip("198.51.100.99"), now));
     }
 

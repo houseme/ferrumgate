@@ -5,11 +5,11 @@
 //! rejection into a bare disconnect instead of a 403.
 #![allow(dead_code)]
 
-pub mod path_rules;
-pub mod geoip;
-pub mod share_link;
 pub mod admin;
+pub mod geoip;
 pub mod knock;
+pub mod path_rules;
+pub mod share_link;
 
 use std::net::IpAddr;
 

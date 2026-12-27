@@ -377,10 +377,7 @@ impl Proxy {
 
     /// Attaches the opened GeoIP database (WP-26 country filtering).
     #[allow(dead_code)]
-    pub(crate) fn with_geoip_holder(
-        mut self,
-        geoip: Arc<fg_net::geoip::GeoIpHolder>,
-    ) -> Self {
+    pub(crate) fn with_geoip_holder(mut self, geoip: Arc<fg_net::geoip::GeoIpHolder>) -> Self {
         self.geoip = Some(geoip);
         self
     }
@@ -782,9 +779,9 @@ impl Proxy {
                         .knock
                         .as_ref()
                         .and_then(|rule| {
-                            self.knock_grants
-                                .as_ref()
-                                .map(|grants| grants.open(rule, peer.ip(), std::time::SystemTime::now()))
+                            self.knock_grants.as_ref().map(|grants| {
+                                grants.open(rule, peer.ip(), std::time::SystemTime::now())
+                            })
                         })
                         .unwrap_or(true),
                     &|ip: std::net::IpAddr| {
@@ -889,8 +886,7 @@ impl Proxy {
             // authenticated (no identity, no WAF trust). An invalid
             // token reads as a normal visit.
             if options.web_auth
-                && let Some(token) =
-                    query_param(target.query(), share_link::TOKEN_PARAM)
+                && let Some(token) = query_param(target.query(), share_link::TOKEN_PARAM)
                 && let Some(link) = options
                     .share_links
                     .iter()
@@ -898,21 +894,22 @@ impl Proxy {
             {
                 let now = SystemTime::now();
                 let present = cookie_value(request.headers(), &options.share_cookie_name)
-                    .and_then(|value| {
+                    .and_then(|value| self.authenticator.verify_session(value, &host, now))
+                    .is_some_and(|session| {
                         self.authenticator
-                            .verify_session(value, &host, now)
-                    })
-                    .is_some_and(|session| self.authenticator.is_live_share_session(&session, link, now));
+                            .is_live_share_session(&session, link, now)
+                    });
                 if !present
-                    && self.authenticator.record_share_use(&link.key, link.max_uses)
+                    && self
+                        .authenticator
+                        .record_share_use(&link.key, link.max_uses)
                 {
                     let value = self.authenticator.issue_share_session(link, &host, now);
                     let max_age = share_link::session_expiry(link, now)
                         .duration_since(now)
                         .map(|left| left.as_secs())
                         .unwrap_or(0);
-                    let stripped =
-                        strip_query_param(target.as_str(), share_link::TOKEN_PARAM);
+                    let stripped = strip_query_param(target.as_str(), share_link::TOKEN_PARAM);
                     let mut response = reply(StatusCode::FOUND);
                     response.headers_mut().insert(
                         LOCATION,
@@ -948,8 +945,11 @@ impl Proxy {
                 {
                     let Some(session) = cookie_value(request.headers(), &options.cookie_name)
                         .and_then(|value| {
-                            self.authenticator
-                                .verify_session(value, &host, std::time::SystemTime::now())
+                            self.authenticator.verify_session(
+                                value,
+                                &host,
+                                std::time::SystemTime::now(),
+                            )
                         })
                     else {
                         let next = auth::login_page::encode_next(target.as_str());
@@ -974,7 +974,15 @@ impl Proxy {
                     let login_post = request.method() == Method::POST
                         && matches!(
                             target.path().strip_prefix(auth::AUTH_PATH),
-                            Some("" | "/" | "/password" | "/passkey/login/begin" | "/passkey/login/finish" | "/passkey/register/begin" | "/passkey/register/finish" | "/passkey/remove")
+                            Some(
+                                "" | "/"
+                                    | "/password"
+                                    | "/passkey/login/begin"
+                                    | "/passkey/login/finish"
+                                    | "/passkey/register/begin"
+                                    | "/passkey/register/finish"
+                                    | "/passkey/remove"
+                            )
                         );
                     let (parts, incoming) = request.into_parts();
                     if login_post {
@@ -1019,9 +1027,7 @@ impl Proxy {
                     // finish leg and everything else stay synchronous.
                     if cx.method == "GET" && cx.path.ends_with("/oauth/callback") {
                         return auth_reply(
-                            self.authenticator
-                                .oauth_callback_exchange(&site, cx)
-                                .await,
+                            self.authenticator.oauth_callback_exchange(&site, cx).await,
                         );
                     }
                     if cx.method == "GET" && cx.path.ends_with("/oauth/finish") {
@@ -1205,8 +1211,7 @@ impl Proxy {
             let marker_for_response = if options.trust_auth_users
                 && trusted_request
                 && let Some(key) = self.authenticator.auth_marker_key()
-                && let Some(credential) =
-                    cookie_value(request.headers(), &options.cookie_name)
+                && let Some(credential) = cookie_value(request.headers(), &options.cookie_name)
             {
                 Some(self.authenticator.sign_auth_marker(
                     &auth::trust::credential_digest(key, credential),
@@ -1779,8 +1784,7 @@ impl Proxy {
             && let Some(key) = session.u.strip_prefix("share:")
             && let Some(link) = options.share_links.iter().find(|link| link.key == key)
             && authenticator.is_live_share_session(&session, link, SystemTime::now())
-            && (link.path_prefix.is_empty()
-                || target.path().starts_with(&link.path_prefix))
+            && (link.path_prefix.is_empty() || target.path().starts_with(&link.path_prefix))
         {
             authenticated = true;
         }
@@ -1788,10 +1792,7 @@ impl Proxy {
         // cookie authenticates the administrator as `gately:<name>`
         // (the cookie is never forwarded; at most 4 candidates are
         // checked).
-        if !authenticated
-            && options.admin_pass
-            && authenticator.admin_bridge_attached()
-        {
+        if !authenticated && options.admin_pass && authenticator.admin_bridge_attached() {
             let candidates: Vec<String> = headers
                 .get_all(COOKIE)
                 .iter()
@@ -2157,13 +2158,11 @@ fn auth_cx<'a>(
 /// One query-string parameter (percent-decoded; query values keep
 /// their `+`, unlike form bodies).
 fn query_param(query: Option<&str>, name: &str) -> Option<String> {
-    query?
-        .split('&')
-        .find_map(|pair| {
-            pair.split_once('=')
-                .filter(|(key, _)| *key == name)
-                .map(|(_, value)| auth::login_page::decode_percent(value, false))
-        })
+    query?.split('&').find_map(|pair| {
+        pair.split_once('=')
+            .filter(|(key, _)| *key == name)
+            .map(|(_, value)| auth::login_page::decode_percent(value, false))
+    })
 }
 
 /// WP-25 认证范围 + WP-26 路径规则: does this path need site
@@ -2213,9 +2212,7 @@ fn strip_query_param(url: &str, name: &str) -> String {
     };
     let kept: Vec<&str> = query
         .split('&')
-        .filter(|pair| {
-            *pair != name && pair.split_once('=').is_none_or(|(key, _)| key != name)
-        })
+        .filter(|pair| *pair != name && pair.split_once('=').is_none_or(|(key, _)| key != name))
         .collect();
     if kept.is_empty() {
         base.to_owned()
@@ -2315,9 +2312,7 @@ fn knock_page(
         query
             .split('&')
             .find_map(|pair| pair.split_once('=').filter(|(key, _)| *key == name))
-            .map(|(_, value)| {
-                auth::login_page::decode_percent(value, true)
-            })
+            .map(|(_, value)| auth::login_page::decode_percent(value, true))
     };
     // Dual-stack probe: a signed 2-minute token registers the probed
     // address for the same owner.
@@ -2356,9 +2351,8 @@ fn knock_page(
     }
     // The page: the visitor's live grants for this rule + revoke forms.
     let listed = grants.list(rule, Some(owner), now);
-    let mut body = String::from(
-        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">",
-    );
+    let mut body =
+        String::from("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">");
     body.push_str("<title>敲门口</title></head><body><h1>已放行的地址</h1><ul>");
     for grant in &listed {
         body.push_str(&format!(
@@ -2382,9 +2376,8 @@ fn knock_page(
             "<button name="revoke" value="all">撤销全部</button>"
             "</form></body></html>"#,
     );
-    let mut response: Reply = Response::new(Either::Right(Either::Left(Full::new(
-        Bytes::from(body),
-    ))));
+    let mut response: Reply =
+        Response::new(Either::Right(Either::Left(Full::new(Bytes::from(body)))));
     *response.status_mut() = StatusCode::OK;
     response
 }
@@ -2543,9 +2536,7 @@ fn strip_gately_cookies(headers: &mut HeaderMap, forward_login: bool) {
             return false;
         }
         forward_login
-            || !(name.starts_with("gately_site_")
-                || name == "gately_sso"
-                || name == "gately_totp")
+            || !(name.starts_with("gately_site_") || name == "gately_sso" || name == "gately_totp")
     };
     let mut rebuilt: Vec<HeaderValue> = Vec::new();
     let mut touched = false;
@@ -2557,19 +2548,23 @@ fn strip_gately_cookies(headers: &mut HeaderMap, forward_login: bool) {
             .split(';')
             .map(str::trim)
             .filter(|pair| {
-                !pair.is_empty()
-                    && pair
-                        .split_once('=')
-                        .is_none_or(|(name, _)| keep(name))
+                !pair.is_empty() && pair.split_once('=').is_none_or(|(name, _)| keep(name))
             })
             .collect();
-        if kept.len() != cookies.split(';').map(str::trim).filter(|p| !p.is_empty()).count() {
+        if kept.len()
+            != cookies
+                .split(';')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .count()
+        {
             touched = true;
         }
         if !kept.is_empty()
-            && let Ok(header) = HeaderValue::from_str(&kept.join("; ")) {
-                rebuilt.push(header);
-            }
+            && let Ok(header) = HeaderValue::from_str(&kept.join("; "))
+        {
+            rebuilt.push(header);
+        }
     }
     if !touched {
         return;

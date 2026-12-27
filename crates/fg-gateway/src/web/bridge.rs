@@ -312,11 +312,7 @@ fn compile_wp23_options(
     if site.basic_auth && site.users.is_empty() {
         errors.push(format!("site {label}: basicAuth 需要至少一个用户（users）"));
     }
-    if site.web_auth
-        && site.users.is_empty()
-        && !site.shared_users
-        && site.oauth_users.is_empty()
-    {
+    if site.web_auth && site.users.is_empty() && !site.shared_users && site.oauth_users.is_empty() {
         errors.push(format!(
             "site {label}: webAuth 需要至少一个用户（users）、开启共享用户（sharedUsers）或第三方登录允许列表（oauthUsers）"
         ));

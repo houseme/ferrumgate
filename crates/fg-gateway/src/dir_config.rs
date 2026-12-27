@@ -8,9 +8,9 @@ use std::{io::ErrorKind, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use fg_core::events::EventBus;
-use url::Url;
 use serde::Deserialize;
 use tokio::{fs, io::AsyncReadExt};
+use url::Url;
 
 use crate::acme::{AcmeConfig, Managed};
 use crate::config::{Config, Settings as LegacySettings, WebConfig, WebStartup};
@@ -58,8 +58,7 @@ async fn read_json<T: for<'de> Deserialize<'de>>(dir: &Path, name: &str) -> Resu
 
 /// Assembles the runtime config from a configuration directory. The legacy
 /// managed state is not used by the directory certificate provider.
-pub type AdminBridgeValidator =
-    std::sync::Arc<dyn Fn(&[&str]) -> Option<String> + Send + Sync>;
+pub type AdminBridgeValidator = std::sync::Arc<dyn Fn(&[&str]) -> Option<String> + Send + Sync>;
 
 pub(crate) async fn load(
     dir: &Path,
@@ -68,7 +67,15 @@ pub(crate) async fn load(
     web_auth_events: Option<&EventBus>,
     admin_bridge: Option<AdminBridgeValidator>,
 ) -> Result<Config> {
-    load_inner(dir, previous, false, web_auth_events, Some(managed), admin_bridge).await
+    load_inner(
+        dir,
+        previous,
+        false,
+        web_auth_events,
+        Some(managed),
+        admin_bridge,
+    )
+    .await
 }
 
 pub(crate) async fn check(dir: &Path) -> Result<Config> {
@@ -320,18 +327,20 @@ async fn load_inner(
                             .unwrap_or_else(|| "localhost".to_owned())
                     });
                     let scheme = if listener.tls { "https" } else { "http" };
-                    Url::parse(&format!("{scheme}://{rp_host}/")).ok().and_then(|origin| {
-                        crate::web::auth::passkey::SharedPasskeys::new(&origin)
-                            .map(|manager| {
-                                for user in &settings.auth_users {
-                                    if !user.passkeys.is_empty() {
-                                        manager.import(&user.name, &user.passkeys);
+                    Url::parse(&format!("{scheme}://{rp_host}/"))
+                        .ok()
+                        .and_then(|origin| {
+                            crate::web::auth::passkey::SharedPasskeys::new(&origin)
+                                .map(|manager| {
+                                    for user in &settings.auth_users {
+                                        if !user.passkeys.is_empty() {
+                                            manager.import(&user.name, &user.passkeys);
+                                        }
                                     }
-                                }
-                                std::sync::Arc::new(manager)
-                            })
-                            .ok()
-                    })
+                                    std::sync::Arc::new(manager)
+                                })
+                                .ok()
+                        })
                 })
                 .flatten();
             let inner = match web_auth_events {
@@ -412,12 +421,19 @@ fn oauth_providers(
     let mut providers = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for entry in &settings.oauth_providers {
-        let kind = ProviderKind::parse(&entry.kind)
-            .unwrap_or_else(|| panic!("oauth provider {} has an unknown kind {}", entry.key, entry.kind));
+        let kind = ProviderKind::parse(&entry.kind).unwrap_or_else(|| {
+            panic!(
+                "oauth provider {} has an unknown kind {}",
+                entry.key, entry.kind
+            )
+        });
         anyhow::ensure!(
             !entry.key.is_empty()
                 && !entry.key.contains(':')
-                && entry.key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+                && entry
+                    .key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
             "oauth provider keys must be [a-zA-Z0-9_-] ({})",
             entry.key
         );

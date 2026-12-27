@@ -220,10 +220,7 @@ impl SslState {
     /// WP-32 立即续期: drops the entry's failure record (the backoff
     /// window ends) and wakes the issuer loop.
     pub(crate) fn request_renew(&self, key: &str) -> bool {
-        self.failures
-            .lock()
-            .expect("failures 锁")
-            .remove(key);
+        self.failures.lock().expect("failures 锁").remove(key);
         match self.managed.as_ref() {
             Some(managed) => {
                 managed.request_renew();

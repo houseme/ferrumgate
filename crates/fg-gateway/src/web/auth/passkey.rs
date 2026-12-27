@@ -13,9 +13,8 @@ use anyhow::{Context, Result};
 use url::Url;
 use webauthn_rs::prelude::{
     AuthenticationResult, CreationChallengeResponse, Passkey, PasskeyAuthentication,
-    PasskeyRegistration,
-    PublicKeyCredential, RegisterPublicKeyCredential, RequestChallengeResponse, Uuid,
-    Webauthn, WebauthnBuilder,
+    PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential,
+    RequestChallengeResponse, Uuid, Webauthn, WebauthnBuilder,
 };
 
 /// Credentials per user (§3.4: 每用户最多 10 个).
@@ -169,8 +168,11 @@ impl SharedPasskeys {
                 (!excluded.is_empty()).then_some(excluded),
             )
             .map_err(|_| PasskeyError::Rejected)?;
-        self.registration
-            .insert(user.to_owned(), request.public_key.challenge.as_slice(), state);
+        self.registration.insert(
+            user.to_owned(),
+            request.public_key.challenge.as_slice(),
+            state,
+        );
         Ok(request)
     }
 
@@ -207,7 +209,10 @@ impl SharedPasskeys {
         if creds.is_empty() {
             return Err(PasskeyError::NotFound);
         }
-        let keys: Vec<Passkey> = creds.iter().map(|stored| stored.credential.clone()).collect();
+        let keys: Vec<Passkey> = creds
+            .iter()
+            .map(|stored| stored.credential.clone())
+            .collect();
         let (request, state) = self
             .webauthn
             .start_passkey_authentication(&keys)

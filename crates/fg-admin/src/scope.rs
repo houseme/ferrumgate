@@ -244,8 +244,7 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
         "/api/import/lucky" => return scope("import", Level::Write),
         // WP-25 第三方登录: the secret reveal endpoints always demand
         // the write scope, even though they answer a GET.
-        "/api/webservice/settings/secrets/oauth"
-        | "/api/webservice/settings/secrets/marker" => {
+        "/api/webservice/settings/secrets/oauth" | "/api/webservice/settings/secrets/marker" => {
             return scope("webservice", Level::Write);
         }
         _ => {}

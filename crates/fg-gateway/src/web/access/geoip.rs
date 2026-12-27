@@ -34,9 +34,7 @@ fn database_path(dir: &Path) -> PathBuf {
 }
 
 /// `GET /api/webservice/geoip` — presence, size and modification time.
-pub async fn geoip_status(
-    state: Arc<GeoIpAdminState>,
-) -> hyper::Response<axum::body::Body> {
+pub async fn geoip_status(state: Arc<GeoIpAdminState>) -> hyper::Response<axum::body::Body> {
     let path = database_path(&state.config_dir);
     let meta = std::fs::metadata(&path).ok();
     reply(
@@ -53,9 +51,7 @@ pub async fn geoip_status(
 
 /// `DELETE /api/webservice/geoip` — removes the file and the live
 /// database (the country filters then see no country and admit).
-pub async fn geoip_remove(
-    state: Arc<GeoIpAdminState>,
-) -> hyper::Response<axum::body::Body> {
+pub async fn geoip_remove(state: Arc<GeoIpAdminState>) -> hyper::Response<axum::body::Body> {
     match std::fs::remove_file(database_path(&state.config_dir)) {
         Ok(()) => {}
         Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => {}
@@ -128,10 +124,9 @@ fn import_bytes(state: &GeoIpAdminState, bytes: &[u8]) -> hyper::Response<axum::
     if payload.len() as u64 > MAX_DATABASE_BYTES {
         return error(StatusCode::PAYLOAD_TOO_LARGE, "解压后超过 256 MiB 上限");
     }
-    let temp = state.config_dir.join(format!(
-        "geoip.mmdb.new-{}",
-        std::process::id()
-    ));
+    let temp = state
+        .config_dir
+        .join(format!("geoip.mmdb.new-{}", std::process::id()));
     if let Err(failure) = std::fs::write(&temp, &payload) {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -141,7 +136,10 @@ fn import_bytes(state: &GeoIpAdminState, bytes: &[u8]) -> hyper::Response<axum::
     // 保存时校验可读，失败不覆盖已有文件（§3.3）。
     if let Err(reason) = fg_net::geoip::GeoIp::open(&temp) {
         let _ = std::fs::remove_file(&temp);
-        return error(StatusCode::BAD_REQUEST, &format!("数据库无法解析：{reason}"));
+        return error(
+            StatusCode::BAD_REQUEST,
+            &format!("数据库无法解析：{reason}"),
+        );
     }
     let path = database_path(&state.config_dir);
     if let Err(failure) = std::fs::rename(&temp, &path) {
@@ -162,7 +160,10 @@ fn import_bytes(state: &GeoIpAdminState, bytes: &[u8]) -> hyper::Response<axum::
     {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "数据库装载失败");
     }
-    reply(StatusCode::CREATED, json!({"ok": true, "bytes": payload.len()}))
+    reply(
+        StatusCode::CREATED,
+        json!({"ok": true, "bytes": payload.len()}),
+    )
 }
 
 /// `.mmdb` 原样、`.mmdb.gz` 解 gzip、`.tar.gz` 解 gzip 后取第一个
@@ -208,9 +209,7 @@ pub async fn geoip_lookup(
         query.split('&').find_map(|pair| {
             pair.split_once('=')
                 .filter(|(key, _)| *key == name)
-                .map(|(_, value)| {
-                    crate::web::auth::login_page::decode_percent(value, false)
-                })
+                .map(|(_, value)| crate::web::auth::login_page::decode_percent(value, false))
         })
     };
     let text = match param("ip") {
@@ -251,8 +250,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("fgnet-geoip-admin-{}-{name}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("fgnet-geoip-admin-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
     }
@@ -307,7 +306,10 @@ mod tests {
         let state = state_of(&dir);
         // A previous database file survives a failed import.
         std::fs::write(dir.join(DATABASE_FILE), b"old but valid-looking").expect("old file");
-        let (status, _) = block(geoip_upload(state.clone(), Bytes::from_static(b"not a database at all")));
+        let (status, _) = block(geoip_upload(
+            state.clone(),
+            Bytes::from_static(b"not a database at all"),
+        ));
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(
             std::fs::read(dir.join(DATABASE_FILE)).expect("old file kept"),
@@ -330,12 +332,17 @@ mod tests {
         let dir = temp_dir("lookup");
         let state = state_of(&dir);
         // 内网 addresses never reach a database.
-        let (status, value) = block(geoip_lookup(state.clone(), Some("ip=192.168.1.5".to_owned())));
+        let (status, value) = block(geoip_lookup(
+            state.clone(),
+            Some("ip=192.168.1.5".to_owned()),
+        ));
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["locality"], "内网");
         // No database loaded: present=false, no network touched.
-        let (status, value) =
-            block(geoip_lookup(state.clone(), Some("ip=8.8.8.8&lang=zh-CN".to_owned())));
+        let (status, value) = block(geoip_lookup(
+            state.clone(),
+            Some("ip=8.8.8.8&lang=zh-CN".to_owned()),
+        ));
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["present"], false);
         // Bad addresses and missing parameters are client errors.

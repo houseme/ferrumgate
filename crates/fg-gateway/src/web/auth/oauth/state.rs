@@ -199,8 +199,8 @@ mod tests {
 }
 #[test]
 fn debug_state_roundtrip_with_encoded_dot() {
-    use crate::web::auth::oauth::state::{sign_state, verify_state, OAuthState};
     use crate::web::auth::login_page::decode_percent;
+    use crate::web::auth::oauth::state::{OAuthState, sign_state, verify_state};
     let secret = b"oauth-secret";
     let state = OAuthState {
         provider: "github".to_owned(),
@@ -227,5 +227,8 @@ fn debug_state_roundtrip_with_encoded_dot() {
     let decoded = decode_percent(&encoded, false);
     println!("decoded: {decoded}");
     assert_eq!(decoded, signed, "percent round-trip");
-    assert!(verify_state(secret, &decoded).is_some(), "verify after decode");
+    assert!(
+        verify_state(secret, &decoded).is_some(),
+        "verify after decode"
+    );
 }

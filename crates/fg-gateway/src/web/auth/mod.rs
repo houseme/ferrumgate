@@ -151,18 +151,12 @@ impl Authenticator {
     /// (WP-25 后台登录免认证): the site auth accepts a live management
     /// session's `gately_admin` cookie as `gately:<username>`. Called
     /// once at startup by the management plane.
-    pub fn attach_admin_bridge(
-        &self,
-        validator: crate::dir_config::AdminBridgeValidator,
-    ) {
+    pub fn attach_admin_bridge(&self, validator: crate::dir_config::AdminBridgeValidator) {
         let _ = self.admin_bridge.set(validator);
     }
 
     /// Attaches the shared-user passkey manager (WP-25 `passkeyLogin`).
-    pub fn with_passkeys(
-        mut self,
-        passkeys: std::sync::Arc<passkey::SharedPasskeys>,
-    ) -> Self {
+    pub fn with_passkeys(mut self, passkeys: std::sync::Arc<passkey::SharedPasskeys>) -> Self {
         self.passkeys = Some(passkeys);
         self
     }
@@ -216,17 +210,17 @@ impl Authenticator {
         let Ok(bytes) = std::fs::read(&path) else {
             return;
         };
-        let Ok(mut config) = serde_json::from_slice::<crate::web::model::FileConfig>(&bytes)
-        else {
+        let Ok(mut config) = serde_json::from_slice::<crate::web::model::FileConfig>(&bytes) else {
             return;
         };
         let mut changed = false;
         for entry in &mut config.settings.auth_users {
             if let Some(hash) = overrides.get(&entry.name)
-                && entry.password != *hash {
-                    entry.password.clone_from(hash);
-                    changed = true;
-                }
+                && entry.password != *hash
+            {
+                entry.password.clone_from(hash);
+                changed = true;
+            }
             if let Some(passkeys) = &self.passkeys {
                 let exported = passkeys.export(&entry.name);
                 // 全部删除后的空导出同样要写回（否则已删除的凭据会在
@@ -392,8 +386,7 @@ impl Authenticator {
     /// window?
     pub fn basic_trusted(&self, scope: &str, user: &str, pass: &str) -> bool {
         let key = trust::BasicTrustCache::key(&self.secret, scope, user, pass);
-        self.basic_trust
-            .trusted(&key, std::time::Instant::now())
+        self.basic_trust.trusted(&key, std::time::Instant::now())
     }
 
     /// WP-25 信任已登录用户: does this request carry a Gately-issued
@@ -524,26 +517,27 @@ impl Authenticator {
         credential_digests.iter().any(|digest| {
             let message = format!("{digest}\n{expires}");
             let expected = hmac::sign(&key, message.as_bytes());
-            let expected_hex: String =
-                expected.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+            let expected_hex: String = expected
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
             tag.len() == expected_hex.len()
                 && bool::from(tag.as_bytes().ct_eq(expected_hex.as_bytes()))
         })
     }
 
     /// One cookie value from the request (the first match wins).
-    fn cookie_value_of<'a>(
-        headers: &'a hyper::HeaderMap,
-        name: &str,
-    ) -> Option<&'a str> {
+    fn cookie_value_of<'a>(headers: &'a hyper::HeaderMap, name: &str) -> Option<&'a str> {
         headers
             .get_all(hyper::header::COOKIE)
             .iter()
             .filter_map(|value| value.to_str().ok())
             .find_map(|cookies| {
-                cookies.split(';').filter_map(|pair| pair.trim().split_once('=')).find_map(
-                    |(key, value)| (key == name).then_some(value),
-                )
+                cookies
+                    .split(';')
+                    .filter_map(|pair| pair.trim().split_once('='))
+                    .find_map(|(key, value)| (key == name).then_some(value))
             })
     }
 
@@ -605,7 +599,12 @@ impl Authenticator {
     /// WP-26 dual-stack knock probes: a 2-minute HMAC token binding the
     /// visitor's identity, the target address and the expiry (§3.4:
     /// 探测令牌 2 分钟).
-    pub fn sign_probe_token(&self, owner: &str, address: std::net::IpAddr, now: SystemTime) -> String {
+    pub fn sign_probe_token(
+        &self,
+        owner: &str,
+        address: std::net::IpAddr,
+        now: SystemTime,
+    ) -> String {
         use aws_lc_rs::hmac;
         let expires = now
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -637,11 +636,7 @@ impl Authenticator {
         let key = hmac::Key::new(hmac::HMAC_SHA256, &self.secret);
         for window in [now_secs, now_secs.saturating_sub(120)] {
             let expires = window + 120;
-            let message = format!(
-                "{}\n{}\n{expires}",
-                owner_expected.unwrap_or(""),
-                address
-            );
+            let message = format!("{}\n{}\n{expires}", owner_expected.unwrap_or(""), address);
             let tag = hmac::sign(&key, message.as_bytes());
             let expected: String = tag.as_ref().iter().map(|b| format!("{b:02x}")).collect();
             if expected == token {
@@ -714,12 +709,8 @@ impl Authenticator {
             // dispatcher wraps them in the bcrypt pool like the login.
             ("POST", "/passkey/login/begin") => self.passkey_login_begin(cx),
             ("POST", "/passkey/login/finish") => self.passkey_login_finish(site, cx),
-            ("POST", "/passkey/register/begin") => {
-                self.passkey_register_begin(cx)
-            }
-            ("POST", "/passkey/register/finish") => {
-                self.passkey_register_finish(cx)
-            }
+            ("POST", "/passkey/register/begin") => self.passkey_register_begin(cx),
+            ("POST", "/passkey/register/finish") => self.passkey_register_finish(cx),
             ("POST", "/passkey/remove") => self.passkey_remove(cx),
             // WP-25: the third-party flow — start issues the signed
             // state + PKCE and redirects to the provider, callback
@@ -872,11 +863,7 @@ impl Authenticator {
         };
         // The PKCE verifier is consumed together with the verification:
         // a replayed callback has no entry.
-        let verifier = self
-            .pkce
-            .lock()
-            .expect("pkce table")
-            .remove(&state_value);
+        let verifier = self.pkce.lock().expect("pkce table").remove(&state_value);
         let Some(state) = crate::web::auth::oauth::state::verify_state(&self.secret, &state_value)
         else {
             return login_page::page_reply(&page, Some("回调签名无效"), false, cx.host, "/");
@@ -924,7 +911,11 @@ impl Authenticator {
         }
         // Ticket bound to the origin; the origin site's /oauth/finish
         // redeems it for a site session.
-        let ticket = self.tickets.issue(&format!("{}:{primary}", provider.key), &state.origin, SystemTime::now());
+        let ticket = self.tickets.issue(
+            &format!("{}:{primary}", provider.key),
+            &state.origin,
+            SystemTime::now(),
+        );
         let target = format!(
             "{}{AUTH_PATH}/oauth/finish?ticket={ticket}&next={}",
             state.origin.trim_end_matches('/'),
@@ -958,7 +949,9 @@ impl Authenticator {
                 "/",
             );
         };
-        let Some(identity) = self.tickets.redeem(&ticket, &format!("https://{}", cx.host), SystemTime::now())
+        let Some(identity) =
+            self.tickets
+                .redeem(&ticket, &format!("https://{}", cx.host), SystemTime::now())
         else {
             return login_page::page_reply(
                 &LoginPage {
@@ -1026,15 +1019,20 @@ impl Authenticator {
         let Some(user) = self.shared.iter().find(|user| user.name == form.username) else {
             // Unknown users cost one bcrypt verification too (timing),
             // then share the login failure counter.
-            let _ = bcrypt::verify(&form.password, "$2b$04$eICVqSzojhQCO3YgsQyCneQZ9nyXKk1MfhH5IUuNdyUqKCmMfvtZ2");
-            self.reserve.record_failure(cx.source, std::time::Instant::now());
+            let _ = bcrypt::verify(
+                &form.password,
+                "$2b$04$eICVqSzojhQCO3YgsQyCneQZ9nyXKk1MfhH5IUuNdyUqKCmMfvtZ2",
+            );
+            self.reserve
+                .record_failure(cx.source, std::time::Instant::now());
             return generic("unknown user");
         };
-        let totp_ok = !user.has_totp()
-            || self.verify_totp(&user.totp_secret, &form.code, unix_seconds_now());
+        let totp_ok =
+            !user.has_totp() || self.verify_totp(&user.totp_secret, &form.code, unix_seconds_now());
         let current_ok = bcrypt::verify(&form.password, &user.password).unwrap_or(false);
         if !totp_ok || !current_ok {
-            self.reserve.record_failure(cx.source, std::time::Instant::now());
+            self.reserve
+                .record_failure(cx.source, std::time::Instant::now());
             return generic("current credentials rejected");
         }
         if let Err(error) =
@@ -1042,7 +1040,10 @@ impl Authenticator {
         {
             return generic(&error.to_string());
         }
-        if !self.cooldown.can_change(&user.name, std::time::Instant::now()) {
+        if !self
+            .cooldown
+            .can_change(&user.name, std::time::Instant::now())
+        {
             return generic("修改过于频繁，请稍后再试");
         }
         // The change itself is the runtime override below (the durable
@@ -1059,16 +1060,11 @@ impl Authenticator {
             .lock()
             .expect("password overrides")
             .insert(user.name.clone(), new_hash.clone());
-        self.cooldown.mark_changed(&user.name, std::time::Instant::now());
+        self.cooldown
+            .mark_changed(&user.name, std::time::Instant::now());
         self.persist_shared_changes();
         tracing::info!(user = %user.name, source = %cx.source, "self-service password changed");
-        login_page::page_reply(
-            &page,
-            Some("密码已修改，请重新登录"),
-            false,
-            cx.host,
-            "/",
-        )
+        login_page::page_reply(&page, Some("密码已修改，请重新登录"), false, cx.host, "/")
     }
 
     /// Passkey JSON helpers: the endpoints exchange small JSON bodies.
@@ -1093,17 +1089,19 @@ impl Authenticator {
             return Self::passkey_json_reply(400, serde_json::json!({"error": "bad body"}));
         };
         let Some(username) = form["username"].as_str() else {
-            return Self::passkey_json_reply(400, serde_json::json!({"error": "username required"}));
+            return Self::passkey_json_reply(
+                400,
+                serde_json::json!({"error": "username required"}),
+            );
         };
         match passkeys.begin_login(username) {
             Ok(challenge) => Self::passkey_json_reply(
                 200,
                 serde_json::to_value(challenge).unwrap_or_else(|_| serde_json::json!({})),
             ),
-            Err(error) => Self::passkey_json_reply(
-                400,
-                serde_json::json!({"error": error.to_string()}),
-            ),
+            Err(error) => {
+                Self::passkey_json_reply(400, serde_json::json!({"error": error.to_string()}))
+            }
         }
     }
 
@@ -1114,23 +1112,32 @@ impl Authenticator {
         let Ok(form) = serde_json::from_slice::<serde_json::Value>(cx.body) else {
             return Self::passkey_json_reply(400, serde_json::json!({"error": "bad body"}));
         };
-        let (Some(username), Some(challenge)) = (
-            form["username"].as_str(),
-            form["challenge"].as_str(),
-        ) else {
-            return Self::passkey_json_reply(400, serde_json::json!({"error": "username + challenge required"}));
+        let (Some(username), Some(challenge)) =
+            (form["username"].as_str(), form["challenge"].as_str())
+        else {
+            return Self::passkey_json_reply(
+                400,
+                serde_json::json!({"error": "username + challenge required"}),
+            );
         };
         let Ok(proof) = serde_json::from_value::<webauthn_rs::prelude::PublicKeyCredential>(
             form["proof"].clone(),
         ) else {
-            return Self::passkey_json_reply(400, serde_json::json!({"error": "proof not parseable"}));
+            return Self::passkey_json_reply(
+                400,
+                serde_json::json!({"error": "proof not parseable"}),
+            );
         };
         // A failed proof counts toward the login failure reserve (same
         // limiter as passwords).
         let outcome = passkeys.finish_login(username, challenge, &proof);
         if outcome.is_err() {
-            self.reserve.record_failure(cx.source, std::time::Instant::now());
-            return Self::passkey_json_reply(401, serde_json::json!({"error": "verification failed"}));
+            self.reserve
+                .record_failure(cx.source, std::time::Instant::now());
+            return Self::passkey_json_reply(
+                401,
+                serde_json::json!({"error": "verification failed"}),
+            );
         }
         // The proof verified: issue a site session for the shared user.
         let session = session::issue(
@@ -1164,21 +1171,39 @@ impl Authenticator {
         body: &serde_json::Value,
     ) -> Result<String, AuthPathReply> {
         let Some(username) = body["username"].as_str() else {
-            return Err(Self::passkey_json_reply(400, serde_json::json!({"error": "username required"})));
+            return Err(Self::passkey_json_reply(
+                400,
+                serde_json::json!({"error": "username required"}),
+            ));
         };
         let Some(password) = body["password"].as_str() else {
-            return Err(Self::passkey_json_reply(400, serde_json::json!({"error": "password required"})));
+            return Err(Self::passkey_json_reply(
+                400,
+                serde_json::json!({"error": "password required"}),
+            ));
         };
         let Some(user) = self.shared.iter().find(|user| user.name == username) else {
-            self.reserve.record_failure(source, std::time::Instant::now());
-            return Err(Self::passkey_json_reply(401, serde_json::json!({"error": "verification failed"})));
+            self.reserve
+                .record_failure(source, std::time::Instant::now());
+            return Err(Self::passkey_json_reply(
+                401,
+                serde_json::json!({"error": "verification failed"}),
+            ));
         };
         let current_ok = bcrypt::verify(password, &user.password).unwrap_or(false);
         let totp_ok = !user.has_totp()
-            || self.verify_totp(&user.totp_secret, body["code"].as_str().unwrap_or(""), unix_seconds_now());
+            || self.verify_totp(
+                &user.totp_secret,
+                body["code"].as_str().unwrap_or(""),
+                unix_seconds_now(),
+            );
         if !current_ok || !totp_ok {
-            self.reserve.record_failure(source, std::time::Instant::now());
-            return Err(Self::passkey_json_reply(401, serde_json::json!({"error": "verification failed"})));
+            self.reserve
+                .record_failure(source, std::time::Instant::now());
+            return Err(Self::passkey_json_reply(
+                401,
+                serde_json::json!({"error": "verification failed"}),
+            ));
         }
         Ok(username.to_owned())
     }
@@ -1199,10 +1224,9 @@ impl Authenticator {
                 200,
                 serde_json::to_value(challenge).unwrap_or_else(|_| serde_json::json!({})),
             ),
-            Err(error) => Self::passkey_json_reply(
-                400,
-                serde_json::json!({"error": error.to_string()}),
-            ),
+            Err(error) => {
+                Self::passkey_json_reply(400, serde_json::json!({"error": error.to_string()}))
+            }
         }
     }
 
@@ -1223,14 +1247,16 @@ impl Authenticator {
                 form["proof"].clone(),
             ),
         ) else {
-            return Self::passkey_json_reply(400, serde_json::json!({"error": "challenge + proof required"}));
+            return Self::passkey_json_reply(
+                400,
+                serde_json::json!({"error": "challenge + proof required"}),
+            );
         };
         match passkeys.finish_registration(&username, challenge, &proof) {
             Ok(()) => Self::passkey_json_reply(200, serde_json::json!({"status": "ok"})),
-            Err(error) => Self::passkey_json_reply(
-                400,
-                serde_json::json!({"error": error.to_string()}),
-            ),
+            Err(error) => {
+                Self::passkey_json_reply(400, serde_json::json!({"error": error.to_string()}))
+            }
         }
     }
 
@@ -1266,19 +1292,18 @@ impl Authenticator {
     /// instead of reading the snapshot's hash directly).
     pub fn effective_shared_password(&self, name: &str) -> Option<String> {
         let overrides = self.password_overrides.lock().expect("password overrides");
-        overrides
-            .get(name)
-            .cloned()
-            .or_else(|| self.shared.iter().find(|user| user.name == name).map(|u| u.password.clone()))
+        overrides.get(name).cloned().or_else(|| {
+            self.shared
+                .iter()
+                .find(|user| user.name == name)
+                .map(|u| u.password.clone())
+        })
     }
 
     /// Runs `work` against the shared-user list with the runtime
     /// password overrides applied (self-service changes take effect for
     /// verification immediately, before the durable save).
-    fn with_password_overrides<T>(
-        &self,
-        work: impl FnOnce(&[AuthUser]) -> T,
-    ) -> T {
+    fn with_password_overrides<T>(&self, work: impl FnOnce(&[AuthUser]) -> T) -> T {
         let overrides = self.password_overrides.lock().expect("password overrides");
         if overrides.is_empty() {
             return work(&self.shared);
@@ -1490,8 +1515,13 @@ impl Authenticator {
         if self.shared.iter().any(|u| u.name == user)
             && let Some(parent) = shared::sso_for(&self.sso_domains, host)
         {
-            let sso_value =
-                self.issue_session(user, host, Scope::Sso(parent.clone()), fingerprint, SystemTime::now());
+            let sso_value = self.issue_session(
+                user,
+                host,
+                Scope::Sso(parent.clone()),
+                fingerprint,
+                SystemTime::now(),
+            );
             cookies.push((
                 crate::web::auth::SSO_COOKIE.to_owned(),
                 format!(
