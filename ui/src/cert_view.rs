@@ -21,6 +21,18 @@ const DOMAIN_PREVIEW: usize = 6;
 const SAN_PAGE_SIZE: usize = 20;
 const MAX_LOCAL_DEPLOY_TARGETS: usize = 16;
 const CERTIFICATES_PATH: &str = "api/ssl/certs";
+
+/// WP-32 立即续期: the entry's renew endpoint, rejecting unsafe keys.
+fn renew_path(key: &str) -> Option<String> {
+    (!key.is_empty()
+        && key.len() <= 64
+        && key != "."
+        && key != ".."
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')))
+    .then(|| format!("{CERTIFICATES_PATH}/{key}/renew"))
+}
 const CERTIFICATES_UNAVAILABLE: &str = "此实例未提供证书条目接口。";
 const RENEWAL_SETTINGS_PATH: &str = "api/ssl/settings";
 
@@ -707,6 +719,15 @@ pub fn CertView(administrator: bool) -> impl IntoView {
         )
     };
     refresh();
+    // WP-32 立即续期: a row-level renew bumps the tick and the page
+    // re-reads the entries.
+    let renew_reload = RwSignal::new(0u32);
+    Effect::new(move |_| {
+        let tick = renew_reload.get();
+        if tick != 0 {
+            refresh();
+        }
+    });
 
     view! {
         <section class="overview configuration-view cert-view" aria-labelledby="cert-heading">
@@ -757,7 +778,7 @@ pub fn CertView(administrator: bool) -> impl IntoView {
                     if list.certs.is_empty() {
                         status("暂无证书条目。").into_any()
                     } else {
-                        certificate_table(&list.certs, matched.as_deref().unwrap_or_default(), requested, certificates, administrator.then_some(selected_rotation), deployment)
+                        certificate_table(&list.certs, matched.as_deref().unwrap_or_default(), requested, certificates, administrator.then_some(selected_rotation), deployment, renew_reload)
                     }
                 })))}
             </section>
@@ -878,6 +899,7 @@ fn certificate_table(
     snapshot: RwSignal<Option<CertList>>,
     selection: Option<RwSignal<Option<(String, String)>>>,
     deployment_editor: Option<deployment::Editor>,
+    renew_reload: RwSignal<u32>,
 ) -> AnyView {
     if matching.is_empty() {
         return status("没有匹配的证书。").into_any();
@@ -909,6 +931,8 @@ fn certificate_table(
             let deployment = cert.local_deployment.as_ref().and_then(LocalDeployment::label);
             let target_results = cert.local_deployment.as_ref().and_then(LocalDeployment::target_results);
             let enabled = cert.enable;
+            let renew = (matches!(cert.source, Source::Acme)).then(|| cert.key.clone());
+            let renew_key = renew.clone().unwrap_or_default();
             let rotate = selection
                 .zip(rotation::eligible(certificates, index))
                 .map(|(selection, key)| {
@@ -947,6 +971,24 @@ fn certificate_table(
                         {if enabled { "已启用" } else { "已停用" }}
                     </span>
                         {automation}
+                        {renew.map(|_| {
+                            let reload = renew_reload;
+                            view! {
+                                <button type="button" class="quiet"
+                                    on:click=move |_| {
+                                        let Some(path) = renew_path(&renew_key) else { return };
+                                        spawn_local(async move {
+                                            let _ = api::post::<serde_json::Value>(
+                                                &path,
+                                                &serde_json::json!({}),
+                                            ).await;
+                                            reload.set(reload.get_untracked().wrapping_add(1));
+                                        });
+                                    }>
+                                    "立即续期"
+                                </button>
+                            }
+                        })}
                         {deployment.map(|label| view! { <div class="help">{label}</div> })}
                         {target_results.map(|results| view! {
                             <details class="help">
@@ -1056,6 +1098,17 @@ fn status(message: &'static str) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renew_paths_accept_only_safe_keys() {
+        assert_eq!(
+            renew_path("le-1"),
+            Some("api/ssl/certs/le-1/renew".into())
+        );
+        for invalid in ["", "x/y", "..", "x?y", "键"] {
+            assert_eq!(renew_path(invalid), None, "{invalid} must be rejected");
+        }
+    }
 
     #[test]
     fn local_deployment_label_distinguishes_checks_from_configuration_changes() {

@@ -15,7 +15,8 @@ const GEOIP_PATH: &str = "api/webservice/geoip";
 fn safe_segment(key: &str) -> Option<&str> {
     (!key.is_empty()
         && key.len() <= 64
-        && !key.starts_with('.')
+        && key != "."
+        && key != ".."
         && key
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')))
@@ -604,7 +605,7 @@ mod tests {
             list_enable_path("feeds"),
             Some("api/webservice/iplists/feeds/enable".into())
         );
-        for invalid in ["", "x/y", "..", "x?y", "x#y", "键", "a b"] {
+        for invalid in ["", "x/y", "..", ".", "x?y", "x#y", "键", "a b"] {
             assert_eq!(list_path(invalid), None, "{invalid} must be rejected");
         }
         assert_eq!(list_path(&"x".repeat(65)), None);
