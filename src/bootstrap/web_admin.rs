@@ -549,7 +549,7 @@ fn update_auth_options(
         let target = sites
             .iter()
             .find(|candidate| candidate.key == site)
-            .ok_or_else(|| routes::Failure::Api(StatusCode::NOT_FOUND, "site does not exist"))?;
+            .ok_or(routes::Failure::Api(StatusCode::NOT_FOUND, "site does not exist"))?;
         (
             SiteAuthOptions {
                 auth_optional: Some(target.auth_optional),
