@@ -1593,6 +1593,7 @@ impl ManagementService {
                 && module_status.1.contains("portforward"))
             .then_some(listener_preflight::check_combined as fg_admin::CombinedListenerCheck),
         };
+        let web_geoip = ready.web_geoip.clone();
         let admin = fg_admin::SystemRoutes {
             config_dir: directory.clone(),
             modules: module_status,
@@ -1605,7 +1606,37 @@ impl ManagementService {
             } else {
                 crate::publicip::clock_lookup(settings.subscribe())?
             },
-            module_selfchecks: modules.module_selfchecks(),
+            module_selfchecks: modules.module_selfchecks().map(|module_checks| {
+                // WP-17: the GeoIP database state rides the self-check
+                // (loaded/missing from the shared holder, size included).
+                let geoip = web_geoip.clone();
+                Arc::new(move || {
+                    let module_checks = module_checks.clone();
+                    let geoip = geoip.clone();
+                    let fut: std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Vec<fg_core::check::CheckResult>> + Send>,
+                    > = Box::pin(async move {
+                        let mut results = module_checks().await;
+                        let mut result = fg_core::check::CheckResult::info("geoip.database");
+                        let mut params = std::collections::BTreeMap::new();
+                        match geoip.as_ref().and_then(|holder| holder.get()) {
+                            Some(geo) => {
+                                result.status = fg_core::check::Status::Ok;
+                                params.insert("state", "loaded".to_owned());
+                                params.insert("database", format!("{}", geo.database_bytes()));
+                            }
+                            None => {
+                                result.status = fg_core::check::Status::Info;
+                                params.insert("state", "not-loaded".to_owned());
+                            }
+                        }
+                        result.params = params;
+                        results.push(result);
+                        results
+                    });
+                    fut
+                }) as fg_admin::ModuleSelfchecks
+            }),
             onboarding_store: store.clone(),
             hold,
             admin_listen,

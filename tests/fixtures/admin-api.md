@@ -87,6 +87,8 @@
 | PUT | `/api/webservice/listeners/{key}/sites` | Replace the sites on a Web listener | webservice:write |
 | PUT | `/api/webservice/listeners/{key}/sites/{site}/auth-options` | Toggle a site's authentication options | webservice:write |
 | POST | `/api/webservice/sites/batch` | Update multiple sites | webservice:write |
+| GET | `/api/webservice/cache` | Show a site's response-cache stats | webservice:read |
+| POST | `/api/webservice/cache/purge` | Purge a site's response cache | webservice:write |
 | GET | `/api/webservice/settings` | Get Web settings | webservice:read |
 | PUT | `/api/webservice/settings` | Update Web settings | webservice:write |
 | GET | `/api/webservice/settings/secrets/oauth` | Reveal the OAuth client secrets | webservice:write |

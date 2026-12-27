@@ -15,6 +15,8 @@ pub const MAX_DATABASE_BYTES: u64 = 256 * 1024 * 1024;
 /// An opened MaxMind database answering ISO country codes.
 pub struct GeoIp {
     reader: Reader<Vec<u8>>,
+    /// The database file size at open time.
+    loaded_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +54,13 @@ impl GeoIp {
         }
         let reader = Reader::open_readfile(path)
             .map_err(|error| GeoIpError::Unreadable(format!("{error}")))?;
-        Ok(Self { reader })
+        let loaded_bytes = std::fs::metadata(path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        Ok(Self {
+            reader,
+            loaded_bytes,
+        })
     }
 
     /// The ISO country code for the address; private/link-local and
@@ -68,6 +76,12 @@ impl GeoIp {
             .country
             .and_then(|country| country.iso_code)
             .map(str::to_owned)
+    }
+
+    /// The loaded database size in bytes (the database file size at
+    /// open time).
+    pub fn database_bytes(&self) -> u64 {
+        self.loaded_bytes
     }
 
     /// WP-26 归属地查询: country, province and city for the address;
