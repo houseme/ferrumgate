@@ -406,6 +406,79 @@ impl Backend {
     }
 }
 
+
+/// WP-23 出站 PROXY v2: the 16-byte fixed header followed by the
+/// address sequence — signature, version+command (0x21 = v2 PROXY),
+/// family+protocol, the address length, then source and destination
+/// addresses and ports. The visitor is the source, the backend the
+/// destination. Non-IP transports have no representation here (the
+/// compiled site options forbid them together with SNI-from-host).
+pub fn proxy_v2_header(
+    source: std::net::SocketAddr,
+    destination: std::net::SocketAddr,
+) -> Vec<u8> {
+    const SIGNATURE: [u8; 12] = [
+        0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
+    ];
+    let (family_protocol, address_len) = match (source, destination) {
+        (std::net::SocketAddr::V4(_), std::net::SocketAddr::V4(_)) => (0x11_u8, 4_u16),
+        _ => (0x21, 16),
+    };
+    let to_bytes = |address: &std::net::SocketAddr| match address {
+        std::net::SocketAddr::V4(v4) => v4.ip().octets().to_vec(),
+        std::net::SocketAddr::V6(v6) => v6.ip().octets().to_vec(),
+    };
+    let mut header = Vec::with_capacity(16 + usize::from(address_len) * 2 + 4);
+    header.extend_from_slice(&SIGNATURE);
+    header.push(0x21);
+    header.push(family_protocol);
+    header.extend_from_slice(&(address_len * 2).to_be_bytes());
+    header.extend_from_slice(&to_bytes(&source));
+    header.extend_from_slice(&to_bytes(&destination));
+    header.extend_from_slice(&source.port().to_be_bytes());
+    header.extend_from_slice(&destination.port().to_be_bytes());
+    header
+}
+
+#[cfg(test)]
+mod proxy_v2_tests {
+    use super::proxy_v2_header;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn ipv4_header_carries_the_wire_sequence() {
+        let header = proxy_v2_header(
+            "198.51.100.7:51000".parse::<SocketAddr>().expect("source"),
+            "203.0.113.9:80".parse::<SocketAddr>().expect("target"),
+        );
+        // 16 fixed + 8 addresses + 4 ports = 28 bytes.
+        assert_eq!(header.len(), 28);
+        assert_eq!(&header[..12], &[
+            0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
+        ]);
+        assert_eq!(&header[12..14], &[0x21, 0x11], "v2 PROXY over TCP/IPv4");
+        assert_eq!(&header[14..16], &[0x00, 0x08], "8 bytes of addresses");
+        assert_eq!(&header[16..20], &[198, 51, 100, 7], "source address");
+        assert_eq!(&header[20..24], &[203, 0, 113, 9], "destination address");
+        assert_eq!(&header[24..26], &[0xC7, 0x38], "51000");
+        assert_eq!(&header[26..28], &[0x00, 0x50], "80");
+    }
+
+    #[test]
+    fn ipv6_header_widens_the_address_block() {
+        let header = proxy_v2_header(
+            "[2001:db8::5]:42000".parse::<SocketAddr>().expect("source"),
+            "[2001:db8::9]:443".parse::<SocketAddr>().expect("target"),
+        );
+        assert_eq!(header.len(), 52);
+        assert_eq!(&header[12..14], &[0x21, 0x21], "v2 PROXY over TCP/IPv6");
+        assert_eq!(&header[14..16], &[0x00, 0x20], "32 bytes of addresses");
+        assert_eq!(&header[16..32], &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5]);
+        assert_eq!(&header[48..50], &[0xA4, 0x10], "42000");
+        assert_eq!(&header[50..52], &[0x01, 0xBB], "443");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
