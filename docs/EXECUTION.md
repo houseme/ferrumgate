@@ -6459,6 +6459,8 @@ RUST_TEST_THREADS=2 cargo test --workspace --locked --offline --no-fail-fast --j
 - ACME 验收演练（2026-12-27 收尾）：本地 Pebble 全量 22 项签发验收通过（`cargo test --test gateway -- --ignored`，HTTP-01/DNS-01/Wildcard/EAB/订单恢复/CSR 与密钥复用/曲线轮换/短期档/IP 证书/IPv6 证书/到期恢复全部绿）；真实 CA 连通性核实——Let's Encrypt staging 与 production directory 均 200（生产签发演练仍需用户自备域名与 DNS 凭据，属账号资产非代码缺口）。管理台 UI 说明：ui/ 为 Leptos CSR（fg-ui，非 Vue），订阅/GeoIP/分享/认证范围的界面增量属 WP-29/86 前端工作包，待其会话推进。
 - fg-ui 界面增量（961276e、8f51f18、3ebe92f）：管理台新增「访问控制」页——订阅 IP 列表（列表/创建/启用/刷新/删除，路径键与 web_view 同约定单段校验）、GeoIP 数据库（状态摘要/URL 下载导入/删除）、分享链接（列表/创建/删除 + 由令牌合成完整访客地址 `域名+前缀?_gs=令牌`）；证书页 ACME 条目增「立即续期」按钮（POST renew 后重读表格）；路径键构造器拒绝 `.`/`..` 穿越段。宿主与 wasm32 构建零警告，487 项 ui 测试全绿。
 - 站点认证选项端点与站点开关（1c776ea、8972721）：PUT /api/webservice/listeners/{key}/sites/{site}/auth-options 切换 authOptional/trustAuthUsers/trustBackendAuth/passAuthCookies/adminPass，按计划约束校验（认证范围要求站点开启认证、Cookie 转发与信任标记要求关闭认证）；站点摘要携全部开关；Leptos 站点表渲染开关单元（管理员可见，按 webAuth 分组切换，成功重读）。集成测试钉住权限分界、两个方向的约束、持久化与未知站点 404。
-- 尚余：OAuth 提供方设置面板（webservice 设置编辑面，后端 GET/PUT 已就绪）、生产 CA 签发演练（需用户域名与 DNS 凭据）。WP-25/26/31/32/39 计划内部项全部完成。
+- OAuth 提供方设置面板（4f6d325）：Web 服务页新增「第三方登录」面板——提供方清单（键/名称/类型/ClientId/密钥状态/Issuer）随设置往返渲染，回调基址经部分更新保存（其余设置保持存量），管理员按需揭示客户密钥明文（写权限域端点）；round-trip 解析与提供方约束（oidc https issuer、键形状、必填凭据）由单测钉住。宿主与 wasm32 构建零警告，491 项 ui 测试全绿。
+- 尚余：生产 CA 签发演练（需用户域名与 DNS 凭据，账号资产）。WP-25/26/31/32/39 计划内部项（含管理台界面）全部完成。
+
 
 
