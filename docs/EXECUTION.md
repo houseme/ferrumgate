@@ -6468,7 +6468,8 @@ RUST_TEST_THREADS=2 cargo test --workspace --locked --offline --no-fail-fast --j
 - 缓存 stats/purge 端点（dab5e64、0d44801）：CacheAdmin 经 ManagementReady 管理面（代际切换重注册整组活体缓存、清退陈旧集）——GET /api/webservice/cache?listener=&site= 回答 stats 快照（enabled/entries/bytes/maxBytes），POST /api/webservice/cache/purge 按站点全清或按路径清除并返回删除数与清后状态；未知站点/无活体缓存 404。CacheAdmin 单测钉住跨监听器/跨站点/未知站点隔离与按监听器代际重注册。519 lib + 125 e2e 全绿、Clippy 零警告。
 - WP-28 五步收尾流水线接入活体路径（952a685）：转发路径贯穿逐请求 Recorder——访问控制拒绝映射到 WP-28 拒绝种类（ban/ip-list/deny-list/knock/country，detail 区分 knock/denyList）、认证身份落 Recorder（信任凭据标记随 trusted_request/backend_trusted、adminPass 记为管理管理员）、响应状态经 outcome_status 回填；响应头时刻构建 FinishCtx（访客库/访问日志接收器/路径探测钩子自锁克隆 + GeoIP 查询闭包）并执行 finish_request 五步（访客审计/访问日志/路径探测上报/分钟与拓扑/Prometheus）。519 lib + 125 e2e 全绿、Clippy 零警告。
 - WP-17 GeoIP 自检覆盖（cd87bb5）：系统自检增 geoip.database 项——经 module_selfchecks 组合闭包（逐调用克隆 Arc 保持 Fn）读取共享 holder，已加载报 Ok + 数据库字节数（GeoIp 在 open 时记录文件大小），未加载报 Info not-loaded；admin_docs 快照随之刷新。
-- 尚余：生产 CA 签发演练（需用户域名与 DNS 凭据，账号资产）。WP-17/23/24/25/26/27/28/31/32/39 计划内部项（含管理台界面）全部完成——连接追踪、拓扑与访客审计的「待接」至此清偿。
+- 认证站点代理压缩放行（1639df3）：按计划「压缩的是最终内容（认证之后）」，gzip 门移除认证站点排除项（webAuth/basicAuth/sharedUsers/forwardAuth/trustAuthUsers），仅由站点压缩开关决定；内容防护（已有 Content-Encoding、SSE、方法、尺寸）不变。
+- 尚余：生产 CA 签发演练（需用户域名与 DNS 凭据，账号资产）、完整访客演示覆盖（前端演示包）。WP-17/23/24/25/26/27/28/31/32/39 计划内部项（含管理台界面）全部完成。
 
 
 
