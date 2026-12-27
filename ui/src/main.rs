@@ -1,5 +1,6 @@
 mod api;
 mod audit_view;
+mod access_view;
 mod backup_view;
 mod cert_view;
 mod changeset_view;
@@ -137,10 +138,11 @@ enum Route {
     ApiTokens,
     History,
     Audit,
+    AccessControl,
 }
 
 impl Route {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 25] = [
         Self::Overview,
         Self::Ddns,
         Self::Web,
@@ -165,6 +167,7 @@ impl Route {
         Self::ApiTokens,
         Self::History,
         Self::Audit,
+        Self::AccessControl,
     ];
 
     fn path(self) -> &'static str {
@@ -193,6 +196,7 @@ impl Route {
             Self::ApiTokens => "#/api-tokens",
             Self::History => "#/history",
             Self::Audit => "#/audit",
+            Self::AccessControl => "#/access-control",
         }
     }
 
@@ -222,6 +226,7 @@ impl Route {
             Self::ApiTokens => ("API 令牌", "API tokens"),
             Self::History => ("配置历史", "Configuration history"),
             Self::Audit => ("操作审计", "Audit log"),
+            Self::AccessControl => ("访问控制", "Access control"),
         };
         language.text(chinese, english)
     }
@@ -740,6 +745,7 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::System => view! { <system_view::SystemView administrator on_factor_changed nettools_enabled/> }.into_any(),
             Route::Backup => view! { <backup_view::BackupView administrator/> }.into_any(),
             Route::ApiDocs => view! { <openapi_view::OpenApiView/> }.into_any(),
+            Route::AccessControl => view! { <access_view::AccessView/> }.into_any(),
         }}
     }
 }
