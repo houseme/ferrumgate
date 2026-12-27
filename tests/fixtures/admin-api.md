@@ -95,6 +95,7 @@
 | POST | `/api/webservice/geoip/download` | Import a GeoIP database from a URL | webservice:write |
 | GET | `/api/geoip/lookup` | Look an IP up in the local GeoIP database | any valid token |
 | POST | `/api/webservice/geoip/upload` | Import a GeoIP database (.mmdb, .gz, .tar.gz) | webservice:write |
+| DELETE | `/api/webservice/users/{id}/passkeys/{cred}` | Delete a shared user's passkey | webservice:write |
 | GET | `/api/webservice/iplists` | List the subscription ip lists | webservice:read |
 | POST | `/api/webservice/iplists` | Create a subscription ip list | webservice:write |
 | PUT | `/api/webservice/iplists/{key}` | Replace a subscription ip list | webservice:write |

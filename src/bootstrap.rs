@@ -648,6 +648,7 @@ fn mount_directory_routes(
     portforward_readings: portforward_admin::RuntimeReadings,
     ip_lists: Option<std::sync::Arc<fg_net::ip_list::Registry>>,
     geoip: Option<std::sync::Arc<fg_net::geoip::GeoIpHolder>>,
+    passkey_admin: Option<std::sync::Arc<fg_gateway::PasskeyAdmin>>,
 ) -> ApiRouter {
     let router = nginx_import::mount(router, store.clone());
     let router = web_admin::mount(
@@ -728,6 +729,42 @@ fn mount_directory_routes(
                     StatusCode::BAD_REQUEST,
                     axum::Json(serde_json::json!({"error": "上传内容读取失败"})),
                 )),
+            }
+        },
+    );
+
+    // WP-25: the administrator removes a shared user's passkey in the
+    // gateway's live store (the authenticator persists the removal).
+    let router = router.route(
+        Method::DELETE,
+        "/api/webservice/users/{id}/passkeys/{cred}",
+        "Delete a shared user's passkey",
+        move |path: axum::extract::Path<String>| {
+            let passkey_admin = passkey_admin.clone();
+            async move {
+                let (user_id, credential_id) = match path.split_once('/') {
+                    Some(parts) => parts,
+                    None => {
+                        return axum::response::IntoResponse::into_response((
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(serde_json::json!({"error": "路径参数无效"})),
+                        ));
+                    }
+                };
+                let removed = passkey_admin
+                    .as_ref()
+                    .is_some_and(|admin| admin.remove(user_id, credential_id));
+                if removed {
+                    axum::response::IntoResponse::into_response((
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({"ok": true})),
+                    ))
+                } else {
+                    axum::response::IntoResponse::into_response((
+                        StatusCode::NOT_FOUND,
+                        axum::Json(serde_json::json!({"error": "用户或凭据不存在"})),
+                    ))
+                }
             }
         },
     );
@@ -1020,6 +1057,7 @@ pub(crate) fn export_api_docs(
         None,
         None,
         Default::default(),
+        None,
         None,
         None,
     );
@@ -1481,6 +1519,7 @@ impl ManagementService {
                 },
                 ready.web_ip_lists.clone(),
                 ready.web_geoip.clone(),
+                ready.passkey_admin.clone(),
             )
         } else {
             router

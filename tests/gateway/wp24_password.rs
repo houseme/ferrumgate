@@ -900,3 +900,93 @@ async fn share_link_max_uses_caps_redemptions() -> Result<()> {
     );
     Ok(())
 }
+
+/// WP-25: the administrator's passkey removal takes the credential out
+/// of the live store AND out of webservice.json (a full removal used
+/// to leave the JSON untouched and resurrect the passkey on restart).
+#[tokio::test]
+async fn admin_passkey_removal_persists_the_full_removal() -> Result<()> {
+    use webauthn_authenticator_rs::softpasskey::SoftPasskey;
+    use webauthn_authenticator_rs::WebauthnAuthenticator as _;
+
+    let dir = tempfile::tempdir()?;
+    let user = crate::web::model::AuthUserSite {
+        id: "user-1".to_owned(),
+        name: "alice".to_owned(),
+        password: bcrypt::hash("pw123456", 4).expect("hash"),
+        ..crate::web::model::AuthUserSite::default()
+    };
+    let config = crate::web::model::FileConfig {
+        settings: crate::web::model::Settings {
+            enable: true,
+            auth_users: vec![user],
+            ..crate::web::model::Settings::default()
+        },
+        ..crate::web::model::FileConfig::default()
+    };
+    std::fs::write(
+        dir.path().join("webservice.json"),
+        serde_json::to_string_pretty(&config)?,
+    )?;
+    let shared = vec![crate::web::auth::shared::AuthUser {
+        id: "user-1".to_owned(),
+        name: "alice".to_owned(),
+        password: bcrypt::hash("pw123456", 4).expect("hash"),
+        totp_secret: String::new(),
+        remark: String::new(),
+        email: String::new(),
+        display_name: String::new(),
+        groups: Vec::new(),
+    }];
+    let origin = url::Url::parse("https://app.test/")?;
+    let shared_passkeys = std::sync::Arc::new(
+        crate::web::auth::passkey::SharedPasskeys::new(&origin)?,
+    );
+    let authenticator = Authenticator::new(b"pw-secret", shared)
+        .with_config_dir(dir.path().to_path_buf())
+        .with_self_service(true)
+        .with_passkeys(shared_passkeys.clone());
+    // Register one credential through the real ceremony; the store
+    // keys the challenge by its base64url form.
+    let mut client = SoftPasskey::new(true);
+    let request = shared_passkeys.begin_registration("alice", &[])?;
+    let challenge = {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(request.public_key.challenge.as_slice())
+    };
+    let proof = client.do_registration(origin.clone(), request)?;
+    shared_passkeys.finish_registration("alice", &challenge, &proof)?;
+    assert!(
+        !shared_passkeys.export("alice").is_empty(),
+        "the credential registered"
+    );
+    // The credential id in its base64url form (what the API carries).
+    let credential_id = {
+        let exported = shared_passkeys.export("alice");
+        // The serialized Passkey nests the id at cred.cred_id.
+        let id = exported[0]["cred"]["cred_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(!id.is_empty(), "exported credential id: {exported:?}");
+        id
+    };
+    // The removal hits the live store and the file.
+    assert!(authenticator.remove_shared_passkey("user-1", &credential_id));
+    assert!(
+        shared_passkeys.export("alice").is_empty(),
+        "the live store dropped the credential"
+    );
+    let raw = std::fs::read_to_string(dir.path().join("webservice.json"))?;
+    let stored: crate::web::model::FileConfig = serde_json::from_str(&raw)?;
+    assert!(
+        stored.settings.auth_users[0].passkeys.is_empty(),
+        "the durable entry lost the removed passkey: {:?}",
+        stored.settings.auth_users[0].passkeys
+    );
+    // Unknown users and credentials answer false.
+    assert!(!authenticator.remove_shared_passkey("ghost", &credential_id));
+    assert!(!authenticator.remove_shared_passkey("user-1", "wrong-credential"));
+    Ok(())
+}

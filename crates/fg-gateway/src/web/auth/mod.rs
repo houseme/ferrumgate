@@ -178,6 +178,21 @@ impl Authenticator {
     /// Persists the runtime shared-user state (password overrides and
     /// passkey credentials) into ssl.json — 0600, atomic replace. A
     /// missing config dir (TOML path / tests) skips the write.
+    /// The webauthn credential id from its URL parameter: base64url
+    /// (with or without padding), falling back to the raw bytes.
+    fn decoded_credential_id(text: &str) -> Vec<u8> {
+        use base64::Engine;
+        for engine in [
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            &base64::engine::general_purpose::URL_SAFE,
+        ] {
+            if let Ok(bytes) = engine.decode(text) {
+                return bytes;
+            }
+        }
+        text.as_bytes().to_vec()
+    }
+
     pub fn persist_shared_changes(&self) {
         let Some(dir) = &self.config_dir else {
             return;
@@ -214,7 +229,9 @@ impl Authenticator {
                 }
             if let Some(passkeys) = &self.passkeys {
                 let exported = passkeys.export(&entry.name);
-                if !exported.is_empty() && entry.passkeys != exported {
+                // 全部删除后的空导出同样要写回（否则已删除的凭据会在
+                // 重启后复活）。
+                if entry.passkeys != exported {
                     entry.passkeys = exported;
                     changed = true;
                 }
@@ -228,6 +245,30 @@ impl Authenticator {
     /// The passkey manager, when configured.
     pub fn passkeys(&self) -> Option<&std::sync::Arc<passkey::SharedPasskeys>> {
         self.passkeys.as_ref()
+    }
+
+    /// WP-25: an administrator removes one of a shared user's passkeys
+    /// (live store plus the durable write-back). The user matches by
+    /// id or name; the credential id is the base64url webauthn id.
+    /// Returns false when the user, the manager or the credential is
+    /// unknown.
+    pub fn remove_shared_passkey(&self, user_id: &str, credential_id: &str) -> bool {
+        let Some(passkeys) = &self.passkeys else {
+            return false;
+        };
+        let Some(name) = self
+            .shared
+            .iter()
+            .find(|user| user.id == user_id || user.name == user_id)
+            .map(|user| user.name.clone())
+        else {
+            return false;
+        };
+        let removed = passkeys.remove(&name, &Self::decoded_credential_id(credential_id));
+        if removed {
+            self.persist_shared_changes();
+        }
+        removed
     }
 
     /// The SSO parent covering `host`, if any (WP-24 跨域 SSO).

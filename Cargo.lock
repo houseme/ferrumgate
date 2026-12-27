@@ -1724,6 +1724,7 @@ dependencies = [
  "toml",
  "tracing",
  "url",
+ "webauthn-authenticator-rs",
  "webauthn-rs",
  "webpki-roots",
  "x509-parser",

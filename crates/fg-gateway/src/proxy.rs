@@ -336,6 +336,12 @@ impl Proxy {
 
     /// Attaches the generation's authenticator (built from the
     /// webservice settings' `authSecret` + `authUsers`).
+    /// The site authenticator (the management plane reads the live
+    /// passkey stores through the generation snapshot).
+    pub(crate) fn authenticator(&self) -> &Arc<Authenticator> {
+        &self.authenticator
+    }
+
     pub(crate) fn with_authenticator(mut self, authenticator: Arc<Authenticator>) -> Self {
         self.authenticator = authenticator;
         self

@@ -25,6 +25,8 @@ fg-waf = { workspace = true, optional = true }
 fg-page.workspace = true
 flate2.workspace = true
 subtle.workspace = true
+# WP-25 passkey tests: the soft authenticator drives the full ceremony.
+webauthn-authenticator-rs.workspace = true
 tar.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true

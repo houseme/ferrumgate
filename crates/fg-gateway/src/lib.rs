@@ -36,7 +36,7 @@ use std::path::Path;
 
 pub use server::{
     DirectoryCertificates, GuardOptions, GuardedListener, GuardedListenerStartupError,
-    ManagementReady, REGISTRY, WebObservations, serve, serve_managed,
+    ManagementReady, PasskeyAdmin, REGISTRY, WebObservations, serve, serve_managed,
     serve_managed_with_confirmation, serve_management_only, serve_with_management,
     serve_with_management_events, serve_with_ready,
 };

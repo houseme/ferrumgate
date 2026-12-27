@@ -259,6 +259,25 @@ pub struct ManagementReady {
     /// WP-26 GeoIP: the live database holder — the import endpoints
     /// swap it and the data plane reads it per request.
     pub web_geoip: Option<Arc<fg_net::geoip::GeoIpHolder>>,
+    /// WP-25: the passkey removal channel to the live authenticators.
+    pub passkey_admin: Option<Arc<PasskeyAdmin>>,
+}
+
+/// WP-25: removes a shared user's passkey from the current
+/// generation's live authenticators (the durable write-back happens
+/// inside the authenticator).
+pub struct PasskeyAdmin(Arc<ArcSwap<Generation>>);
+
+impl PasskeyAdmin {
+    /// Removes `credential_id` from `user_id` (shared user id or
+    /// name); false when no live authenticator knows either.
+    pub fn remove(&self, user_id: &str, credential_id: &str) -> bool {
+        self.0
+            .load()
+            .web
+            .iter()
+            .any(|web| web.proxy.authenticator().remove_shared_passkey(user_id, credential_id))
+    }
 }
 
 /// DNS certificate lookup in the current directory configuration generation.
@@ -529,6 +548,7 @@ async fn serve_management_only_until(
             web_bans_active: false,
             web_ip_lists: None,
             web_geoip: None,
+            passkey_admin: None,
         })
         .is_err()
     {
@@ -934,6 +954,7 @@ async fn serve_gateway(
             web_bans_active,
             web_ip_lists: guard.web_ip_lists.clone(),
             web_geoip: guard.web_geoip.clone(),
+            passkey_admin: Some(Arc::new(PasskeyAdmin(Arc::clone(&state)))),
         });
     }
 
