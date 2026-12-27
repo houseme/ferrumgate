@@ -4490,6 +4490,14 @@ Linux 系统采样按冒号解析 `/proc/net/dev` 的设备记录，从接收和
 
 无条件独立的 Nginx `server` 级 `return 444;` 可导入 `close` 站点，预览无写入，普通导入保存为停用。带路径作用域、未解析 include 或影响执行顺序的规则仍报告人工确认范围。回归通过生产管理导入和 SIGHUP 验证启用后 HTTP/1.1 不发送响应，同监听器的其他站点继续可用。
 
+### WP-30 导入 Lucky 配置
+
+`POST /api/import/lucky`（`import:write`）接收 JSON 请求体 `{files: [{name, data}], apply, enable}`。`data` 为文件内容：以 `{` 开头视作明文 JSON 文档，否则按 base64 解码；单个 `.lkcf`、明文 JSON 或 Lucky「备份配置」导出的整站 zip 均可，一次最多 64 个文件，请求体沿用管理 JSON 的 4 MiB 上限。解密覆盖 2.x 的 AES-256-CBC（PKCS#7，明文可再 gzip）与 3.0 的 `LKCF`（CRC16 头 + CRC32 载荷 + AES-256-GCM，尾部签名忽略；zstd 压缩位暂不支持），明文上限 64 MiB；zip 只读取 `.lkcf`/`.json` 成员，跳过目录与 macOS 元数据，限 256 条目、单条 32 MiB、解压后合计 128 MiB。
+
+Web 服务部分把 `ReverseProxyRuleList` 的每条监听规则映射为监听器（沿用 ListenIP/ListenPort/EnableTLS/Network/TLSMinVersion/AutoOptionsFirewall）与站点：`ProxyList` 的反向代理、重定向（`redirect`/`url`，保留路径）与固定文本（`textoutput`）子规则，`DefaultProxy` 作为兜底站点（域名 `*`，排在具名站点之后）。与 Nginx 导入共用同一规划器：落在既有监听器套接字上的规则合并进该监听器，域名冲突的站点跳过，未通过配置校验的监听器或站点按条报告原因，HTTP/3 监听的站点标为需人工迁移。站点用户在保存前以 bcrypt 散列；认证无法迁移（没有站点用户，或只有代理站点支持的认证）的站点停用并在报告中说明；第三方登录身份、全局 IP 白名单、SNI 分流类型与 `ProxyProtocolTrustedCIDRs` 逐项给出人工确认提示。
+
+默认只预览；`apply` 保存为停用，`enable` 保留 Lucky 的启用状态（API 令牌的请求一律停用并说明；启用时端口已被占用的规则保持停用）。Web 服务自身关闭时只统计规则数并报告「该功能模块已关闭，未导入」，不写入也不开启模块；属于其他模块的文档列出未处理的顶层字段。响应按文件分组列出各模块报告（found/imported/warnings 与站点级明细）。回归用 Lucky 3.0.0 的真实导出样本核对 v2 解密，端到端覆盖预览、v1/v2/zip 上传、启用后经 SIGHUP 提供服务（代理、固定文本、重定向、兜底与迁移用户的 Basic 认证）以及重复导入不产生重复数据。
+
 ### WP-39 迁移并续用现有 ACME 证书
 
 旧 TOML 迁移可从符合私有文件权限的 `identity.pem` 读取现有证书链、私钥和签发配置档，复用已有域名、密钥匹配和有效期校验，并拒绝将多余 SAN 扩展到目录模式。证书包读入有 1 MiB 上限，校验失败在写入目标之前报告。通过校验的证书由目录模式选用，旧订单和账户继续留在源目录。回环演练无需连接 CA。
@@ -6473,7 +6481,8 @@ RUST_TEST_THREADS=2 cargo test --workspace --locked --offline --no-fail-fast --j
 - WP-29 STUN 联动落地（697615b）：面板活体路径的 `stun_lookup: None` 硬编码移除——bootstrap 从 STUN 模块运行时构建查找闭包（`mapped_endpoint(rule)` 提供映射端点，按 StunPart 替换 `_PORT`/`_IP`/`_ADDR` 变量），经 GuardOptions.panel_stun_lookup 注入每代 Proxy（GuardOptions 回归派生 Default）。
 - WP-30 批量操作扩展（3d2b0d9）：`POST /api/webservice/sites/batch` 增四操作——域名批量替换/增/删（校验空格/?/#，每站点至少留一个域名并去重）、批量代理选项开关（压缩启停（缺配置时建缺省）/访问日志/转发头/WAF 档）、移动站点到其他监听器（键保持、目标冲突 409、重启生效）；全部校验通过才保存（resolve_batch_references 共享）。WP-28 修正：五步流水线运行时分钟环匿名计数（topIps 保持空，与 pinned 测试一致）、passive 不再重复计数，且收尾移至外层 forward 尾部——固定文本/响应站点与拒绝路径现在同样入审计。519 lib + 125 e2e + 34 web_admin 全绿、Clippy 零警告。
 - Lucky 导入设计锚点（2026-12-27 抓取）：上游 internal/luckyimport/（lkcf.go/lkcf_v2.go/archive.go/ipfilter.go/netstores.go + testdata/lucky3_ddns_default.lkcf）与 internal/modules/webservice/lucky.go（12031 字节映射器）已从基线 442162e4 抓取核对。格式要点——lkcf v1：[0]=0x01、[1:33]=AES-256 密钥、[33:49]=CBC IV、[49:]=AES-256-CBC 密文（PKCS#7，明文 JSON 可再 gzip 0x1f8b，上限 64 MiB）；LKCF 开头为 v2；明文 JSON 顶层 Document 按字段拆分，Web 部分读 ReverseProxyRuleList（每元素 DefaultProxy + ProxyList[]，luckySite 含 targets/domains/WebAuth/ProxyProtocolV2(SNI 分流)/类型分流 proxy|redirect|static）；导入为停用状态、先预览报告再应用；端点 POST /api/import/lucky（scope 表 import:write 已登记）。Rust 侧需 aes 块 + 手工 CBC/PKCS7（workspace 已有 aes 0.9）+ flate2 gunzip + 上述映射；建议规模 M-L 独立会话。
-- 尚余：Lucky 导入（按上述锚点，M-L 独立会话）、面板丰富配置与外部图标（WP-86）、生产 CA 签发演练（需用户域名与 DNS 凭据，账号资产）。WP-17/23/24/25/26/27/28/29/30/31/32/39 其余计划内部项（含管理台界面）全部完成。
+- Lucky 导入落地（b4550d0，Web 服务部分）：`POST /api/import/lucky`（import:write）——JSON 请求体，文件内容为 base64 或内联 JSON；lkcf v1（AES-256-CBC，明文可 gzip）/ v2（`LKCF` 头部 CRC16 + 载荷 CRC32 + AES-256-GCM，尾部签名忽略）/ 明文 JSON / 整站 zip（只读 `.lkcf`/`.json`，限 256 条目、32 MiB 单条、128 MiB 合计）。映射与上游 lucky.go 逐字段对齐（含 `TLSMinVersion`/`ListenIP`/`EnableTLS`/`CorazaWAFInstance`/`AddRemoteIPToHeader`/`SafeIPMode` 六个缩写键的显式 rename——serde 的 PascalCase 生成不了这种拼写，测试逐键核对 33 个上游字段）：ProxyList 的反向代理/重定向/固定文本子规则 + DefaultProxy 作兜底站点（`*`，排最后）；经共用规划器 `plan_candidate` 落盘（同套接字合并、域名冲突跳过、校验失败按条报告、HTTP/3 监听标人工迁移）。默认预览、`apply` 停用保存、`enable` 保留启用状态（API 令牌强制停用；端口被占的规则保持停用）、Web 服务关闭时只报告「该功能模块已关闭，未导入」不写入；站点用户保存前 bcrypt 散列，认证无法迁移的站点停用。v2 解码以 Lucky 3.0.0 真实导出样本（tests/fixtures/lucky）核对。539 lib + 127 e2e（+2：lucky_import_web_parts / lucky_import_disabled_module_reported）全绿，工作区 261 个测试二进制 3566 通过、0 失败，Clippy 零警告，API 目录快照已刷新。
+- 尚余：面板丰富配置与外部图标（WP-86）、生产 CA 签发演练（需用户域名与 DNS 凭据，账号资产）。WP-17/23/24/25/26/27/28/29/30/31/32/39 计划内部项（数据面、管理面、管理台界面与 Lucky 导入）全部完成；各模块自身的 Lucky 导入（端口转发、STUN、DDNS、证书、WAF、第三方身份表等）归各模块工作包，`/api/import/lucky` 已按文件返回各模块报告位，接入时在 `plan_files` 旁分发即可。
 
 
 
