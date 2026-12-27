@@ -35,7 +35,7 @@ use tokio::{
 };
 
 use crate::{
-    backend::BackendAttempt,
+    backend::{proxy_v2_header, BackendAttempt},
     config::{self, RouteAction, Routes, Settings, milliseconds},
     static_files::LocalBody,
     tls::ConnectionIdentity,
@@ -614,6 +614,9 @@ impl Proxy {
             strip_backend_marker,
             marker_for_response,
             forward_login_cookies,
+            send_proxy_protocol,
+            upstream_connect_timeout,
+            upstream_tls_config,
         ) = {
             if tls_identity.is_some_and(|identity| !identity.matches(&host)) {
                 return reply(StatusCode::MISDIRECTED_REQUEST);
@@ -1233,12 +1236,17 @@ impl Proxy {
                 strip_backend_marker,
                 marker_for_response,
                 forward_login_cookies,
+                options.send_proxy_protocol,
+                options.connect_timeout,
+                options.upstream_tls.clone(),
             )
         };
 
         // WAF-only decisions stay unconsumed without the feature.
         #[cfg(not(feature = "waf"))]
         let _ = (&trusted_request, &backend_trusted);
+        #[cfg(not(feature = "waf"))]
+        let _ = (&send_proxy_protocol, &upstream_connect_timeout);
         let body_needs_framing =
             !request.body().is_end_stream() && request.body().size_hint().exact().is_none();
         #[cfg(feature = "waf")]
@@ -1480,6 +1488,62 @@ impl Proxy {
                 .expect("validated authority and origin-form target");
             let (body, upload_event) = body_plan.take_body(route.options.client_read_idle);
             let request = Request::from_parts(parts, body);
+            // WP-23 出站 PROXY: proxy-protocol sites take the
+            // non-pooled one-shot path — the preamble binds one
+            // connection to one request, so pooling is bypassed and
+            // dial/preamble failures retry like plain connect errors.
+            if send_proxy_protocol
+                && handshake.is_none()
+                && !route.upstream_h2c
+            {
+                let pending = send_proxy_protocol_request(
+                    &backend.authority,
+                    peer.ip(),
+                    request,
+                    upstream_connect_timeout,
+                    upstream_tls_config.as_ref(),
+                );
+                let result = match upload_event {
+                    Some(upload_event) => {
+                        let upload_deadline = time::Instant::now() + upload_timeout;
+                        tokio::pin!(pending);
+                        tokio::select! {
+                            biased;
+                            event = upload_event => match event {
+                                Ok(UploadEvent::Complete(at)) if at <= upload_deadline => {
+                                    time::timeout_at(at + header_timeout, pending).await
+                                }
+                                Ok(UploadEvent::Idle) => {
+                                    outcome = Some(AttemptOutcome::TimedOut);
+                                    break;
+                                }
+                                _ => time::timeout_at(upload_deadline, pending).await,
+                            },
+                            result = time::timeout_at(upload_deadline, &mut pending) => result,
+                        }
+                    }
+                    None => timeout(header_timeout, pending).await,
+                };
+                match result {
+                    Ok(Ok(response)) => {
+                        pool.connected(backend, active);
+                        outcome = Some(AttemptOutcome::Served(response, attempt));
+                        break;
+                    }
+                    Ok(Err(reason)) => {
+                        pool.connection_failed(backend);
+                        if index + 1 < attempts.len() {
+                            continue;
+                        }
+                        outcome = Some(AttemptOutcome::ProxyFailed(reason));
+                        break;
+                    }
+                    Err(_) => {
+                        outcome = Some(AttemptOutcome::TimedOut);
+                        break;
+                    }
+                }
+            }
             let pending = if handshake.is_some() {
                 clients.upgrade_client.request(request)
             } else if route.upstream_h2c {
@@ -1680,6 +1744,10 @@ impl Proxy {
                     connect_error = error.is_connect(),
                     "upstream request failed"
                 );
+                gateway_error(StatusCode::BAD_GATEWAY)
+            }
+            AttemptOutcome::ProxyFailed(reason) => {
+                tracing::debug!(%reason, "proxy-protocol upstream request failed");
                 gateway_error(StatusCode::BAD_GATEWAY)
             }
             AttemptOutcome::TimedOut => {
@@ -2593,9 +2661,122 @@ fn is_grpc(headers: &HeaderMap) -> bool {
 
 /// How the attempt loop concluded (WP-23 3b). `Served` carries the first
 /// response the pool produced and its in-flight guard.
+/// WP-23 出站 PROXY: the non-pooled one-shot send for proxy-protocol
+/// sites — resolve, dial, write the PROXY v2 preamble, then hand the
+/// stream (plain or TLS) to a fresh http1 connection that carries
+/// upgrades. One connection per request: the backend reads the
+/// preamble exactly once.
+async fn send_proxy_protocol_request(
+    authority: &Authority,
+    peer: IpAddr,
+    request: Request<RequestBody>,
+    connect_timeout: Option<Duration>,
+    upstream_tls: Option<&Arc<rustls::ClientConfig>>,
+) -> Result<Response<Incoming>, String> {
+    use tokio::io::AsyncWriteExt;
+    let host = authority.host().to_owned();
+    let port = authority.port_u16().unwrap_or(80);
+    let resolved = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|error| format!("解析后端地址失败：{error}"))?
+        .next()
+        .ok_or("后端地址解析为空")?;
+    let mut stream = tokio::time::timeout(
+        connect_timeout.unwrap_or(Duration::from_secs(10)),
+        tokio::net::TcpStream::connect(resolved),
+    )
+    .await
+    .map_err(|_| "后端连接超时".to_owned())?
+    .map_err(|error| format!("后端连接失败：{error}"))?;
+    let _ = stream.set_nodelay(true);
+    let visitor = std::net::SocketAddr::new(peer, 0);
+    stream
+        .write_all(&proxy_v2_header(visitor, resolved))
+        .await
+        .map_err(|error| format!("PROXY 前导写入失败：{error}"))?;
+    #[allow(clippy::large_enum_variant)] // the TLS handshake stream lives one request
+    enum Stream {
+        Plain(tokio::net::TcpStream),
+        Tls(tokio_rustls::client::TlsStream<tokio::net::TcpStream>),
+    }
+    impl tokio::io::AsyncRead for Stream {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            match &mut *self {
+                Self::Plain(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+                Self::Tls(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+            }
+        }
+    }
+    impl tokio::io::AsyncWrite for Stream {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            match &mut *self {
+                Self::Plain(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+                Self::Tls(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+            }
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            match &mut *self {
+                Self::Plain(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+                Self::Tls(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+            }
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            match &mut *self {
+                Self::Plain(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+                Self::Tls(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+            }
+        }
+    }
+    let boxed: Stream = if let Some(config) = upstream_tls {
+        let connector = tokio_rustls::TlsConnector::from(Arc::clone(config));
+        let name = rustls::pki_types::ServerName::try_from(host.clone())
+            .map_err(|error| format!("后端 SNI 无效：{error}"))?;
+        let tls = tokio::time::timeout(
+            Duration::from_secs(10),
+            connector.connect(name, stream),
+        )
+        .await
+        .map_err(|_| "TLS 握手超时".to_owned())?
+        .map_err(|error| format!("TLS 握手失败：{error}"))?;
+        Stream::Tls(tls)
+    } else {
+        Stream::Plain(stream)
+    };
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(boxed))
+            .await
+            .map_err(|error| format!("连接建立失败：{error}"))?;
+    tokio::spawn(async move {
+        if let Err(error) = connection.with_upgrades().await {
+            tracing::debug!(%error, "proxy-protocol connection ended");
+        }
+    });
+    sender
+        .send_request(request)
+        .await
+        .map_err(|error| format!("上游请求失败：{error}"))
+}
+
 enum AttemptOutcome {
     Served(Response<Incoming>, BackendAttempt),
     Failed(SendError),
+    /// WP-23 出站 PROXY: the one-shot path reports its own failures
+    /// (dial, preamble, TLS, handshake) as reasons.
+    ProxyFailed(String),
     TimedOut,
 }
 

@@ -228,6 +228,39 @@ fn header<'a>(fields: &'a HeaderMap, name: &'a str) -> Option<&'a str> {
     fields.get(name).and_then(|value| value.to_str().ok())
 }
 
+/// WP-23 出站 PROXY: the one-shot path writes the PROXY v2 preamble
+/// before the HTTP request bytes — the backend reads exactly the
+/// signature + TCP/IPv4 sequence with the visitor address first.
+#[tokio::test]
+async fn send_proxy_protocol_writes_the_v2_preamble() -> Result<()> {
+    use tokio::io::AsyncReadExt;
+
+    let backend = TcpListener::bind("127.0.0.1:0").await?;
+    let backend_addr = backend.local_addr()?;
+    let reader = tokio::spawn(async move {
+        let (mut socket, _) = backend.accept().await?;
+        let mut preamble = [0u8; 28];
+        socket.read_exact(&mut preamble).await?;
+        Ok::<_, std::io::Error>(preamble)
+    });
+    let gateway = spawn_gateway(vec![proxy_site("pp.test", backend_addr, |site| {
+        site.send_proxy_protocol = true;
+    })])
+    .await?;
+    // The backend only reads the preamble and closes: the gateway
+    // answers with its bad-gateway page.
+    let (status, _, _) = send_request(gateway, "GET", "/", "pp.test", &[]).await?;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let preamble = timeout(DEADLINE, reader).await???;
+    assert_eq!(
+        &preamble[..12],
+        &[0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A]
+    );
+    assert_eq!(&preamble[12..14], &[0x21, 0x11], "v2 PROXY over TCP/IPv4");
+    assert_eq!(&preamble[16..20], &[127, 0, 0, 1], "the visitor address");
+    Ok(())
+}
+
 #[tokio::test]
 async fn use_target_host_switch() -> Result<()> {
     let backend = echo_backend(Duration::ZERO).await?;
