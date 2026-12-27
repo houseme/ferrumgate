@@ -1,4 +1,4 @@
-required-version = "=0.22.2"
+required-version = "=0.22.3"
 
 [build]
 locked = true
@@ -7,4 +7,4 @@ inject_scripts = false
 public_url = "./"
 
 [tools]
-wasm_bindgen = "0.2.130"
+wasm_bindgen = "0.2.131"

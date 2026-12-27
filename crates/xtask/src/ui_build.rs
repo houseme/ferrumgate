@@ -8,8 +8,8 @@ use std::{
 use crate::package::tools::{sha256_bytes, sha256_file};
 use anyhow::{Context, Result, bail, ensure};
 
-const TRUNK_VERSION: &str = "trunk 0.22.2";
-const BINDGEN_VERSION: &str = "wasm-bindgen 0.2.130";
+const TRUNK_VERSION: &str = "trunk 0.22.3";
+const BINDGEN_VERSION: &str = "wasm-bindgen 0.2.131";
 const COMPRESS: [&str; 3] = ["style.css", "assets/fg-ui.js", "assets/fg-ui_bg.wasm"];
 // Keep the build output within the management server's per-asset limit.
 const MAX_ASSET_BYTES: u64 = 16 << 20;

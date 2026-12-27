@@ -273,7 +273,7 @@ mod tests {
         let text =
             std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).expect("ci.yml");
         assert!(
-            text.contains("cargo-deny@0.22.2,cargo-audit@0.23.0"),
+            text.contains("cargo-deny@0.22.3,cargo-audit@0.23.0"),
             "the supply-chain job must pin both tool versions: {text}"
         );
         assert!(

@@ -43,7 +43,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust stable with the Wasm target
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
           components: rustfmt, clippy
@@ -81,8 +81,8 @@ jobs:
             tar -xzOf "$archive" -- "$member" > "$tools/$tool"
             chmod 0755 "$tools/$tool"
           done <<'UI_ASSETS'
-          trunk 26fca8a9952e46cd7d8b8b9a2e2c1786c090fc14b8e10b6678ab4d0f9f1a385f https://github.com/trunk-rs/trunk/releases/download/v0.22.2/trunk-x86_64-unknown-linux-gnu.tar.gz
-          wasm-bindgen 9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz
+          trunk 755255661b7742c87dcf7f966d71c5b0b36cc45ab937305f3a5d297c46f5e797 https://github.com/trunk-rs/trunk/releases/download/v0.22.3/trunk-x86_64-unknown-linux-gnu.tar.gz
+          wasm-bindgen 98086fb6ceb07d67906c476c7d1ea86fa1a0c6b8ccf5d1023acdaf7088fec862 https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.131/wasm-bindgen-0.2.131-x86_64-unknown-linux-musl.tar.gz
           UI_ASSETS
           printf '%s\n' "$tools" >> "$GITHUB_PATH"
       - name: Prepare locked UI dependencies
@@ -128,7 +128,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust stable with the Linux, Windows GNU and FreeBSD targets
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
           target: >-
@@ -147,21 +147,21 @@ jobs:
           key: ${{ runner.os }}-release-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-release-
-      - name: Install pinned cargo-zigbuild (0.24.1)
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - name: Install pinned cargo-zigbuild (0.25.1)
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
-          tool: cargo-zigbuild@0.24.1
-      - name: Install verified Zig (0.17.0)
+          tool: cargo-zigbuild@0.25.1
+      - name: Install verified Zig (0.17.1)
         shell: bash
         run: |
           zig_dir=$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")
           archive="$zig_dir/zig.tar.xz"
           curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-all-errors \
             --max-time 60 --retry-max-time 120 -o "$archive" \
-            https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz
-          printf '%s  %s\n' '1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026' "$archive" | sha256sum -c -
+            https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+          printf '%s  %s\n' '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a' "$archive" | sha256sum -c -
           tar -xJf "$archive" -C "$zig_dir" --strip-components=1
-          test "$("$zig_dir/zig" version)" = 0.17.0
+          test "$("$zig_dir/zig" version)" = 0.17.1
           printf '%s\n' "$zig_dir" >> "$GITHUB_PATH"
       - name: Resolve release version and target matrix
         id: meta
@@ -185,7 +185,7 @@ jobs:
             --targets linux-amd64,linux-arm64,linux-arm,windows-amd64,freebsd-amd64 \
             --out dist/bin
       - name: Download verified release management UI
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.admin-ui.outputs.artifact_id }}
           path: ${{ runner.temp }}/release-admin-ui
@@ -259,7 +259,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust stable (darwin targets)
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
           build-warnings: warn
@@ -273,7 +273,7 @@ jobs:
           esac
           echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
       - name: Download verified release management UI
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.admin-ui.outputs.artifact_id }}
           path: ${{ runner.temp }}/release-admin-ui
@@ -322,7 +322,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust stable
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
           build-warnings: warn
@@ -345,19 +345,19 @@ jobs:
             fi
           done
       - name: Download verified Linux archive artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.binaries.outputs.archives_id }}
           path: ${{ runner.temp }}/release-to-sign/archives
           digest-mismatch: error
       - name: Download verified macOS archive artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.binaries-macos.outputs.archives_id }}
           path: ${{ runner.temp }}/release-to-sign/macos
           digest-mismatch: error
       - name: Download verified OpenWrt artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.binaries.outputs.openwrt_id }}
           path: ${{ runner.temp }}/release-to-sign/openwrt
@@ -427,7 +427,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Download verified release management UI
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.admin-ui.outputs.artifact_id }}
           path: ${{ runner.temp }}/release-admin-ui

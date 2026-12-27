@@ -1101,10 +1101,7 @@ mod tests {
 
     #[test]
     fn renew_paths_accept_only_safe_keys() {
-        assert_eq!(
-            renew_path("le-1"),
-            Some("api/ssl/certs/le-1/renew".into())
-        );
+        assert_eq!(renew_path("le-1"), Some("api/ssl/certs/le-1/renew".into()));
         for invalid in ["", "x/y", "..", "x?y", "键"] {
             assert_eq!(renew_path(invalid), None, "{invalid} must be rejected");
         }

@@ -1,6 +1,6 @@
+mod access_view;
 mod api;
 mod audit_view;
-mod access_view;
 mod oauth_settings;
 use oauth_settings::OAuthSettings;
 mod backup_view;

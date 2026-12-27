@@ -73,7 +73,6 @@ struct Site {
     admin_pass: bool,
 }
 
-
 #[derive(Deserialize)]
 struct PanelSummary {
     key: String,
@@ -1867,8 +1866,6 @@ fn sites_table(
                                 .map(str::to_owned)
                                 .unwrap_or_default();
                             let base = base.clone();
-                            let reload = reload;
-                            let feedback = feedback;
                             let label = *label;
                             let field = *field;
                             let current = *on;

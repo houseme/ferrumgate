@@ -54,9 +54,9 @@ pub const OPENWRT_PACKAGER_IMAGE: PinnedTool = PinnedTool {
 /// Pinned `cargo-zigbuild` release used for cross-compilation (WP-91 §2 / WP-92 §2).
 pub const ZIGBUILD_TOOL: PinnedTool = PinnedTool {
     name: "cargo-zigbuild",
-    version: "0.24.1",
-    source: "https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.1/cargo-zigbuild-v0.24.1.x86_64-unknown-linux-musl.tar.gz",
-    sha256: "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1fa3d677284addd200126d9069",
+    version: "0.25.1",
+    source: "https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.25.1/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz",
+    sha256: "20a4b392889ff06823585df5df214db0ba10d083763efe2aa52f097f3fbb6715",
     kind: ToolKind::Tarball,
 };
 

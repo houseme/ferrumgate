@@ -44,12 +44,7 @@ impl Provider {
         if self.client_id.is_empty() || self.client_secret.is_empty() {
             problems.push("clientId 与 clientSecret 必填");
         }
-        if self.kind == "oidc"
-            && !self
-                .issuer
-                .trim_end_matches('/')
-                .starts_with("https://")
-        {
+        if self.kind == "oidc" && !self.issuer.trim_end_matches('/').starts_with("https://") {
             problems.push("oidc 提供方需要 https issuer");
         }
         problems
@@ -76,9 +71,8 @@ fn notice(error: &Error) -> &'static str {
 /// 视图组件沿用各视图的大驼峰命名约定。
 #[component]
 pub fn OAuthSettings(administrator: bool) -> impl IntoView {
-    let settings = Action::new_local(|_: &()| async move {
-        api::get::<WebSettings>(SETTINGS_PATH).await
-    });
+    let settings =
+        Action::new_local(|_: &()| async move { api::get::<WebSettings>(SETTINGS_PATH).await });
     settings.dispatch(());
 
     let feedback = RwSignal::new(None::<String>);
@@ -239,12 +233,22 @@ mod tests {
         assert!(provider.problems().is_empty(), "{:?}", provider.problems());
         // oidc 需要 https issuer。
         provider.kind = "oidc".to_owned();
-        assert!(provider.problems().iter().any(|text| text.contains("https issuer")));
+        assert!(
+            provider
+                .problems()
+                .iter()
+                .any(|text| text.contains("https issuer"))
+        );
         provider.issuer = "https://idp.example.com".to_owned();
         assert!(provider.problems().is_empty());
         // 缺凭据被拒。
         provider.client_secret = String::new();
-        assert!(provider.problems().iter().any(|text| text.contains("clientId")));
+        assert!(
+            provider
+                .problems()
+                .iter()
+                .any(|text| text.contains("clientId"))
+        );
         // 键形状被拒。
         provider.kind = "github".to_owned();
         provider.client_secret = "secret".to_owned();

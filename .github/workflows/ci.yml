@@ -44,7 +44,7 @@ jobs:
             git show --format= --check HEAD --
           fi
       - name: Install Rust stable (rustfmt)
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
           build-warnings: warn
@@ -72,7 +72,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust stable (clippy)
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
           build-warnings: warn
@@ -103,7 +103,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust stable
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
           build-warnings: warn
@@ -159,7 +159,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust stable
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
           build-warnings: warn
@@ -178,7 +178,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust stable with the Wasm target
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
           components: rustfmt, clippy
@@ -215,8 +215,8 @@ jobs:
             tar -xzOf "$archive" -- "$member" > "$tools/$tool"
             chmod 0755 "$tools/$tool"
           done <<'UI_ASSETS'
-          trunk 26fca8a9952e46cd7d8b8b9a2e2c1786c090fc14b8e10b6678ab4d0f9f1a385f https://github.com/trunk-rs/trunk/releases/download/v0.22.2/trunk-x86_64-unknown-linux-gnu.tar.gz
-          wasm-bindgen 9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz
+          trunk 755255661b7742c87dcf7f966d71c5b0b36cc45ab937305f3a5d297c46f5e797 https://github.com/trunk-rs/trunk/releases/download/v0.22.3/trunk-x86_64-unknown-linux-gnu.tar.gz
+          wasm-bindgen 98086fb6ceb07d67906c476c7d1ea86fa1a0c6b8ccf5d1023acdaf7088fec862 https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.131/wasm-bindgen-0.2.131-x86_64-unknown-linux-musl.tar.gz
           UI_ASSETS
           printf '%s\n' "$tools" >> "$GITHUB_PATH"
       - name: Prepare locked UI dependencies
@@ -242,7 +242,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust stable
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
           build-warnings: warn
@@ -261,7 +261,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust stable
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
           build-warnings: warn
@@ -287,7 +287,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust stable
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
           build-warnings: warn
@@ -306,7 +306,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust stable
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
           build-warnings: warn
@@ -325,16 +325,16 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust stable
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
           build-warnings: warn
           cache: false
       # Pin the audit tools and cache their separate advisory databases.
-      - name: Install cargo-deny 0.22.2 and cargo-audit 0.23.0 (pinned)
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - name: Install cargo-deny 0.22.3 and cargo-audit 0.23.0 (pinned)
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
-          tool: cargo-deny@0.22.2,cargo-audit@0.23.0
+          tool: cargo-deny@0.22.3,cargo-audit@0.23.0
       - name: Cache advisory databases
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

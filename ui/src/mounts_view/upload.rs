@@ -119,7 +119,7 @@ async fn file_sha256(file: &File, size: u64, signal: &AbortSignal) -> Option<Str
         bytes.copy_to(&mut buffer[..len]);
         digest.update(&buffer[..len]);
     }
-    (!signal.aborted()).then(|| format!("{:x}", digest.finalize()))
+    (!signal.aborted()).then(|| hex::encode(digest.finalize()))
 }
 
 pub(super) fn view(

@@ -110,7 +110,6 @@ impl GeoIpStatus {
 #[derive(Clone, Copy)]
 struct Feedback(RwSignal<Option<&'static str>>);
 
-
 impl Feedback {
     fn new() -> Self {
         Self(RwSignal::new(None))
@@ -144,9 +143,8 @@ pub fn AccessView() -> impl IntoView + use<> {
 }
 
 fn lists_section(reload: RwSignal<u32>, feedback: Feedback) -> impl IntoView + use<> {
-    let lists = Action::new_local(move |_: &()| async move {
-        api::get::<Vec<IpList>>(LISTS_PATH).await
-    });
+    let lists =
+        Action::new_local(move |_: &()| async move { api::get::<Vec<IpList>>(LISTS_PATH).await });
     Effect::new(move |_| {
         reload.track();
         if !lists.pending().get_untracked() {
@@ -179,9 +177,7 @@ fn lists_section(reload: RwSignal<u32>, feedback: Feedback) -> impl IntoView + u
                 feedback.set("订阅地址不能为空");
                 return;
             }
-            let result = api::post::<serde_json::Value>(
-                LISTS_PATH, &payload,
-            ).await;
+            let result = api::post::<serde_json::Value>(LISTS_PATH, &payload).await;
             match result {
                 Ok(_) => {
                     feedback.set("订阅列表已创建");
@@ -350,9 +346,8 @@ fn list_row(
 }
 
 fn geoip_section(reload: RwSignal<u32>, feedback: Feedback) -> impl IntoView + use<> {
-    let status = Action::new_local(move |_: &()| async move {
-        api::get::<GeoIpStatus>(GEOIP_PATH).await
-    });
+    let status =
+        Action::new_local(move |_: &()| async move { api::get::<GeoIpStatus>(GEOIP_PATH).await });
     Effect::new(move |_| {
         reload.track();
         if !status.pending().get_untracked() {
@@ -368,9 +363,8 @@ fn geoip_section(reload: RwSignal<u32>, feedback: Feedback) -> impl IntoView + u
                 return;
             }
             let payload = serde_json::json!({ "url": url });
-            match api::post::<serde_json::Value>(
-                &format!("{GEOIP_PATH}/download"), &payload,
-            ).await {
+            match api::post::<serde_json::Value>(&format!("{GEOIP_PATH}/download"), &payload).await
+            {
                 Ok(_) => {
                     feedback.set("数据库已导入");
                     set_download_url.set(String::new());
@@ -432,9 +426,10 @@ fn geoip_section(reload: RwSignal<u32>, feedback: Feedback) -> impl IntoView + u
 }
 
 fn shares_section(reload: RwSignal<u32>, feedback: Feedback) -> impl IntoView + use<> {
-    let shares = Action::new_local(move |_: &()| async move {
-        api::get::<Vec<ShareLink>>(SHARES_PATH).await
-    });
+    let shares =
+        Action::new_local(
+            move |_: &()| async move { api::get::<Vec<ShareLink>>(SHARES_PATH).await },
+        );
     Effect::new(move |_| {
         reload.track();
         if !shares.pending().get_untracked() {
@@ -539,8 +534,8 @@ fn share_row(
     let feedback_remove = feedback;
     let reload_remove = reload;
     let key_remove = key.to_owned();
-    let share_url = (!token.is_empty())
-        .then(|| format!("https://<站点域名>{}?_gs={token}", prefix));
+    let share_url =
+        (!token.is_empty()).then(|| format!("https://<站点域名>{}?_gs={token}", prefix));
     view! {
         <tr>
             <th scope="row">{key}</th>
@@ -601,7 +596,10 @@ mod tests {
 
     #[test]
     fn list_paths_accept_only_safe_keys() {
-        assert_eq!(list_path("feeds"), Some("api/webservice/iplists/feeds".into()));
+        assert_eq!(
+            list_path("feeds"),
+            Some("api/webservice/iplists/feeds".into())
+        );
         assert_eq!(
             list_refresh_path("feeds"),
             Some("api/webservice/iplists/feeds/refresh".into())
