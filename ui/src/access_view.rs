@@ -68,14 +68,12 @@ impl Default for IpList {
 struct ShareLink {
     key: String,
     name: String,
-    #[serde(skip)]
-    token_present: bool,
+    token: String,
     max_uses: u32,
     path_prefix: String,
 }
 
 impl ShareLink {
-    /// 分享地址的查询参数在密钥揭示之外不可见；展示占位。
     fn uses_text(&self) -> String {
         if self.max_uses == 0 {
             "不限".to_owned()
@@ -467,7 +465,7 @@ fn shares_section(reload: RwSignal<u32>, feedback: Feedback) -> impl IntoView + 
     view! {
         <section class="module-panel configuration-panel">
             <h2>"分享链接"</h2>
-            <p class="help">"临时免登录链接（站点首个启用站点）；令牌只在创建响应与配置文件中出现。"</p>
+            <p class="help">"临时免登录链接（站点首个启用站点）；访问者打开 域名+前缀?_gs=令牌 即可免登录进入前缀范围。"</p>
             {move || {
                 if shares.pending().get() {
                     return message("正在读取分享链接…").into_any();
@@ -487,6 +485,7 @@ fn shares_section(reload: RwSignal<u32>, feedback: Feedback) -> impl IntoView + 
                                 entry.name.clone(),
                                 entry.uses_text(),
                                 entry.path_prefix.clone(),
+                                entry.token.clone(),
                             )
                         }).collect_view();
                         view! {
@@ -535,10 +534,13 @@ fn share_row(
     name: String,
     uses: String,
     prefix: String,
+    token: String,
 ) -> impl IntoView + use<> {
     let feedback_remove = feedback.clone();
     let reload_remove = reload;
     let key_remove = key.to_owned();
+    let share_url = (!token.is_empty())
+        .then(|| format!("https://<站点域名>{}?_gs={token}", prefix));
     view! {
         <tr>
             <th scope="row">{key}</th>
@@ -546,6 +548,9 @@ fn share_row(
             <td>{uses}</td>
             <td>{prefix}</td>
             <td>
+                {share_url.map(|url| view! {
+                    <code class="help">{url}</code>
+                })}
                 <button type="button" class="quiet"
                     on:click=move |_| {
                         let Some(path) = share_path(&key_remove) else { return };
