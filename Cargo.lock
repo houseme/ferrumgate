@@ -1181,9 +1181,12 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 name = "ferrumgate"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "aes-gcm",
  "anyhow",
  "aws-lc-rs",
  "axum",
+ "base64 0.23.1",
  "bcrypt",
  "clap",
  "data-encoding",
@@ -1253,6 +1256,7 @@ dependencies = [
  "tracing-subscriber",
  "webpki-roots",
  "x509-parser",
+ "zip",
 ]
 
 [[package]]
@@ -1678,6 +1682,8 @@ dependencies = [
 name = "fg-gateway"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "aes-gcm",
  "anyhow",
  "arc-swap",
  "aws-lc-rs",
@@ -1728,6 +1734,7 @@ dependencies = [
  "webauthn-rs",
  "webpki-roots",
  "x509-parser",
+ "zip",
 ]
 
 [[package]]

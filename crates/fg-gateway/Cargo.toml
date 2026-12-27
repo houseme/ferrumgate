@@ -25,6 +25,10 @@ fg-waf = { workspace = true, optional = true }
 fg-page.workspace = true
 flate2.workspace = true
 subtle.workspace = true
+# WP-30 Lucky 导入：lkcf v1 AES-256-CBC 与 v2 AES-GCM 解密，以及「备份配置」zip 的解包。
+aes.workspace = true
+aes-gcm.workspace = true
+zip.workspace = true
 # WP-25 passkey tests: the soft authenticator drives the full ceremony.
 webauthn-authenticator-rs.workspace = true
 tar.workspace = true

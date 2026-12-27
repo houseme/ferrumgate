@@ -46,6 +46,7 @@
 | POST | `/api/system/restart` | Restart the service | !denied |
 | POST | `/api/webservice/import/nginx` | Preview or save an Nginx configuration import | webservice:write |
 | POST | `/api/webservice/import/npm` | Preview or save a Nginx Proxy Manager JSON import | webservice:write |
+| POST | `/api/import/lucky` | Preview or save a Lucky configuration import | import:write |
 | GET | `/api/webservice/panels` | List navigation panel metadata | webservice:read |
 | POST | `/api/webservice/panels` | Create a disabled navigation panel with plain links | webservice:write |
 | POST | `/api/webservice/panels/{key}/copy` | Copy a navigation panel as a disabled draft | webservice:write |

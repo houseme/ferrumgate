@@ -63,6 +63,7 @@ mod guard;
 #[cfg(feature = "mod-knock")]
 mod knock;
 mod listener_preflight;
+mod lucky_import;
 mod management_tls;
 mod modules;
 #[cfg(feature = "mod-netbird")]
@@ -655,6 +656,7 @@ fn mount_directory_routes(
     cache_admin: Option<std::sync::Arc<fg_gateway::CacheAdmin>>,
 ) -> ApiRouter {
     let router = nginx_import::mount(router, store.clone());
+    let router = lucky_import::mount(router, store.clone());
     let router = web_admin::mount(
         router,
         store.clone(),

@@ -16,6 +16,9 @@ mod http;
 mod http2;
 #[path = "gateway/logging.rs"]
 mod logging;
+#[cfg(unix)]
+#[path = "gateway/lucky_import.rs"]
+mod lucky_import;
 #[path = "gateway/metrics.rs"]
 mod metrics;
 #[path = "gateway/modules.rs"]

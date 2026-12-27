@@ -1916,14 +1916,25 @@ fn find_existing_listener<'a>(
     existing: &'a [Listener],
     gkey: &ListenerGroupKey,
 ) -> Option<&'a Listener> {
-    existing.iter().find(|l| {
-        let l_ip = if l.listen_ip.trim().is_empty() {
-            "0.0.0.0"
-        } else {
-            l.listen_ip.trim()
-        };
-        l.port == gkey.port && l.tls == gkey.tls && l_ip == gkey.listen_ip
-    })
+    existing
+        .iter()
+        .find(|l| same_listener_socket(l, &gkey.listen_ip, gkey.port, gkey.tls))
+}
+
+/// Whether a saved listener already serves the given address, port and
+/// TLS mode — the socket an imported listener would merge into.
+pub(super) fn same_listener_socket(
+    candidate: &Listener,
+    listen_ip: &str,
+    port: u16,
+    tls: bool,
+) -> bool {
+    let candidate_ip = if candidate.listen_ip.trim().is_empty() {
+        "0.0.0.0"
+    } else {
+        candidate.listen_ip.trim()
+    };
+    candidate.port == port && candidate.tls == tls && candidate_ip == listen_ip
 }
 
 fn is_error_page_497(dir: &Directive) -> bool {
@@ -3039,7 +3050,11 @@ fn convert_redirect_vars(target: &str) -> String {
         .replace("$args", "{args}")
 }
 
-fn build_site_summary(kind: SiteKind, site: &Site, extras: &ImportedSiteExtras) -> String {
+pub(super) fn build_site_summary(
+    kind: SiteKind,
+    site: &Site,
+    extras: &ImportedSiteExtras,
+) -> String {
     match kind {
         SiteKind::Proxy => {
             let target = site

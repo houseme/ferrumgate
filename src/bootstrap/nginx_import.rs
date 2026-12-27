@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-const WEB_CONFIG: &str = "webservice";
+pub(super) const WEB_CONFIG: &str = "webservice";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -190,39 +190,57 @@ async fn finish_import(
     enable: bool,
     permit: OwnedSemaphorePermit,
 ) -> Result<Response, ApiError> {
-    if let Some(candidate) = candidate.filter(|_| apply) {
-        if enable {
-            check_nginx_candidate(&candidate, store.dir())
-                .await
-                .map_err(|_| {
-                    ApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        "import would create an invalid enabled Web configuration",
-                    )
-                })?;
-        }
-        report.applied = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            store.save_if_unchanged(WEB_CONFIG, expected.as_deref(), &candidate)
-        })
-        .await
-        .map_err(|_| operation_failed())?
-        .map_err(|_| operation_failed())?
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::CONFLICT,
-                "Web configuration changed while planning the import; retry the import",
-            )
-        })?
-        .changed;
-        if report.applied && enable {
-            report.warnings.push("reload FerrumGate to activate imported site rules; listener changes require a restart".to_owned());
-        }
+    report.applied =
+        commit_import(store, expected, candidate.filter(|_| apply), enable, permit).await?;
+    if report.applied && enable {
+        report.warnings.push(
+            "reload FerrumGate to activate imported site rules; listener changes require a restart"
+                .to_owned(),
+        );
     }
     Ok(Json(report).into_response())
 }
 
-fn acquire_worker(workers: Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError> {
+/// Saves `candidate` when it is `Some`. A candidate that enables anything
+/// must pass the serving checks first, and the save only lands on the
+/// configuration that was read (`expected`). Returns whether it was saved.
+pub(super) async fn commit_import(
+    store: Arc<ConfigStore>,
+    expected: Option<Vec<u8>>,
+    candidate: Option<FileConfig>,
+    enable: bool,
+    permit: OwnedSemaphorePermit,
+) -> Result<bool, ApiError> {
+    let Some(candidate) = candidate else {
+        return Ok(false);
+    };
+    if enable {
+        check_nginx_candidate(&candidate, store.dir())
+            .await
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "import would create an invalid enabled Web configuration",
+                )
+            })?;
+    }
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        store.save_if_unchanged(WEB_CONFIG, expected.as_deref(), &candidate)
+    })
+    .await
+    .map_err(|_| operation_failed())?
+    .map_err(|_| operation_failed())?
+    .ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "Web configuration changed while planning the import; retry the import",
+        )
+    })
+    .map(|saved| saved.changed)
+}
+
+pub(super) fn acquire_worker(workers: Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError> {
     workers.try_acquire_owned().map_err(|_| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -231,7 +249,7 @@ fn acquire_worker(workers: Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiEr
     })
 }
 
-fn read_config(
+pub(super) fn read_config(
     store: &ConfigStore,
     apply: bool,
 ) -> Result<(FileConfig, Option<Vec<u8>>), ApiError> {
@@ -245,14 +263,14 @@ fn read_config(
     Ok((current, if apply { expected } else { None }))
 }
 
-async fn cert_domains(store: &ConfigStore) -> Result<Vec<String>, ApiError> {
+pub(super) async fn cert_domains(store: &ConfigStore) -> Result<Vec<String>, ApiError> {
     Ok(fg_gateway::certs::load(store.dir())
         .await
         .map_err(|_| operation_failed())?
         .valid_domain_names(SystemTime::now()))
 }
 
-fn import_error(error: ImportError) -> Response {
+pub(super) fn import_error(error: ImportError) -> Response {
     let status = match error {
         ImportError::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
         _ => StatusCode::BAD_REQUEST,
@@ -260,11 +278,11 @@ fn import_error(error: ImportError) -> Response {
     (status, Json(json!({"error": error.to_string()}))).into_response()
 }
 
-fn invalid_candidate(_: anyhow::Error) -> ApiError {
+pub(super) fn invalid_candidate(_: anyhow::Error) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid Web import configuration")
 }
 
-fn operation_failed() -> ApiError {
+pub(super) fn operation_failed() -> ApiError {
     ApiError::new(
         StatusCode::INTERNAL_SERVER_ERROR,
         "configuration operation failed",
