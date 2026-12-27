@@ -6462,7 +6462,8 @@ RUST_TEST_THREADS=2 cargo test --workspace --locked --offline --no-fail-fast --j
 - OAuth 提供方设置面板（4f6d325）：Web 服务页新增「第三方登录」面板——提供方清单（键/名称/类型/ClientId/密钥状态/Issuer）随设置往返渲染，回调基址经部分更新保存（其余设置保持存量），管理员按需揭示客户密钥明文（写权限域端点）；round-trip 解析与提供方约束（oidc https issuer、键形状、必填凭据）由单测钉住。宿主与 wasm32 构建零警告，491 项 ui 测试全绿。
 - ACME 来源写入 API 与 PROXY v2 编码器（0d266dc、d8b5349）：POST /api/ssl/certs/acme 与 PUT /api/ssl/certs/{key}/acme——写入前按目录签发者自身规则校验（keyType、challenge http/dns 形态、directoryUrl/ca 一致性、EAB 成对、单目录签发者唯一性），再经 normalize 全文件复查与 save_config 乐观并发写盘；非 ACME 来源拒绝参数替换 400、未知键 404；ConfigStore 全往返单测（创建→替换→并发快照→来源拒绝）。PROXY v2 线格式编码器（签名/版本命令/族协议/地址序列/端口，双地址族单测）作为非池化连接路径的地基。
 - 出站 PROXY v2 发送路径落地（d32fc46）：proxy-protocol 站点绕过池化上游客户端——每请求解析后端地址（tokio lookup_host）、按站点 connect_timeout 拨号、写入 PROXY v2 前导（访客为源、后端为目的）、可选按站点 upstream_tls 包 TLS，再交给携带 upgrades 的新 http1 连接；拨号/前导失败按连接错误跨后端重试，其余以 ProxyFailed 应答 502；sendProxyProtocol 编译进 SiteProxyOptions；非池化 Stream 枚举（Plain/Tls）统一 AsyncRead/AsyncWrite。管线测试读取原始后端上的前导并断言签名/TCP-IPv4 族字节/访客地址。517 lib + 125 e2e 全绿、Clippy 零警告。
-- 尚余：站点独立 TLS 语义（与 WP-31 证书选择联动）、生产 CA 签发演练（需用户域名与 DNS 凭据，账号资产）。WP-23/24/25/26/31/32/39 计划内部项（含管理台界面）全部完成。
+- 站点独立 TLS 开关落地（1abfce2）：复核发现上游方向已接线（UpstreamClients 按站点 upstream_tls/upstream_tls_name/connect_timeout 组合编译专用客户端池，bridge 经 upstreamCaFile→read_upstream_tls 注入）——真正缺口是两个开关：insecureSkipVerify 无消费点（现落地为 skip_verify_tls 自定义证书校验器，接受任意服务端证书与签名；有 CA 文件时保持校验路径）；disableKeepAlives 无消费点（现编入 SiteProxyOptions 并作为 overrides 键维度，UpstreamClients 按 keep_alives 取池参数——空连接 1 秒关闭且每主机驻留 0）。517 lib + 125 e2e + ACME 单测全绿、Clippy 零警告。
+- 尚余：生产 CA 签发演练（需用户域名与 DNS 凭据，账号资产）。WP-23/24/25/26/31/32/39 计划内部项（含管理台界面）全部完成。
 
 
 
