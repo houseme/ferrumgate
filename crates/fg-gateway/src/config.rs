@@ -154,6 +154,10 @@ pub(crate) struct SiteProxyOptions {
     pub upstream_tls_name: Option<rustls::pki_types::DnsName<'static>>,
     /// Site-specific verification roots. Unset sites use the default client.
     pub upstream_tls: Option<Arc<rustls::ClientConfig>>,
+    /// WP-23: drop backend connections instead of keeping them idle
+    /// (the plan's disableKeepAlives; insecureSkipVerify is baked into
+    /// the site's upstream_tls config by the bridge).
+    pub disable_keep_alives: bool,
     /// Shared by routes with matching overrides within the generation.
     pub upstream_clients: Option<Arc<crate::proxy::UpstreamClients>>,
     /// Per-site response header deadline; None falls back to the
@@ -242,6 +246,7 @@ impl Default for SiteProxyOptions {
             connect_timeout: None,
             upstream_tls_name: None,
             upstream_tls: None,
+            disable_keep_alives: false,
             upstream_clients: None,
             response_header_timeout: None,
             upstream_read_idle: None,

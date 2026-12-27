@@ -154,6 +154,66 @@ pub async fn compile_site_handler(
 const MAX_CA_BYTES: u64 = 64 * 1024;
 const MAX_CA_CERTIFICATES: usize = 16;
 
+/// WP-23 站点独立 TLS (insecureSkipVerify): a client config whose
+/// server-certificate check accepts everything — the backend identity
+/// is the site operator's responsibility.
+fn skip_verify_tls() -> ClientConfig {
+    use rustls::client::danger::{
+        HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+    };
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::SignatureScheme;
+
+    #[derive(Debug)]
+    struct AcceptAnyServerCert;
+
+    impl ServerCertVerifier for AcceptAnyServerCert {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("protocol versions")
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
+    .with_no_client_auth()
+}
+
 fn read_upstream_tls(dir: &Path, file: &str) -> anyhow::Result<ClientConfig> {
     let root = Dir::open_ambient_dir(dir, ambient_authority())?;
     let expected = root.symlink_metadata(file)?;
@@ -325,6 +385,7 @@ fn compile_wp23_options(
         connect_timeout,
         upstream_tls_name: None,
         upstream_tls: None,
+        disable_keep_alives: site.disable_keep_alives,
         upstream_clients: None,
         response_header_timeout,
         upstream_read_idle,
@@ -522,6 +583,14 @@ pub(crate) async fn compile_routes_with_state(
                 errors.push(format!("site {label}: upstreamCaFile: {reason}"));
                 continue;
             }
+        };
+        // WP-23 站点独立 TLS: insecureSkipVerify accepts any backend
+        // certificate (the plan's dangerous switch).
+        let upstream_tls = match upstream_tls {
+            None if site.insecure_skip_verify => {
+                Some(Arc::new(skip_verify_tls()))
+            }
+            other => other,
         };
         let access_log = if site.access_log {
             let Some(log) = super::obs::access_log::ResponseLog::compile(&listener.key, &site.key)

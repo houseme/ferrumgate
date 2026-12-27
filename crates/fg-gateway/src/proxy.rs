@@ -220,6 +220,7 @@ impl UpstreamClients {
         connect_timeout: Duration,
         tls: &rustls::ClientConfig,
         tls_name: Option<&DnsName<'static>>,
+        keep_alives: bool,
     ) -> Self {
         let mut connector = HttpConnector::new();
         connector.enforce_http(false);
@@ -244,10 +245,16 @@ impl UpstreamClients {
         connector.enforce_http(true);
 
         let mut builder = Client::builder(TokioExecutor::new());
+        let (idle_timeout, max_idle) = if keep_alives {
+            (Duration::from_secs(30), 8)
+        } else {
+            // 禁用 keep-alives：空连接即刻关闭（不驻留）。
+            (Duration::from_secs(1), 0)
+        };
         builder
             .pool_timer(TokioTimer::new())
-            .pool_idle_timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(idle_timeout)
+            .pool_max_idle_per_host(max_idle)
             .retry_canceled_requests(false)
             .http2_initial_stream_window_size(65_535)
             .http2_initial_connection_window_size(1024 * 1024)
@@ -287,26 +294,37 @@ pub(crate) struct Proxy {
 impl Proxy {
     pub fn new(mut routes: Routes, settings: &Settings, tls: rustls::ClientConfig) -> Self {
         let connect_timeout = milliseconds(settings.connect_timeout_ms);
-        let clients = UpstreamClients::new(connect_timeout, &tls, None);
+        let clients = UpstreamClients::new(connect_timeout, &tls, None, true);
         let mut overrides = HashMap::new();
         for route in routes.by_host.values_mut().flatten() {
             if let RouteAction::Proxy(route) = &mut route.action {
                 let timeout = route.options.connect_timeout.unwrap_or(connect_timeout);
                 let tls_name = &route.options.upstream_tls_name;
                 let site_tls = route.options.upstream_tls.as_ref();
-                if timeout == connect_timeout && tls_name.is_none() && site_tls.is_none() {
+                let keep_alives = !route.options.disable_keep_alives;
+                if timeout == connect_timeout
+                    && tls_name.is_none()
+                    && site_tls.is_none()
+                    && keep_alives
+                {
                     continue;
                 }
                 // Compile a pointer into the route so forwarding does not
                 // build a client per request or reuse connections verified
                 // against a different TLS identity at the same address.
                 let clients = overrides
-                    .entry((timeout, tls_name.clone(), site_tls.map(Arc::as_ptr)))
+                    .entry((
+                        timeout,
+                        tls_name.clone(),
+                        site_tls.map(Arc::as_ptr),
+                        keep_alives,
+                    ))
                     .or_insert_with(|| {
                         Arc::new(UpstreamClients::new(
                             timeout,
                             site_tls.map_or(&tls, AsRef::as_ref),
                             tls_name.as_ref(),
+                            keep_alives,
                         ))
                     });
                 route.options.upstream_clients = Some(Arc::clone(clients));
@@ -434,6 +452,7 @@ impl Proxy {
         } else {
             let clients = if route.options.upstream_tls_name.is_some()
                 || route.options.upstream_tls.is_some()
+                || route.options.disable_keep_alives
             {
                 route
                     .options
